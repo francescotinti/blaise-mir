@@ -60,6 +60,9 @@ uses
 
 type
   EMirUnsupported = class(Exception);
+  { internal: a variable turned out to have its address taken, and the
+    routine is lowered again with that variable in the frame }
+  EMirAddressTaken = class(Exception);
 
 type
   { What the lowering asks of the program the routine is part of.  The
@@ -120,6 +123,8 @@ type
     FStmtKinds: array of TMirArcKind;
     FSelfReg: Int;                { -1 outside a method }
     FEnv: TMirEnv;                { not owned; may be nil }
+    FAddrTaken: TStringList;      { not owned: the variables, in lower case,
+                                    whose address a call takes }
     FNoArgs: TObjectList;
     procedure Unsupported(const AWhat: string);
     function ValueType(AType: TTypeDesc; const AWhat: string): TMirType;
@@ -159,6 +164,7 @@ type
     function LowerFieldAccess(AExpr: TFieldAccessExpr): TMirOperand;
     procedure LowerFieldAssignment(AStmt: TFieldAssignment);
     procedure DiscardResult(AValue: TMirOperand; ADecl: TMethodDecl);
+    function AddressArgument(AExpr: TASTExpr; AParam: TMethodParam; const AName: string): TMirOperand;
     function LowerCall(ADecl: TMethodDecl; AArgs: TObjectList; const AName: string;
       ASelf: TMirOperand = nil; AVirtual: Boolean = False): TMirOperand;
     function ClassStem(AType: TTypeDesc): string;
@@ -378,11 +384,7 @@ begin
     if P.IsOpenArray then
       Unsupported('open-array parameter ' + P.ParamName);
     if P.IsVarParam or P.IsOutParam then
-    begin
-      if AIsCallee then
-        Unsupported('argument passed by reference to ' + ADecl.Name);
-      OwnedType(P.ResolvedType, 'var parameter ' + P.ParamName);
-    end
+      OwnedType(P.ResolvedType, 'var parameter ' + P.ParamName)
     else if P.IsConstParam or AIsCallee then
       { a const parameter is borrowed; a by-value one is the callee's to
         retain, so the caller of either passes the bare value }
@@ -827,6 +829,39 @@ begin
     B.Release(ArcKindOf(ADecl.ResolvedReturnType), AValue);
 end;
 
+{ An argument for a var or out parameter: the address of a variable of this
+  routine.  A variable held in a register has none: the routine is lowered
+  again with that variable in a frame slot. }
+function TLowering.AddressArgument(AExpr: TASTExpr; AParam: TMethodParam;
+  const AName: string): TMirOperand;
+var
+  Id: TIdentExpr;
+  V: TLocal;
+begin
+  if not (AExpr is TIdentExpr) then
+    Unsupported('argument passed by reference to ' + AName + ' that is not a variable');
+  Id := TIdentExpr(AExpr);
+  V := FindVar(Id.Name);
+  if (V = nil) or Id.IsGlobal or Id.IsImplicitSelf or Id.IsImplicitSelfMethod or
+     Id.IsConstant or Id.IsMetaclassRef or (Id.QualifierUnit <> '') then
+    Unsupported('argument passed by reference to ' + AName + ' that is not a local');
+  if (V.Desc = nil) or (AParam.ResolvedType = nil) or
+     (V.Desc.Kind <> AParam.ResolvedType.Kind) or
+     (ByteSizeOf(V.Desc) <> ByteSizeOf(AParam.ResolvedType)) then
+    Unsupported('argument passed by reference to ' + AName + ' as another type');
+  if V.ByRef then
+    Result := B.R(V.Reg, mtPtr)
+  else if V.Slot <> '' then
+    Result := B.R(B.SlotAddr(V.Slot), mtPtr)
+  else
+  begin
+    if (FAddrTaken = nil) or (FAddrTaken.IndexOf(LowerCase(Id.Name)) >= 0) then
+      Unsupported('argument passed by reference to ' + AName + ' from a const parameter');
+    FAddrTaken.Add(LowerCase(Id.Name));
+    raise EMirAddressTaken.Create(Id.Name);
+  end;
+end;
+
 { Returns nil for a procedure.  ASelf is the receiver of a method call.
   AVirtual dispatches through the receiver's vtable, whose slot k is at
   offset (k + 1) * 8. }
@@ -853,6 +888,13 @@ begin
       Ops.Add(ASelf);
     for I := 0 to AArgs.Count - 1 do
     begin
+      if TMethodParam(ADecl.Params.Items[I]).IsVarParam or
+         TMethodParam(ADecl.Params.Items[I]).IsOutParam then
+      begin
+        Ops.Add(AddressArgument(TASTExpr(AArgs.Items[I]),
+          TMethodParam(ADecl.Params.Items[I]), AName));
+        Continue;
+      end;
       Op := LowerExpr(TASTExpr(AArgs.Items[I]));
       Want := ValueType(TMethodParam(ADecl.Params.Items[I]).ResolvedType, 'argument');
       if Op.Typ <> Want then
@@ -1175,6 +1217,8 @@ begin
         SelfValue(), TMethodDecl(ACall.ResolvedDecl).VTableSlot >= 0)
     else
       Result := LowerCall(TMethodDecl(ACall.ResolvedDecl), ACall.Args, ACall.Name);
+    { an argument may have been a string the runtime made: the result is not }
+    FCallFresh := False;
     if Result = nil then
       Unsupported('procedure ' + ACall.Name + ' used as a value');
     Exit;
@@ -1532,7 +1576,12 @@ begin
     reference is the one FreshString took. }
   if IsManaged(AExpr.ResolvedType) and (Result.Typ = mtPtr) and
      ((Owned and not Fresh) <> ArcExprOwnsRef(AExpr)) then
-    Unsupported('ownership of ' + AExpr.ClassName + ' that upstream sees differently');
+  begin
+    Lbl := AExpr.ClassName;
+    if AExpr is TFuncCallExpr then
+      Lbl := 'the call to ' + TFuncCallExpr(AExpr).Name;
+    Unsupported('ownership of ' + Lbl + ' that upstream sees differently');
+  end;
   FOwned := Owned;
   FFresh := Fresh;
 end;
@@ -2053,6 +2102,25 @@ begin
         V.Reg := B.Copy(T, B.Imm(0, T));
       end;
     end;
+    { a variable whose address a call takes lives in the frame, at its
+      type's width, and is read and written through that address }
+    if FAddrTaken <> nil then
+      for I := 0 to FVars.Count - 1 do
+      begin
+        V := TLocal(FVars.Items[I]);
+        if (V.Slot = '') and (not V.ByRef) and
+           (FAddrTaken.IndexOf(FVarNames.Strings[I]) >= 0) then
+        begin
+          if (I < Params) and IsManaged(V.Desc) then
+            Continue;     { a const reference: AddressArgument refuses it }
+          B.AddSlot('a.' + FVarNames.Strings[I], 8, 8);
+          T := ValueType(V.Desc, 'local');
+          J := B.SlotAddr('a.' + FVarNames.Strings[I]);
+          StoreAt(B.R(J, mtPtr), V.Desc, B.R(V.Reg, T), False, False, 'local');
+          V.Reg := J;
+          V.ByRef := True;
+        end;
+      end;
     LowerStmts(Body.Stmts);
     Jump('exit');
     StartBlock('exit');
@@ -2092,13 +2160,30 @@ end;
 function LowerRoutine(ADecl: TMethodDecl; AEnv: TMirEnv): TMirFunction;
 var
   L: TLowering;
+  Taken: TStringList;
+  Done: Boolean;
 begin
-  L := TLowering.Create(ADecl);
-  L.FEnv := AEnv;
+  Result := nil;
+  Taken := TStringList.Create();
   try
-    Result := L.Run();
+    repeat
+      Done := True;
+      L := TLowering.Create(ADecl);
+      L.FEnv := AEnv;
+      L.FAddrTaken := Taken;
+      try
+        try
+          Result := L.Run();
+        except
+          on E: EMirAddressTaken do
+            Done := False;
+        end;
+      finally
+        L.Free();
+      end;
+    until Done;
   finally
-    L.Free();
+    Taken.Free();
   end;
 end;
 

@@ -81,6 +81,12 @@ echo "ok  ir: constructor calls, Free and raise give the same output, also when 
 ./strops.mir > strops.mir.out
 cmp strops.up.out strops.mir.out
 echo "ok  ir: concatenation and the runtime's string routines give the same output"
+"$UP" --source byref.pas --no-incremental --output byref.up
+"$MIR" --source byref.pas --output byref.mir --mir
+./byref.up > byref.up.out
+./byref.mir > byref.mir.out
+cmp byref.up.out byref.mir.out
+echo "ok  ir: arguments passed by reference give the same output"
 if [ "$1" = "--self" ]; then
   SRC=$OLDPWD/upstream/compiler/src/main/pascal
   STD=$OLDPWD/upstream/stdlib/src/main/pascal

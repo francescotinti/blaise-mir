@@ -49,6 +49,7 @@ type
     procedure TestConstructorCallHoldsTheInstanceWhileTheBodyRuns;
     procedure TestRaiseOfABorrowedObjectRetainsIt;
     procedure TestConcatenationTakesTheFirstReferenceOnItsResult;
+    procedure TestAVariablePassedByReferenceLivesInTheFrame;
     procedure TestEmitterFramesEveryRegister;
   end;
 
@@ -1025,6 +1026,43 @@ begin
     begin
     end.
     ''', 'Join'));
+end;
+
+procedure TMirLowerTests.TestAVariablePassedByReferenceLivesInTheFrame;
+begin
+  AssertEquals(Trim('''
+    func @Use(): i64 {
+      slot $a.l 8 8
+    entry:
+      %0 = copy i64 0
+      %1 = copy i64 0
+      %2 = slotaddr $a.l
+      %3 = trunc i64 %1 to i32
+      store i32 %3, %2
+      call void @SetI(ptr %2)
+      %4 = load i32, %2
+      %5 = sext i32 %4 to i64
+      %0 = copy i64 %5
+      br exit
+    exit:
+      ret i64 %0
+    }
+    '''), Lower('''
+    program P;
+    procedure SetI(var X: Int32);
+    begin
+      X := 5;
+    end;
+    function Use: Int;
+    var
+      L: Int32;
+    begin
+      SetI(L);
+      Result := L;
+    end;
+    begin
+    end.
+    ''', 'Use'));
 end;
 
 procedure TMirLowerTests.TestEmitterFramesEveryRegister;
