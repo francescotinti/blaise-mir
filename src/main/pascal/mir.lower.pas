@@ -35,6 +35,8 @@ unit mir.lower;
       written and whole records copied (not as results); a record holding
       strings or objects where it is only an address: a field of an object
       or a var parameter, its fields read and written;
+    * Free on a local, a var parameter or a field of any object; SizeOf;
+      the runtime's path and file routines over one string;
     * module-level variables whose label is certain: read, written, stepped
       with Inc and Dec, passed by reference, and their fields;
     * constructor calls, Free on a local or a field of Self, raise;
@@ -631,7 +633,15 @@ begin
     Exit;
   end;
   if AOwned then
-    Unsupported(AWhat + ' of a call''s result to an unretained reference');
+  begin
+    { a call's result stored where no reference is kept: upstream stores it
+      and gives back the reference the call handed over }
+    if (AType.Kind <> tyClass) or (not AUnretained) or (Want <> mtPtr) then
+      Unsupported(AWhat + ' of a call''s result to an unretained reference');
+    B.Store(mtPtr, AValue, AAddr);
+    B.Release(akClass, Dup(AValue));
+    Exit;
+  end;
   Stored := StorageType(AType);
   if Stored = Want then
     B.Store(Stored, AValue, AAddr)
@@ -1649,7 +1659,7 @@ var
   Arg, Arg2, Arg3: TMirOperand;
   ArgType: TTypeDesc;
   Mark: Int;
-  Name: string;
+  Name, Rtl: string;
 begin
   Result := nil;
   AFresh := False;
@@ -1688,6 +1698,48 @@ begin
   end;
   if ACall.Args.Count <> 1 then
     Unsupported('call to built-in or unresolved routine ' + ACall.Name);
+  if (not ACall.IsTypeCast) and (Name = 'sizeof') then
+  begin
+    { a constant: the operand is not evaluated }
+    if ArgType = nil then
+      Unsupported('SizeOf of something with no type');
+    Exit(B.Imm(ArgType.ByteSize(), mtI64));
+  end;
+  if (not ACall.IsTypeCast) and (ArgType <> nil) and (ArgType.Kind = tyString) then
+  begin
+    { the runtime's path and file routines over one string }
+    Rtl := '';
+    if Name = 'includetrailingpathdelimiter' then Rtl := '_IncludeTrailingPathDelimiter'
+    else if Name = 'excludetrailingpathdelimiter' then Rtl := '_ExcludeTrailingPathDelimiter'
+    else if Name = 'extractfilepath' then Rtl := '_ExtractFilePath'
+    else if Name = 'extractfilename' then Rtl := '_ExtractFileName'
+    else if Name = 'extractfiledir' then Rtl := '_ExtractFileDir'
+    else if Name = 'extractfileext' then Rtl := '_ExtractFileExt'
+    else if Name = 'readfile' then Rtl := '_ReadFile'
+    else if (Name = 'getenvironmentvariable') or (Name = 'getenvvar') then Rtl := '_GetEnvVar';
+    if Rtl <> '' then
+    begin
+      if (ACall.ResolvedType = nil) or (ACall.ResolvedType.Kind <> tyString) then
+        Unsupported(ACall.Name + ' that does not give a string');
+      Arg := StringOperand(TASTExpr(ACall.Args.Items[0]));
+      Result := B.R(B.Call(Rtl, mtPtr, [Arg]), mtPtr);
+      DropTemps(Mark);
+      Result := FreshString(Result.Reg);
+      AFresh := True;
+      Exit;
+    end;
+    if (Name = 'fileexists') or (Name = 'directoryexists') then
+    begin
+      { the runtime answers 0 or 1 }
+      if KindOf(ACall.ResolvedType) <> vkBool then
+        Unsupported(ACall.Name + ' that does not give a Boolean');
+      Arg := StringOperand(TASTExpr(ACall.Args.Items[0]));
+      if Name = 'fileexists' then Rtl := '_FileExists' else Rtl := '_DirectoryExists';
+      Result := B.R(B.Call(Rtl, mtI8, [Arg]), mtI8);
+      DropTemps(Mark);
+      Exit;
+    end;
+  end;
   if (not ACall.IsTypeCast) and
      ((Name = 'uppercase') or (Name = 'lowercase') or (Name = 'trim')) then
   begin
@@ -1903,7 +1955,6 @@ begin
     MC := TMethodCallExpr(AExpr);
     if MC.IsMetaclassDispatch then Unsupported('call through a metaclass');
     if MC.IsGlobal then Unsupported('member of a global variable');
-    if MC.IsVarParam then Unsupported('member of a var parameter');
     if MC.IsStaticCall then Unsupported('class-level member');
     if (MC.LoweredCall <> nil) or MC.IsBuiltinToString or
        MC.IsBuiltinInheritsFrom or MC.IsProcFieldCall then
@@ -2486,10 +2537,18 @@ var
   V: TLocal;
   Addr: TMirOperand;
   T: Int;
+  Field: TFieldInfo;
 begin
-  if AStmt.IsGlobal or AStmt.IsVarParam or (AStmt.Args.Count <> 0) then
+  if AStmt.IsGlobal or (AStmt.Args.Count <> 0) then
     Unsupported('Free of something that is not a local or a field of Self');
-  if AStmt.IsImplicitSelf then
+  if (AStmt.ObjExpr <> nil) and (not AStmt.IsImplicitSelf) and IsFieldPlace(AStmt.ObjExpr) then
+  begin
+    { a field of some object: the same release and clear, at its address }
+    Addr := FieldPlace(AStmt.ObjExpr, 'Free', Field);
+    if Field.IsWeak or (Field.TypeDesc = nil) or (Field.TypeDesc.Kind <> tyClass) then
+      Unsupported('Free of a field that does not hold a class instance');
+  end
+  else if AStmt.IsImplicitSelf then
   begin
     if (AStmt.ImplicitBaseInfo = nil) or AStmt.ImplicitBaseInfo.IsWeak or
        AStmt.ImplicitBaseInfo.IsUnretained or (AStmt.ImplicitBaseInfo.TypeDesc = nil) or
@@ -2502,9 +2561,13 @@ begin
     V := nil;
     if AStmt.ObjExpr = nil then
       V := FindVar(AStmt.ObjectName);
-    if (V = nil) or (V.Slot = '') or V.ByRef or (V.Desc = nil) or (V.Desc.Kind <> tyClass) then
+    if (V = nil) or (V.Desc = nil) or (V.Desc.Kind <> tyClass) or
+       ((V.Slot = '') and not V.ByRef) then
       Unsupported('Free of something that is not a local or a field of Self');
-    Addr := B.R(B.SlotAddr(V.Slot), mtPtr);
+    if V.Slot <> '' then
+      Addr := B.R(B.SlotAddr(V.Slot), mtPtr)
+    else
+      Addr := B.R(V.Reg, mtPtr);    { a var parameter: the caller's variable }
   end;
   T := B.Load(mtPtr, Addr);
   B.Release(akClass, B.R(T, mtPtr));
@@ -2709,7 +2772,6 @@ begin
     MS := TMethodCallStmt(AStmt);
     if MS.IsConstructorCall then Unsupported('constructor call');
     if MS.IsGlobal then Unsupported('member of a global variable');
-    if MS.IsVarParam then Unsupported('member of a var parameter');
     if MS.IsStaticCall then Unsupported('class-level member');
     if (MS.LoweredCall <> nil) or MS.IsBuiltinToString or MS.IsMetaclassDispatch or
        MS.IsProcFieldCall then
