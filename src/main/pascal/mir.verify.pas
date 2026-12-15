@@ -152,6 +152,7 @@ procedure TVerifier.CheckInstr(AInstr: TMirInstr);
 var
   I: Int;
   T: TMirType;
+  Found: Boolean;
 begin
   T := AInstr.Typ;
   if AInstr.Op = moCopy then
@@ -291,6 +292,26 @@ begin
           if FFunc.FindBlock(AInstr.ElseTarget) = nil then
             Err('condbr to unknown block ' + AInstr.ElseTarget);
         end;
+      moTry:
+        begin
+          NeedDest(AInstr, False);
+          Found := False;
+          for I := 0 to FFunc.Slots.Count - 1 do
+            if TMirSlot(FFunc.Slots.Items[I]).Name = AInstr.Sym then
+            begin
+              Found := True;
+              if TMirSlot(FFunc.Slots.Items[I]).Managed or
+                 (TMirSlot(FFunc.Slots.Items[I]).Size < 512) or
+                 (TMirSlot(FFunc.Slots.Items[I]).Align <> 16) then
+                Err('try needs an unmanaged slot of 512 bytes aligned to 16, not $' + AInstr.Sym);
+            end;
+          if not Found then
+            Err('try with unknown slot $' + AInstr.Sym);
+          if FFunc.FindBlock(AInstr.Target) = nil then
+            Err('try with unknown block ' + AInstr.Target);
+          if FFunc.FindBlock(AInstr.ElseTarget) = nil then
+            Err('try with unknown block ' + AInstr.ElseTarget);
+        end;
       moRet:
         begin
           NeedDest(AInstr, False);
@@ -393,7 +414,7 @@ begin
       Last := Blk.Instr(Blk.Instrs.Count - 1);
       if Last.Op = moBr then
         Meet(FFunc.BlockIndex(Last.Target))
-      else if Last.Op = moCondBr then
+      else if (Last.Op = moCondBr) or (Last.Op = moTry) then
       begin
         Meet(FFunc.BlockIndex(Last.Target));
         Meet(FFunc.BlockIndex(Last.ElseTarget));

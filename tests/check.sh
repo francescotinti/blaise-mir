@@ -87,6 +87,12 @@ echo "ok  ir: concatenation and the runtime's string routines give the same outp
 ./byref.mir > byref.mir.out
 cmp byref.up.out byref.mir.out
 echo "ok  ir: arguments passed by reference give the same output"
+"$UP" --source tries.pas --no-incremental --output tries.up
+"$MIR" --source tries.pas --output tries.mir --mir
+./tries.up > tries.up.out
+./tries.mir > tries.mir.out
+cmp tries.up.out tries.mir.out
+echo "ok  ir: try/finally and try/except give the same output, temporaries and exception objects dying at the same moments"
 if [ "$1" = "--self" ]; then
   SRC=$OLDPWD/upstream/compiler/src/main/pascal
   STD=$OLDPWD/upstream/stdlib/src/main/pascal

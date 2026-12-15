@@ -90,6 +90,8 @@ begin
       moCondBr:
         Result := Head + ' ' + MirOperandText(AInstr.Arg(0)) + ', ' +
           AInstr.Target + ', ' + AInstr.ElseTarget;
+      moTry:
+        Result := Head + ' $' + AInstr.Sym + ', ' + AInstr.Target + ', ' + AInstr.ElseTarget;
       moRet:
         if AInstr.Args.Count = 0 then
           Result := Head + ' void'

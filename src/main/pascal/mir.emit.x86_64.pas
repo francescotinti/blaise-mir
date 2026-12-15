@@ -306,7 +306,7 @@ end;
 
 procedure TEmitter.EmitInstr(AInstr: TMirInstr);
 var
-  I: Int;
+  I, Ofs: Int;
 begin
   if MirIsIntBinary(AInstr.Op) then
     EmitBinary(AInstr)
@@ -371,6 +371,24 @@ begin
           Ins('testq %rax, %rax');
           Ins('jne ' + LabelOf(AInstr.Target));
           Ins('jmp ' + LabelOf(AInstr.ElseTarget));
+        end;
+      moTry:
+        begin
+          { _blaise_setjmp answers zero now and non-zero when an exception
+            comes back to this frame }
+          Ofs := 0;
+          for I := 0 to FFunc.Slots.Count - 1 do
+            if TMirSlot(FFunc.Slots.Items[I]).Name = AInstr.Sym then
+              Ofs := FSlotOfs[I];
+          if Ofs = 0 then
+            Unsupported('try with unknown slot ' + AInstr.Sym);
+          Ins('leaq ' + IntToStr(Ofs) + '(%rbp), %rdi');
+          Ins('callq _PushExcFrame');
+          Ins('leaq ' + IntToStr(Ofs) + '(%rbp), %rdi');
+          Ins('callq _blaise_setjmp');
+          Ins('testl %eax, %eax');
+          Ins('jnz ' + LabelOf(AInstr.ElseTarget));
+          Ins('jmp ' + LabelOf(AInstr.Target));
         end;
       moRet:
         begin

@@ -400,6 +400,14 @@ begin
           Expect(',');
           I.ElseTarget := Next();
         end;
+      moTry:
+        begin
+          I.Sym := ParseName('$');
+          Expect(',');
+          I.Target := Next();
+          Expect(',');
+          I.ElseTarget := Next();
+        end;
       moRet:
         begin
           I.Typ := ParseType();
