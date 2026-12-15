@@ -215,4 +215,8 @@ if [ "$1" = "--self" ]; then
     cmp heap.up heap.ir
     echo "ok  heap: the compiler with IR routines allocates and frees as many blocks in a compilation ($U)"
   fi
+  if command -v objdump > /dev/null; then
+    "$HERE/tests/frames.sh" blaise.up blaise.ir 8192 > frames.out || { cat frames.out; echo "FAIL: a routine's frame is far above upstream's"; exit 1; }
+    echo "ok  $(tail -1 frames.out)"
+  fi
 fi

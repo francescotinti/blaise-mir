@@ -52,6 +52,7 @@ type
     procedure TestAVariablePassedByReferenceLivesInTheFrame;
     procedure TestFinallyBlockIsCopiedOnBothPaths;
     procedure TestGlobalIsReadAndWrittenAtItsLabel;
+    procedure TestTemporariesOfFinishedStatementsShareASlot;
     procedure TestEmitterFramesEveryRegister;
   end;
 
@@ -766,6 +767,31 @@ begin
     Pos('symaddr @P_GKnown', Text) >= 0);
   AssertTrue('stored at the variable''s width: ' + Text, Pos('store i16', Text) >= 0);
   AssertTrue('read back at that width: ' + Text, Pos('load i16', Text) >= 0);
+end;
+
+procedure TMirLowerTests.TestTemporariesOfFinishedStatementsShareASlot;
+var
+  Text: string;
+begin
+  { each statement holds the string a call returned until it ends; the
+    next statement's takes the same slot }
+  Text := Lower('''
+    program P;
+    function Name(N: Int): string;
+    begin
+      Result := 'hello';
+    end;
+    function Total(N: Int): Int;
+    begin
+      Result := Length(Name(1));
+      Result := Result + Length(Name(2));
+      Result := Result + Length(Name(3));
+    end;
+    begin
+    end.
+    ''', 'Total');
+  AssertTrue('one temporary: ' + Text, Pos('slot $tmp1 ', Text) >= 0);
+  AssertTrue('and no second: ' + Text, Pos('slot $tmp2 ', Text) < 0);
 end;
 
 procedure TMirLowerTests.TestGlobalAssignmentIsRefused;
