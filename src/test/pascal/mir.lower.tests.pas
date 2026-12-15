@@ -26,10 +26,16 @@ type
     procedure TestBreakAndContinueTargetTheInnermostLoop;
     procedure TestProcedureCallAndVoidReturn;
     procedure TestStringParameterIsRefused;
-    procedure TestConstParameterIsRefused;
-    procedure TestDivisionIsRefused;
+    procedure TestConstParameterIsAValue;
+    procedure TestDivisionChecksTheDivisor;
+    procedure TestDivisionByANonZeroConstantNeedsNoCheck;
+    procedure TestNarrowIntegersAreReExtendedWhenStored;
+    procedure TestComparisonWithA64BitOperandIsMadeAt64Bits;
+    procedure TestComparisonOfNarrowOperandsIsUnsignedWhenEitherIs;
+    procedure TestCaseTriesItsLabelsInOrder;
+    procedure TestVarParameterIsReadAndWrittenAtItsWidth;
     procedure TestGlobalAssignmentIsRefused;
-    procedure TestBooleanOperatorWithCallOnTheRightIsRefused;
+    procedure TestBooleanAndEvaluatesItsRightSideOnlyWhenNeeded;
     procedure TestEmitterFramesEveryRegister;
   end;
 
@@ -147,21 +153,23 @@ begin
       %2 = copy i64 0
       %2 = copy i64 1
       %3 = copy i64 %0
-      br for1
-    for1:
       %4 = icmp sle i64 %2, %3
-      condbr %4, body2, done5
-    body2:
+      condbr %4, body1, done5
+    body1:
       %5 = add i64 %1, %2
       %1 = copy i64 %5
-      br step3
-    step3:
+      br next2
+    next2:
       %6 = icmp eq i64 %2, %3
-      condbr %6, done5, next4
-    next4:
+      condbr %6, last4, step3
+    step3:
       %7 = add i64 %2, 1
       %2 = copy i64 %7
-      br body2
+      br body1
+    last4:
+      %8 = add i64 %2, 1
+      %2 = copy i64 %8
+      br done5
     done5:
       br exit
     exit:
@@ -268,7 +276,7 @@ end;
 
 procedure TMirLowerTests.TestStringParameterIsRefused;
 begin
-  AssertEquals('parameter S of type string', Refusal('''
+  AssertEquals('parameter S of managed type string', Refusal('''
     program P;
     function Len(S: string): Int;
     begin
@@ -279,9 +287,18 @@ begin
     ''', 'Len'));
 end;
 
-procedure TMirLowerTests.TestConstParameterIsRefused;
+procedure TMirLowerTests.TestConstParameterIsAValue;
 begin
-  AssertEquals('var, out, const or open-array parameter N', Refusal('''
+  AssertEquals(Trim('''
+    func @Same(%0: i64): i64 {
+    entry:
+      %1 = copy i64 0
+      %1 = copy i64 %0
+      br exit
+    exit:
+      ret i64 %1
+    }
+    '''), Lower('''
     program P;
     function Same(const N: Int): Int;
     begin
@@ -292,9 +309,48 @@ begin
     ''', 'Same'));
 end;
 
-procedure TMirLowerTests.TestDivisionIsRefused;
+procedure TMirLowerTests.TestDivisionChecksTheDivisor;
 begin
-  AssertEquals('binary operator 4', Refusal('''
+  AssertEquals(Trim('''
+    func @Quot(%0: i64, %1: i64): i64 {
+    entry:
+      %2 = copy i64 0
+      %3 = icmp ne i64 %1, 0
+      condbr %3, divok1, divzero2
+    divzero2:
+      call void @_DivByZero()
+      unreachable
+    divok1:
+      %4 = sdiv i64 %0, %1
+      %2 = copy i64 %4
+      br exit
+    exit:
+      ret i64 %2
+    }
+    '''), Lower('''
+    program P;
+    function Quot(A, B: Int): Int;
+    begin
+      Result := A div B;
+    end;
+    begin
+    end.
+    ''', 'Quot'));
+end;
+
+procedure TMirLowerTests.TestDivisionByANonZeroConstantNeedsNoCheck;
+begin
+  AssertEquals(Trim('''
+    func @Half(%0: i64): i64 {
+    entry:
+      %1 = copy i64 0
+      %2 = sdiv i64 %0, 2
+      %1 = copy i64 %2
+      br exit
+    exit:
+      ret i64 %1
+    }
+    '''), Lower('''
     program P;
     function Half(N: Int): Int;
     begin
@@ -303,6 +359,165 @@ begin
     begin
     end.
     ''', 'Half'));
+end;
+
+procedure TMirLowerTests.TestNarrowIntegersAreReExtendedWhenStored;
+begin
+  AssertEquals(Trim('''
+    func @Add32(%0: i64, %1: i64): i64 {
+    entry:
+      %2 = trunc i64 %0 to i32
+      %3 = sext i32 %2 to i64
+      %0 = copy i64 %3
+      %4 = trunc i64 %1 to i32
+      %5 = sext i32 %4 to i64
+      %1 = copy i64 %5
+      %6 = copy i64 0
+      %7 = add i64 %0, %1
+      %8 = trunc i64 %7 to i32
+      %9 = sext i32 %8 to i64
+      %6 = copy i64 %9
+      br exit
+    exit:
+      ret i64 %6
+    }
+    '''), Lower('''
+    program P;
+    function Add32(A, B: Int32): Int32;
+    begin
+      Result := A + B;
+    end;
+    begin
+    end.
+    ''', 'Add32'));
+end;
+
+procedure TMirLowerTests.TestComparisonWithA64BitOperandIsMadeAt64Bits;
+begin
+  AssertEquals(Trim('''
+    func @Less(%0: i64, %1: i64): i8 {
+    entry:
+      %2 = trunc i64 %0 to i32
+      %3 = sext i32 %2 to i64
+      %0 = copy i64 %3
+      %4 = copy i8 0
+      %5 = trunc i64 %0 to i32
+      %6 = sext i32 %5 to i64
+      %7 = icmp slt i64 %6, %1
+      %4 = copy i8 %7
+      br exit
+    exit:
+      ret i8 %4
+    }
+    '''), Lower('''
+    program P;
+    function Less(A: Int32; B: Int64): Boolean;
+    begin
+      Result := A < B;
+    end;
+    begin
+    end.
+    ''', 'Less'));
+end;
+
+procedure TMirLowerTests.TestComparisonOfNarrowOperandsIsUnsignedWhenEitherIs;
+begin
+  AssertEquals(Trim('''
+    func @Less32(%0: i64, %1: i64): i8 {
+    entry:
+      %2 = trunc i64 %0 to i32
+      %3 = sext i32 %2 to i64
+      %0 = copy i64 %3
+      %4 = trunc i64 %1 to i32
+      %5 = zext i32 %4 to i64
+      %1 = copy i64 %5
+      %6 = copy i8 0
+      %7 = trunc i64 %0 to i32
+      %8 = trunc i64 %1 to i32
+      %9 = icmp ult i32 %7, %8
+      %6 = copy i8 %9
+      br exit
+    exit:
+      ret i8 %6
+    }
+    '''), Lower('''
+    program P;
+    function Less32(A: Int32; B: UInt32): Boolean;
+    begin
+      Result := A < B;
+    end;
+    begin
+    end.
+    ''', 'Less32'));
+end;
+
+procedure TMirLowerTests.TestCaseTriesItsLabelsInOrder;
+begin
+  AssertEquals(Trim('''
+    func @Pick(%0: i64): i64 {
+    entry:
+      %1 = copy i64 0
+      %2 = trunc i64 %0 to i32
+      %3 = icmp eq i32 %2, 1
+      condbr %3, case3, casenext5
+    casenext5:
+      %4 = icmp slt i32 %2, 5
+      condbr %4, casenext6, caselow7
+    caselow7:
+      %5 = icmp sgt i32 %2, 7
+      condbr %5, casenext6, case4
+    casenext6:
+      br caseelse1
+    case3:
+      %1 = copy i64 10
+      br caseend2
+    case4:
+      %1 = copy i64 20
+      br caseend2
+    caseelse1:
+      br caseend2
+    caseend2:
+      br exit
+    exit:
+      ret i64 %1
+    }
+    '''), Lower('''
+    program P;
+    function Pick(N: Int): Int;
+    begin
+      case N of
+        1: Result := 10;
+        5..7: Result := 20;
+      end;
+    end;
+    begin
+    end.
+    ''', 'Pick'));
+end;
+
+procedure TMirLowerTests.TestVarParameterIsReadAndWrittenAtItsWidth;
+begin
+  AssertEquals(Trim('''
+    func @Bump(%0: ptr): void {
+    entry:
+      %1 = load i32, %0
+      %2 = sext i32 %1 to i64
+      %3 = add i64 %2, 1
+      %4 = trunc i64 %3 to i32
+      store i32 %4, %0
+      br exit
+    exit:
+      ret void
+    }
+    '''), Lower('''
+    program P;
+    procedure Bump(var X: Int32);
+    begin
+      X := X + 1;
+    end;
+    begin
+    end.
+    ''', 'Bump'));
 end;
 
 procedure TMirLowerTests.TestGlobalAssignmentIsRefused;
@@ -320,9 +535,26 @@ begin
     ''', 'Bump'));
 end;
 
-procedure TMirLowerTests.TestBooleanOperatorWithCallOnTheRightIsRefused;
+procedure TMirLowerTests.TestBooleanAndEvaluatesItsRightSideOnlyWhenNeeded;
 begin
-  AssertEquals('Boolean operator whose right operand makes a call', Refusal('''
+  AssertEquals(Trim('''
+    func @Both(%0: i64): i8 {
+    entry:
+      %1 = copy i8 0
+      %2 = icmp sgt i64 %0, 0
+      %3 = copy i8 %2
+      condbr %3, rhs1, sc2
+    rhs1:
+      %4 = call i8 @Odd1(i64 %0)
+      %3 = copy i8 %4
+      br sc2
+    sc2:
+      %1 = copy i8 %3
+      br exit
+    exit:
+      ret i8 %1
+    }
+    '''), Lower('''
     program P;
     function Odd1(N: Int): Boolean;
     begin
