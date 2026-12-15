@@ -427,3 +427,14 @@ Quindi con la sola auto-ricompilazione **metà delle routine generate non era ma
 - La suite è stata misurata per la prima volta dopo tutti gli incrementi della tappa 3: non ha trovato differenze, ma fino a oggi quella metà del codice era stata pubblicata senza mai girare.
 
 **Da qui in avanti** `suite.sh` va lanciato insieme a `check.sh --self` a ogni incremento, e il numero da riferire accanto alla copertura è quello delle routine eseguite, non solo generate.
+
+## 18. Slot riusati (15 dicembre 2026)
+
+Misurando la composizione dei frame più grandi è risultato che erano fatti di slot usati una volta sola: in `EmitStmtBody` 444 temporanei, 246 blocchi di `Format` e 8 buffer di `try` da 512 byte. Ora l'abbassamento li riusa: un temporaneo torna disponibile (per tipo, perché la tabella di unwind registra il tipo di ogni slot) quando chi lo teneva lo ha rilasciato; un blocco di `Format` dopo la chiamata; un buffer di `try` quando l'intera istruzione è stata abbassata. Uno slot libero contiene `nil`, quindi il rilascio fatto all'ingresso di un gestore di eccezioni resta corretto: riguarda gli slot *usati* nel corpo del `try`, presi da un registro degli usi e non più da un intervallo di numeri.
+
+| Routine | Prima | Dopo | Upstream |
+|---|---|---|---|
+| `TX86_64Backend.EmitExprToEax` | 7.648 | 3.760 | 480 |
+| `TArm64Assembler.EncodeInstr` | 5.008 | 4.832 | 352 |
+
+Sopra i 2 KB e oltre tre volte upstream restano solo queste due; ciò che resta sono registri con cella propria, cioè lavoro dell'allocazione dei registri (tappa 5). `tests/frames.sh` fa il confronto e `check.sh --self` fallisce se una routine supera 8 KB e tre volte upstream.

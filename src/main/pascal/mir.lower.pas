@@ -169,6 +169,14 @@ type
     FHandlerVars: TStringList;    { the variable of each handler being
                                     lowered, '' for none }
     FTempKinds: array of TMirArcKind;
+    { Slots are reused once what held them is done, so a frame grows with
+      what is live at one time and not with the routine's length. }
+    FFreeStr, FFreeCls: TStringList;  { temporaries nothing holds, by kind }
+    FTmpLog: TStringList;             { every temporary taken, in order }
+    FTmpLogKinds: array of TMirArcKind;
+    FFreeFmt: TStringList;            { Format blocks not in use: 'N|slot' }
+    FFreeExc: TStringList;            { exception frames of finished tries }
+    FLastExcSlot: string;             { the one BeginTry took }
     FExcSlots: Int;
     FFormats: Int;
     FEnv: TMirEnv;                { not owned; may be nil }
@@ -200,6 +208,7 @@ type
       const AWhat: string);
     function NewTemp(AValue: TMirOperand; AType: TTypeDesc): string;
     procedure ReleaseTemp(const ASlot: string; AKind: TMirArcKind);
+    procedure GiveBack(const ASlot: string; AKind: TMirArcKind);
     procedure HoldTemp(AValue: TMirOperand; AType: TTypeDesc);
     procedure DropTemps(AMark: Int);
     procedure HoldForStatement(AValue: TMirOperand; AType: TTypeDesc);
@@ -400,6 +409,11 @@ begin
   FTryPool := TObjectList.Create(True);
   FHandlerVars := TStringList.Create();
   FNoArgs := TObjectList.Create(False);
+  FFreeStr := TStringList.Create();
+  FFreeCls := TStringList.Create();
+  FTmpLog := TStringList.Create();
+  FFreeFmt := TStringList.Create();
+  FFreeExc := TStringList.Create();
   FSelfReg := -1;
   FLabels := 0;
   FOpen := False;
@@ -408,6 +422,11 @@ end;
 destructor TLowering.Destroy;
 begin
   FNoArgs.Free();
+  FFreeStr.Free();
+  FFreeCls.Free();
+  FTmpLog.Free();
+  FFreeFmt.Free();
+  FFreeExc.Free();
   FAppendReach.Free();
   FHandlerVars.Free();
   FTryPool.Free();
@@ -698,14 +717,33 @@ end;
   ahead of the variables' slots: an unwinding exception releases the
   temporaries first, as upstream does. }
 function TLowering.NewTemp(AValue: TMirOperand; AType: TTypeDesc): string;
+var
+  Free: TStringList;
 begin
   if not IsManaged(AType) then
     Unsupported('owned value that is not a class reference or a string');
-  Result := 'tmp' + IntToStr(FTemps + 1);
-  B.AddManagedSlot(Result, ArcKindOf(AType), FTemps);
-  SetLength(FTempKinds, FTemps + 1);
-  FTempKinds[FTemps] := ArcKindOf(AType);
-  Inc(FTemps);
+  { one nothing holds any more, of the same kind (the unwind table records
+    the kind of each slot), or a new one.  A free slot holds nil. }
+  if ArcKindOf(AType) = akString then
+    Free := FFreeStr
+  else
+    Free := FFreeCls;
+  if Free.Count > 0 then
+  begin
+    Result := Free.Strings[Free.Count - 1];
+    Free.Delete(Free.Count - 1);
+  end
+  else
+  begin
+    Result := 'tmp' + IntToStr(FTemps + 1);
+    B.AddManagedSlot(Result, ArcKindOf(AType), FTemps);
+    SetLength(FTempKinds, FTemps + 1);
+    FTempKinds[FTemps] := ArcKindOf(AType);
+    Inc(FTemps);
+  end;
+  FTmpLog.Add(Result);
+  SetLength(FTmpLogKinds, FTmpLog.Count);
+  FTmpLogKinds[FTmpLog.Count - 1] := ArcKindOf(AType);
   B.Store(mtPtr, Dup(AValue), B.R(B.SlotAddr(Result), mtPtr));
 end;
 
@@ -731,12 +769,28 @@ begin
   FHeldKinds[FHeld.Count - 1] := ArcKindOf(AType);
 end;
 
+{ The temporary's holder is done with it and has released it: the slot can
+  hold the next value of its kind. }
+procedure TLowering.GiveBack(const ASlot: string; AKind: TMirArcKind);
+begin
+  if AKind = akString then
+  begin
+    if FFreeStr.IndexOf(ASlot) < 0 then
+      FFreeStr.Add(ASlot);
+  end
+  else if FFreeCls.IndexOf(ASlot) < 0 then
+    FFreeCls.Add(ASlot);
+end;
+
 procedure TLowering.DropTemps(AMark: Int);
 var
   I: Int;
 begin
   for I := AMark to FHeld.Count - 1 do
+  begin
     ReleaseTemp(FHeld.Strings[I], FHeldKinds[I]);
+    GiveBack(FHeld.Strings[I], FHeldKinds[I]);
+  end;
   while FHeld.Count > AMark do
     FHeld.Delete(FHeld.Count - 1);
 end;
@@ -758,7 +812,10 @@ var
   I: Int;
 begin
   for I := FStmtHeld.Count - 1 downto 0 do
+  begin
     ReleaseTemp(FStmtHeld.Strings[I], FStmtKinds[I]);
+    GiveBack(FStmtHeld.Strings[I], FStmtKinds[I]);
+  end;
   FStmtHeld.Clear();
 end;
 
@@ -1704,9 +1761,21 @@ begin
       [Fmt, B.Imm(0, mtPtr), B.Imm(0, mtI64)]), mtPtr)
   else
   begin
-    Inc(FFormats);
-    Slot := 'fmt' + IntToStr(FFormats);
-    B.AddSlot(Slot, 16 * N, 8);
+    { a block of this size no Format is filling, or a new one }
+    Slot := '';
+    for I := FFreeFmt.Count - 1 downto 0 do
+      if Pos(IntToStr(N) + '|', FFreeFmt.Strings[I]) = 0 then
+      begin
+        Slot := Copy(FFreeFmt.Strings[I], Length(IntToStr(N)) + 1, 64);
+        FFreeFmt.Delete(I);
+        Break;
+      end;
+    if Slot = '' then
+    begin
+      Inc(FFormats);
+      Slot := 'fmt' + IntToStr(FFormats);
+      B.AddSlot(Slot, 16 * N, 8);
+    end;
     for I := 0 to N - 1 do
     begin
       Arg := TASTExpr(Elems.Items[First + I]);
@@ -1740,6 +1809,7 @@ begin
     end;
     Result := B.R(B.Call('_StringFormatN', mtPtr,
       [Fmt, B.R(B.SlotAddr(Slot), mtPtr), B.Imm(N, mtI64)]), mtPtr);
+    FFreeFmt.Add(IntToStr(N) + '|' + Slot);
   end;
   DropTemps(Mark);
   Result := FreshString(Result.Reg);
@@ -2881,27 +2951,48 @@ begin
     StartBlock(NewLabel('dead'));
 end;
 
-{ The temporaries numbered AFirst + 1 to ALast were made inside a try body.
-  Where an exception comes back to this frame, one of them may still hold
-  the reference of the evaluation the exception cut short. }
+{ The temporaries taken from entry AFirst of the log up to ALast were used
+  inside a try body.  Where an exception comes back to this frame, one of
+  them may still hold the reference of the evaluation the exception cut
+  short.  A slot taken more than once in the body is released once; one
+  that is free holds nil, and releasing it does nothing. }
 procedure TLowering.ReleaseTempsSince(AFirst, ALast: Int);
 var
-  N: Int;
+  N, M: Int;
+  Seen: Boolean;
 begin
-  for N := ALast downto AFirst + 1 do
-    ReleaseTemp('tmp' + IntToStr(N), FTempKinds[N - 1]);
+  for N := ALast - 1 downto AFirst do
+  begin
+    Seen := False;
+    for M := N + 1 to ALast - 1 do
+      if FTmpLog.Strings[M] = FTmpLog.Strings[N] then
+        Seen := True;
+    if not Seen then
+      ReleaseTemp(FTmpLog.Strings[N], FTmpLogKinds[N]);
+  end;
 end;
 
-{ Opens a try and its body's block.  Returns the count of temporaries so
-  far; AHandler is the label an exception enters. }
+{ Opens a try and its body's block.  Returns the length of the log of
+  temporaries so far; AHandler is the label an exception enters.  The
+  exception frame it took is in FLastExcSlot, for the caller to hand back
+  when the whole statement is lowered. }
 function TLowering.BeginTry(AFinally: TCompoundStmt; out AHandler: string): Int;
 var
   Slot, Body: string;
   Ctx: TTryCtx;
 begin
-  Inc(FExcSlots);
-  Slot := 'exc' + IntToStr(FExcSlots);
-  B.AddSlot(Slot, 512, 16);
+  if FFreeExc.Count > 0 then
+  begin
+    Slot := FFreeExc.Strings[FFreeExc.Count - 1];
+    FFreeExc.Delete(FFreeExc.Count - 1);
+  end
+  else
+  begin
+    Inc(FExcSlots);
+    Slot := 'exc' + IntToStr(FExcSlots);
+    B.AddSlot(Slot, 512, 16);
+  end;
+  FLastExcSlot := Slot;
   Body := NewLabel('try');
   AHandler := NewLabel('caught');
   if not FOpen then
@@ -2913,19 +3004,20 @@ begin
   Ctx.FinallyBody := AFinally;
   FTryPool.Add(Ctx);
   FTries.Add(Ctx);
-  Result := FTemps;
+  Result := FTmpLog.Count;
 end;
 
 procedure TLowering.LowerTryFinally(AStmt: TTryFinallyStmt);
 var
-  Caught, Done: string;
+  Caught, Done, Exc: string;
   First, Last, E: Int;
 begin
   Done := NewLabel('endtry');
   First := BeginTry(AStmt.FinallyBody, Caught);
+  Exc := FLastExcSlot;
   LowerStmts(AStmt.TryBody.Stmts);
   FTries.Delete(FTries.Count - 1);
-  Last := FTemps;
+  Last := FTmpLog.Count;
   if not FOpen then
     StartBlock(NewLabel('dead'));
   PopExcFrame();
@@ -2940,11 +3032,12 @@ begin
   B.Call('_Reraise', mtVoid, [B.R(E, mtPtr)]);
   Jump(Done);
   StartBlock(Done);
+  FFreeExc.Add(Exc);
 end;
 
 procedure TLowering.LowerTryExcept(AStmt: TTryExceptStmt);
 var
-  Caught, Done, Match, Next: string;
+  Caught, Done, Match, Next, Exc: string;
   First, Last, E, I, T: Int;
   H: TExceptHandlerClause;
   V: TLocal;
@@ -2952,9 +3045,10 @@ var
 begin
   Done := NewLabel('endtry');
   First := BeginTry(nil, Caught);
+  Exc := FLastExcSlot;
   LowerStmts(AStmt.TryBody.Stmts);
   FTries.Delete(FTries.Count - 1);
-  Last := FTemps;
+  Last := FTmpLog.Count;
   if not FOpen then
     StartBlock(NewLabel('dead'));
   PopExcFrame();
@@ -3017,6 +3111,7 @@ begin
     B.Call('_Reraise', mtVoid, [B.R(E, mtPtr)]);
   Jump(Done);
   StartBlock(Done);
+  FFreeExc.Add(Exc);
 end;
 
 { Obj.Free() releases the reference a variable or a field of Self holds,
