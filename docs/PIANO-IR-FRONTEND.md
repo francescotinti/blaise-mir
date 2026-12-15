@@ -386,6 +386,19 @@ Nell'IR non servono istruzioni nuove: indirizzo dell'elemento = base + (indice �
 
 **Il risultato.** Quella routine scende a **7.648 byte** per attivazione e il compilatore dall'IR ricompila sé stesso identico.
 
-**Cosa resta, detto chiaramente.** 7.648 byte sono ancora 16 volte il frame di upstream. Il resto sono gli slot (un temporaneo contato per ogni risultato di chiamata tenuto fino a fine istruzione, i blocchi di `Format`, i buffer di `try`) e i registri con cella propria. Finché non si riducono anche quelli, una routine ricorsiva passata dall'IR regge una profondità di ricorsione più bassa di quella di upstream: un programma con annidamento molto profondo potrebbe esaurire lo stack con l'IR e non senza. Le verifiche attuali non lo misurano. È il primo lavoro da fare nella tappa 5 (condivisione degli slot dei temporanei, poi allocazione dei registri), e conviene aggiungere a `check.sh` un confronto delle dimensioni dei frame.
+**La misura su tutto il compilatore.** Confrontando il frame di ogni routine nei due binari (4.889 routine con un frame, 2.705 con dimensione diversa): la somma dei frame è **561.472 byte con l'IR contro 685.184 di upstream**, e il rapporto mediano è 0,5: di norma il frame dell'IR è più piccolo, perché upstream riserva spazio che l'IR non usa. Le eccezioni sono poche e grosse:
+
+| Routine | Frame IR | Frame upstream |
+|---|---|---|
+| `TX86_64Backend.EmitStmtBody` | 14.944 | 4.640 |
+| `TParser.ParseStmt` | 10.416 | 8.624 |
+| `TX86_64Backend.EmitExprToEax` | 7.648 | 480 |
+| `TArm64Assembler.EncodeInstr` | 5.008 | 352 |
+
+Sette routine superano i 4 KB (upstream ne ha già di quella taglia), 106 superano 1 KB.
+
+**Cosa resta, detto chiaramente.** Per quelle poche routine ricorsive il frame resta più grande di quello di upstream (fino a 16 volte): lì la profondità di ricorsione che lo stack regge è più bassa, e un sorgente con annidamento estremo potrebbe esaurire lo stack con l'IR e non senza. Le verifiche attuali non lo misurano. Il resto di quei frame sono gli slot (un temporaneo contato per ogni risultato di chiamata tenuto fino a fine istruzione, i blocchi di `Format`, i buffer di `try`) e i registri con cella propria: condividerli è il primo lavoro della tappa 5. Conviene anche aggiungere a `check.sh` il confronto dei frame fatto qui a mano.
+
+**Il binario.** Senza allocazione dei registri il codice è più lungo: il compilatore con le routine dell'IR pesa 11,0 MB contro 7,0 MB.
 
 **Una lezione sul metodo.** `check.sh` non ricostruiva `blaise-mir`: dopo una modifica all'emettitore ha verificato il binario vecchio. Ora lo ricostruisce sempre come prima cosa.
