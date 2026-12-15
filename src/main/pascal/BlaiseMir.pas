@@ -22,7 +22,7 @@ uses
   blaise.codegen, blaise.codegen.target, blaise.codegen.driver,
   blaise.codegen.native.driver,
   uUnitLoader, uUnitInterface, uUnitInterfaceIO, uSemanticExport,
-  uConfig, uToolchain,
+  uConfig, uToolchain, uDebugOPDF, uDebugFacts,
   mir.splice, mir.unwind, mir.instr, mir.print, mir.verify, mir.lower, mir.emit.x86_64;
 
 procedure Fail(const AMsg: string);
@@ -142,6 +142,8 @@ var
   MirFrom, MirUpTo, MirSeen: Int;   { --mir-range: the routines, counted in
                                       the order met, the IR may take }
   MirDone, MirSkipped: Int;
+  MirDebugLines: TStringList;       { with --debug-opdf: 'routine|label=line'
+                                      for each line marker the IR emitted }
 
 { Route one routine through the IR: lower it, verify the result, emit its
   body and splice it over the upstream one.  A routine the IR does not cover
@@ -173,6 +175,8 @@ var
   Unw: TUnwRoutine;
   Why, Shown: string;
   Env: TAsmEnv;
+  Marks: TStringList;
+  K: Int;
 begin
   if (MirOnly <> '') and (not SameText(MirOnly, ADecl.Name)) then
     Exit;
@@ -188,6 +192,7 @@ begin
     try
       Env := TAsmEnv.Create();
       Env.Module := AModule;
+      Env.WantLines := MirDebugLines <> nil;
       try
         Fn := LowerRoutine(ADecl, Env);
       finally
@@ -207,8 +212,18 @@ begin
       else
       begin
         Unw := TUnwRoutine.Create();
-        EmitX86_64(Fn, MirDone, Body, Unw);
-        AModule.ReplaceRoutine(Fn.Name, Body, Unw);
+        Marks := TStringList.Create();
+        try
+          if MirDebugLines <> nil then
+            EmitX86_64(Fn, MirDone, Body, Unw, Marks)
+          else
+            EmitX86_64(Fn, MirDone, Body, Unw);
+          AModule.ReplaceRoutine(Fn.Name, Body, Unw);
+          for K := 0 to Marks.Count - 1 do
+            MirDebugLines.Add(Fn.Name + '|' + Marks.Strings[K]);
+        finally
+          Marks.Free();
+        end;
         if EmitMir then
           WriteLn(MirFunctionText(Fn));
       end;
@@ -276,8 +291,12 @@ var
   Units, UnitIfaces: TObjectList;
   CG: ICodeGen;
   Module: TAsmModule;
-  AsmText, AsmFile, Err, Arg, CfgRtlSrc, CfgRtlCache, SrcDir, RTLSrc: string;
-  I, Eq, InTable: Int;
+  AsmText, AsmFile, Err, Arg, CfgRtlSrc, CfgRtlCache, SrcDir, RTLSrc, DebugText: string;
+  I, J, K, Eq, InTable: Int;
+  Rec: string;
+  DL: TDbgLine;
+  Facts: TDbgFacts;
+  OE: TOPDFEmitter;
 begin
   if (ParamCount() > 0) and (ParamStr(1) = '--backend') then
     DelegateToUpstream();
@@ -285,6 +304,7 @@ begin
   EmitMir := False;
   MirReport := False;
   MirOnly := '';
+  MirDebugLines := nil;
   MirFrom := 0;
   MirUpTo := 1000000000;
   MirSeen := 0;
@@ -348,6 +368,11 @@ begin
     begin
       MirEnabled := True;
       MirReport := True;
+    end
+    else if Arg = '--debug-opdf' then
+    begin
+      Opts.OPDFEnabled := True;
+      MirDebugLines := TStringList.Create();
     end
     else if (Arg = '--mir-range') and (I + 1 < ParamCount()) then
     begin
@@ -518,7 +543,46 @@ begin
     WriteLn(StdErr, Module.RoutineCount(), ' routines, ', InTable,
       ' with managed slots in the unwind table');
   end;
+  DebugText := '';
+  if Opts.OPDFEnabled and (CG.GetDebugFacts() <> nil) then
+  begin
+    { Upstream's debug facts describe the bodies upstream wrote.  For a
+      routine the IR replaced, the statement labels are gone and the frame
+      is laid out differently.  Its lines become the IR's own markers; its
+      variables are dropped rather than left pointing at the wrong places
+      of the frame. }
+    Facts := CG.GetDebugFacts();
+    for I := 0 to Module.RoutineCount() - 1 do
+      if Module.Routine(I).Replaced then
+        for J := 0 to Facts.Funcs.Count - 1 do
+          if TDbgFunc(Facts.Funcs.Items[J]).SymbolName = Module.Routine(I).Name then
+          begin
+            TDbgFunc(Facts.Funcs.Items[J]).Lines.Clear();
+            TDbgFunc(Facts.Funcs.Items[J]).Vars.Clear();
+            for K := 0 to MirDebugLines.Count - 1 do
+            begin
+              Rec := MirDebugLines.Strings[K];
+              if Copy(Rec, 0, Length(Module.Routine(I).Name) + 1) <> Module.Routine(I).Name + '|' then
+                Continue;
+              Rec := Copy(Rec, Length(Module.Routine(I).Name) + 1, Length(Rec));
+              DL := TDbgLine.Create();
+              DL.LabelName := Copy(Rec, 0, Pos('=', Rec));
+              DL.Line := StrToInt(Copy(Rec, Pos('=', Rec) + 1, Length(Rec)));
+              DL.Col := 1;
+              TDbgFunc(Facts.Funcs.Items[J]).Lines.Add(DL);
+            end;
+          end;
+    OE := TOPDFEmitter.Create(Prog, SourceFile);
+    try
+      OE.SetFacts(Facts);
+      DebugText := OE.GetOutput();
+    finally
+      OE.Free();
+    end;
+  end;
   AsmText := Module.Text();
+  if DebugText <> '' then
+    AsmText := AsmText + LineEnding + DebugText;
   Module.Free();
 
   if EmitAsm then

@@ -82,6 +82,8 @@ begin
       moRetain, moRelease:
         Result := Head + ' ' + MirArcKindName(AInstr.ArcKind) + ' ' +
           MirOperandText(AInstr.Arg(0));
+      moLine:
+        Result := Head + ' ' + MirOperandText(AInstr.Arg(0));
       moBoundsCheck:
         Result := Head + ' ' + T + ' ' + MirOperandText(AInstr.Arg(0)) + ', ' +
           MirOperandText(AInstr.Arg(1));

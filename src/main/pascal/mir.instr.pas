@@ -37,6 +37,9 @@ unit mir.instr;
   stops where control reaches the function's last block, which is its
   epilogue: the one block with a ret, releasing the slots itself.
 
+  'line 42' marks where the code of source line 42 begins.  It computes
+  nothing; an emitter asked for debug information puts a label there.
+
   'try $buf, body, handler' is a terminator.  It pushes the exception frame
   that lives in the slot $buf (512 bytes, aligned to 16) and goes on in
   body.  While that frame is pushed, an exception raised here or in a callee
@@ -61,7 +64,7 @@ type
     moSExt, moZExt, moTrunc, moSIToFP, moFPToSI, moFPExt, moFPTrunc, moBitcast,
     moLoad, moStore, moSlotAddr, moSymAddr,
     moCall, moCallInd,
-    moRetain, moRelease, moBoundsCheck,
+    moRetain, moRelease, moBoundsCheck, moLine,
     moBr, moCondBr, moTry, moRet, moUnreachable);
 
   TMirCond = (mcEq, mcNe, mcSLt, mcSLe, mcSGt, mcSGe, mcULt, mcULe, mcUGt, mcUGe);
@@ -197,6 +200,7 @@ begin
     moRetain: Result := 'retain';
     moRelease: Result := 'release';
     moBoundsCheck: Result := 'boundscheck';
+    moLine: Result := 'line';
     moBr: Result := 'br';
     moCondBr: Result := 'condbr';
     moTry: Result := 'try';

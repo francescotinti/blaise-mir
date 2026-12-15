@@ -383,6 +383,8 @@ begin
             Error('unknown reference kind ''' + T + '''');
           I.Args.Add(ParseOperand(mtPtr));
         end;
+      moLine:
+        I.Args.Add(ParseOperand(mtI64));
       moBoundsCheck:
         begin
           I.Typ := ParseType();

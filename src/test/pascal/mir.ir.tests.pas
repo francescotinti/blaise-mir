@@ -46,6 +46,7 @@ type
     procedure TestManagedSlotMustHoldOneReference;
     procedure TestFunctionWithManagedSlotsReturnsFromItsLastBlock;
     procedure TestTryRoundTrips;
+    procedure TestLineMarkerRoundTrips;
     procedure TestTryNeedsAnExceptionFrameSlot;
     procedure TestRegisterAssignedInATryBodyIsNotAssignedInItsHandler;
   end;
@@ -516,6 +517,26 @@ const
     endtry1:
       br exit
     exit:
+      ret i64 %1
+    }
+    ''';
+var
+  M: TMirModule;
+begin
+  M := ParseMirModule(SRC);
+  AssertEquals(Norm(SRC), Norm(MirModuleText(M)));
+  AssertEquals('', Errors(SRC));
+  M.Free();
+end;
+
+procedure TMirIrTests.TestLineMarkerRoundTrips;
+const
+  SRC = '''
+    func @F(%0: i64): i64 {
+    entry:
+      line 12
+      %1 = add i64 %0, 1
+      line 13
       ret i64 %1
     }
     ''';

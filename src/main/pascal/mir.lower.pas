@@ -76,6 +76,8 @@ type
     refers to them by the labels upstream gave them. }
   TMirEnv = class
   public
+    { Asks for a line marker before each statement, for debug information. }
+    WantLines: Boolean;
     { The label of the pooled literal AValue, '' when there is none. }
     function StringLabel(const AValue: string): string; virtual;
     function HasSymbol(const AName: string): Boolean; virtual;
@@ -2421,6 +2423,9 @@ begin
     Exit;
   if not FOpen then
     StartBlock(NewLabel('dead'));
+  if (FEnv <> nil) and FEnv.WantLines and (AStmt.Line > 0) and
+     not (AStmt is TCompoundStmt) then
+    B.Line(AStmt.Line);
   if AStmt is TCompoundStmt then
     LowerStmts(TCompoundStmt(AStmt).Stmts)
   else if AStmt is TAssignment then

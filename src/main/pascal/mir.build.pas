@@ -65,6 +65,7 @@ type
     procedure Ret(ATyp: TMirType; AValue: TMirOperand);
     procedure RetVoid;
     procedure Unreachable;
+    procedure Line(ALine: Int);
   end;
 
 implementation
@@ -356,6 +357,14 @@ end;
 procedure TMirBuilder.RetVoid;
 begin
   Emit(moRet, mtVoid, False);
+end;
+
+procedure TMirBuilder.Line(ALine: Int);
+var
+  I: TMirInstr;
+begin
+  I := Emit(moLine, mtVoid, False);
+  I.Args.Add(Imm(ALine, mtI64));
 end;
 
 procedure TMirBuilder.Unreachable;
