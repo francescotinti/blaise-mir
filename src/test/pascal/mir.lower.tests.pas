@@ -48,6 +48,7 @@ type
     procedure TestIsAsksTheRuntime;
     procedure TestConstructorCallHoldsTheInstanceWhileTheBodyRuns;
     procedure TestRaiseOfABorrowedObjectRetainsIt;
+    procedure TestConcatenationTakesTheFirstReferenceOnItsResult;
     procedure TestEmitterFramesEveryRegister;
   end;
 
@@ -995,6 +996,35 @@ begin
   T := Lower(CTOR_SOURCE, 'Fail');
   AssertContains('retain class %3', T);
   AssertContains('call void @_Raise(ptr %3)', T);
+end;
+
+procedure TMirLowerTests.TestConcatenationTakesTheFirstReferenceOnItsResult;
+begin
+  AssertEquals(Trim('''
+    func @Join(%0: ptr, %1: ptr): ptr {
+      slot $result 8 8 managed string
+    entry:
+      %2 = call ptr @_StringConcat(ptr %0, ptr %1)
+      retain string %2
+      %3 = slotaddr $result
+      %4 = load ptr, %3
+      release string %4
+      store ptr %2, %3
+      br exit
+    exit:
+      %5 = slotaddr $result
+      %6 = load ptr, %5
+      ret ptr %6
+    }
+    '''), Lower('''
+    program P;
+    function Join(const A, B: string): string;
+    begin
+      Result := A + B;
+    end;
+    begin
+    end.
+    ''', 'Join'));
 end;
 
 procedure TMirLowerTests.TestEmitterFramesEveryRegister;

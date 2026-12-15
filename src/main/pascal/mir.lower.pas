@@ -107,6 +107,10 @@ type
                                     reference this routine must release or
                                     hand on }
     FCallOwned: Boolean;          { the same, for what LowerCall returned }
+    FFresh: Boolean;              { the value LowerExpr just returned is a
+                                    string the runtime made, on which this
+                                    routine took the first reference }
+    FCallFresh: Boolean;          { the same, for what LowerFuncCall returned }
     FTemps: Int;
     FHeld: TStringList;           { slots of the temporaries held for the
                                     calls being lowered, innermost last }
@@ -168,7 +172,10 @@ type
     function LowerDivision(AExpr: TBinaryExpr; L, R: TMirOperand): TMirOperand;
     function LowerBinary(AExpr: TBinaryExpr): TMirOperand;
     function LowerFuncCall(ACall: TFuncCallExpr): TMirOperand;
-    function LowerBuiltin(ACall: TFuncCallExpr): TMirOperand;
+    function LowerBuiltin(ACall: TFuncCallExpr; out AFresh: Boolean): TMirOperand;
+    function StringOperand(AExpr: TASTExpr): TMirOperand;
+    function FreshString(AReg: Int): TMirOperand;
+    function LowerConcat(AExpr: TBinaryExpr): TMirOperand;
     function LowerExpr(AExpr: TASTExpr): TMirOperand;
     function LowerInt(AExpr: TASTExpr; const AWhat: string): TMirOperand;
     function LowerCondition(AExpr: TASTExpr): TMirOperand;
@@ -879,13 +886,23 @@ end;
   _FieldCleanup_): the class's name, behind its unit's when the unit
   declares it.  Found by asking which one upstream emitted. }
 function TLowering.ClassStem(AType: TTypeDesc): string;
+var
+  I: Int;
 begin
-  if (AType = nil) or (AType.Kind <> tyClass) or (AType.Name = '') or
-     (Pos('<', AType.Name) >= 0) or (FEnv = nil) then
-    Unsupported('symbols of something that is not a plain class');
+  if (AType = nil) or (AType.Kind <> tyClass) or (AType.Name = '') or (FEnv = nil) then
+    Unsupported('symbols of something that is not a class');
   Result := '';
-  if AType.OwningUnit <> '' then
-    Result := CodegenMangle(AType.OwningUnit) + '_' + CodegenMangle(AType.Name);
+  { an instance of a generic class has no unit in its name; a unit's dots
+    become underscores }
+  if (AType.OwningUnit <> '') and (Pos('<', AType.Name) < 0) then
+  begin
+    for I := 0 to Length(AType.OwningUnit) - 1 do
+      if Copy(AType.OwningUnit, I, 1) = '.' then
+        Result := Result + '_'
+      else
+        Result := Result + Copy(AType.OwningUnit, I, 1);
+    Result := Result + '_' + CodegenMangle(AType.Name);
+  end;
   if (Result = '') or (not FEnv.HasSymbol('typeinfo_' + Result)) then
     Result := CodegenMangle(AType.Name);
   if not FEnv.HasSymbol('typeinfo_' + Result) then
@@ -1141,7 +1158,10 @@ begin
 end;
 
 function TLowering.LowerFuncCall(ACall: TFuncCallExpr): TMirOperand;
+var
+  Fresh: Boolean;
 begin
+  FCallFresh := False;
   Result := nil;
   FCallOwned := False;
   if (ACall.LoweredCall <> nil) or ACall.IsIndirectCall or
@@ -1159,22 +1179,136 @@ begin
       Unsupported('procedure ' + ACall.Name + ' used as a value');
     Exit;
   end;
-  if ACall.ResolvesToUserRoutine or (ACall.Args.Count <> 1) then
+  if ACall.ResolvesToUserRoutine or (ACall.Args.Count < 1) then
     Unsupported('call to built-in or unresolved routine ' + ACall.Name);
-  Result := LowerBuiltin(ACall);
+  Result := LowerBuiltin(ACall, Fresh);
   { what a cast or a built-in yields is not a reference a call handed over,
-    whatever its argument was }
-  FCallOwned := False;
+    whatever its argument was: it is owned only when the runtime made it }
+  FCallOwned := Fresh;
+  FCallFresh := Fresh;
 end;
 
-function TLowering.LowerBuiltin(ACall: TFuncCallExpr): TMirOperand;
+{ A string operand of a runtime routine.  One this routine owns is held
+  until the routine returns. }
+function TLowering.StringOperand(AExpr: TASTExpr): TMirOperand;
+begin
+  if (AExpr.ResolvedType = nil) or (AExpr.ResolvedType.Kind <> tyString) then
+    Unsupported('string built-in on something that is not a string');
+  Result := LowerExpr(AExpr);
+  if Result.Typ <> mtPtr then
+    Unsupported('string built-in on something that is not a string');
+  if FOwned then
+    HoldTemp(Result, AExpr.ResolvedType);
+end;
+
+{ The runtime's string routines return a string nobody owns yet.  Taking
+  the first reference at once makes it a value this routine owns, like a
+  call's result: stored it is handed over, used it is released. }
+function TLowering.FreshString(AReg: Int): TMirOperand;
+begin
+  B.Retain(akString, B.R(AReg, mtPtr));
+  Result := B.R(AReg, mtPtr);
+end;
+
+function TLowering.LowerConcat(AExpr: TBinaryExpr): TMirOperand;
 var
-  Arg: TMirOperand;
-  ArgType: TTypeDesc;
+  L, R: TMirOperand;
   Mark: Int;
 begin
+  Mark := FHeld.Count;
+  L := StringOperand(AExpr.Left);
+  R := StringOperand(AExpr.Right);
+  Result := B.R(B.Call('_StringConcat', mtPtr, [L, R]), mtPtr);
+  DropTemps(Mark);
+  Result := FreshString(Result.Reg);
+end;
+
+function TLowering.LowerBuiltin(ACall: TFuncCallExpr; out AFresh: Boolean): TMirOperand;
+var
+  Arg, Arg2, Arg3: TMirOperand;
+  ArgType: TTypeDesc;
+  Mark: Int;
+  Name: string;
+begin
   Result := nil;
+  AFresh := False;
+  Name := LowerCase(ACall.Name);
   ArgType := TASTExpr(ACall.Args.Items[0]).ResolvedType;
+  Mark := FHeld.Count;
+  if (not ACall.IsTypeCast) and (ACall.Args.Count = 2) and
+     ((Name = 'sametext') or (Name = 'pos')) then
+  begin
+    Arg := StringOperand(TASTExpr(ACall.Args.Items[0]));
+    Arg2 := StringOperand(TASTExpr(ACall.Args.Items[1]));
+    if Name = 'sametext' then
+      Result := B.R(B.Call('_StringSameText', mtI8, [Arg, Arg2]), mtI8)
+    else
+      Result := B.R(B.Call('_StringPos', mtI64, [Arg, Arg2]), mtI64);
+    DropTemps(Mark);
+    Exit;
+  end;
+  if (not ACall.IsTypeCast) and (ACall.Args.Count = 3) and (Name = 'copy') and
+     (ArgType <> nil) and (ArgType.Kind = tyString) then
+  begin
+    Arg := StringOperand(TASTExpr(ACall.Args.Items[0]));
+    Arg2 := LowerInt(TASTExpr(ACall.Args.Items[1]), 'Copy');
+    Arg3 := LowerInt(TASTExpr(ACall.Args.Items[2]), 'Copy');
+    Result := B.R(B.Call('_StringCopy', mtPtr, [Arg, Arg2, Arg3]), mtPtr);
+    DropTemps(Mark);
+    Result := FreshString(Result.Reg);
+    AFresh := True;
+    Exit;
+  end;
+  if ACall.Args.Count <> 1 then
+    Unsupported('call to built-in or unresolved routine ' + ACall.Name);
+  if (not ACall.IsTypeCast) and
+     ((Name = 'uppercase') or (Name = 'lowercase') or (Name = 'trim')) then
+  begin
+    Arg := StringOperand(TASTExpr(ACall.Args.Items[0]));
+    if Name = 'uppercase' then
+      Result := B.R(B.Call('_StringUpperCase', mtPtr, [Arg]), mtPtr)
+    else if Name = 'lowercase' then
+      Result := B.R(B.Call('_StringLowerCase', mtPtr, [Arg]), mtPtr)
+    else
+      Result := B.R(B.Call('_StringTrim', mtPtr, [Arg]), mtPtr);
+    DropTemps(Mark);
+    Result := FreshString(Result.Reg);
+    AFresh := True;
+    Exit;
+  end;
+  if (not ACall.IsTypeCast) and (Name = 'inttostr') and (KindOf(ArgType) = vkInt) then
+  begin
+    { the runtime's 32-bit routine reads the low half of its argument }
+    Arg := LowerInt(TASTExpr(ACall.Args.Items[0]), 'IntToStr');
+    if ArgType.Kind in [tyInt64, tyUInt32] then
+      Result := B.R(B.Call('_Int64ToStr', mtPtr, [Arg]), mtPtr)
+    else if ArgType.Kind = tyUInt64 then
+      Result := B.R(B.Call('_UInt64ToStr', mtPtr, [Arg]), mtPtr)
+    else
+      Result := B.R(B.Call('_IntToStr', mtPtr, [Arg]), mtPtr);
+    Result := FreshString(Result.Reg);
+    AFresh := True;
+    Exit;
+  end;
+  if (not ACall.IsTypeCast) and (Name = 'chr') and (KindOf(ArgType) = vkInt) and
+     (ACall.ResolvedType <> nil) and (ACall.ResolvedType.Kind = tyString) then
+  begin
+    Arg := LowerInt(TASTExpr(ACall.Args.Items[0]), 'Chr');
+    Result := FreshString(B.Call('_Chr', mtPtr, [Arg]));
+    AFresh := True;
+    Exit;
+  end;
+  if (not ACall.IsTypeCast) and ((Name = 'strtoint') or (Name = 'strtoint64')) then
+  begin
+    Arg := StringOperand(TASTExpr(ACall.Args.Items[0]));
+    if Name = 'strtoint' then
+      Result := B.R(B.Convert(moSExt, mtI64,
+        B.R(B.Call('_StrToIntChecked', mtI32, [Arg]), mtI32)), mtI64)
+    else
+      Result := B.R(B.Call('_StrToInt64Checked', mtI64, [Arg]), mtI64);
+    DropTemps(Mark);
+    Exit;
+  end;
   if ACall.IsTypeCast then
   begin
     { a cast between integer types re-extends the value from the target }
@@ -1241,9 +1375,11 @@ var
   Inner: TMirOperand;
   Owned: Boolean;
   Lbl: string;
+  Fresh: Boolean;
 begin
   Result := nil;
   Owned := False;
+  Fresh := False;
   if AExpr is TIntLiteral then
   begin
     if (AExpr.ResolvedType <> nil) and (KindOf(AExpr.ResolvedType) <> vkInt) then
@@ -1355,6 +1491,13 @@ begin
       Unsupported('procedure ' + TInheritedCallExpr(AExpr).Name + ' used as a value');
     Owned := FCallOwned;
   end
+  else if (AExpr is TBinaryExpr) and (TBinaryExpr(AExpr).Op = boAdd) and
+          (AExpr.ResolvedType <> nil) and (AExpr.ResolvedType.Kind = tyString) then
+  begin
+    Result := LowerConcat(TBinaryExpr(AExpr));
+    Owned := True;
+    Fresh := True;
+  end
   else if AExpr is TBinaryExpr then
     Result := LowerBinary(TBinaryExpr(AExpr))
   else if AExpr is TNotExpr then
@@ -1380,10 +1523,18 @@ begin
   begin
     Result := LowerFuncCall(TFuncCallExpr(AExpr));
     Owned := FCallOwned;
+    Fresh := FCallFresh;
   end
   else
     Unsupported('expression ' + AExpr.ClassName);
+  { A second opinion on who owns a managed value: upstream's own rule.  A
+    string the runtime made is the one case it calls unowned, and there the
+    reference is the one FreshString took. }
+  if IsManaged(AExpr.ResolvedType) and (Result.Typ = mtPtr) and
+     ((Owned and not Fresh) <> ArcExprOwnsRef(AExpr)) then
+    Unsupported('ownership of ' + AExpr.ClassName + ' that upstream sees differently');
   FOwned := Owned;
+  FFresh := Fresh;
 end;
 
 function TLowering.LowerInt(AExpr: TASTExpr; const AWhat: string): TMirOperand;

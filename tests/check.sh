@@ -75,6 +75,12 @@ echo "ok  ir: receiver, arguments and indexed properties are evaluated in the sa
 ./ctor.mir > ctor.mir.out
 cmp ctor.up.out ctor.mir.out
 echo "ok  ir: constructor calls, Free and raise give the same output, also when a constructor raises"
+"$UP" --source strops.pas --no-incremental --output strops.up
+"$MIR" --source strops.pas --output strops.mir --mir
+./strops.up > strops.up.out
+./strops.mir > strops.mir.out
+cmp strops.up.out strops.mir.out
+echo "ok  ir: concatenation and the runtime's string routines give the same output"
 if [ "$1" = "--self" ]; then
   SRC=$OLDPWD/upstream/compiler/src/main/pascal
   STD=$OLDPWD/upstream/stdlib/src/main/pascal
