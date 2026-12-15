@@ -139,6 +139,8 @@ end;
 var
   MirEnabled, EmitMir, MirReport: Boolean;
   MirOnly: string;
+  MirFrom, MirUpTo, MirSeen: Int;   { --mir-range: the routines, counted in
+                                      the order met, the IR may take }
   MirDone, MirSkipped: Int;
 
 { Route one routine through the IR: lower it, verify the result, emit its
@@ -176,6 +178,9 @@ begin
     Exit;
   if ADecl.Body = nil then
     Exit;   { a forward or interface declaration: the definition follows }
+  Inc(MirSeen);
+  if (MirSeen <= MirFrom) or (MirSeen > MirUpTo) then
+    Exit;
   Why := '';
   Fn := nil;
   Body := TStringList.Create();
@@ -280,6 +285,9 @@ begin
   EmitMir := False;
   MirReport := False;
   MirOnly := '';
+  MirFrom := 0;
+  MirUpTo := 1000000000;
+  MirSeen := 0;
   MirDone := 0;
   MirSkipped := 0;
   SourceFile := '';
@@ -340,6 +348,15 @@ begin
     begin
       MirEnabled := True;
       MirReport := True;
+    end
+    else if (Arg = '--mir-range') and (I + 1 < ParamCount()) then
+    begin
+      { to find the routine behind a difference: only routines FROM+1 to
+        UPTO, in the order the program is walked, go through the IR }
+      MirEnabled := True;
+      MirFrom := StrToInt(ParamStr(I + 1));
+      MirUpTo := StrToInt(ParamStr(I + 2));
+      I := I + 2;
     end
     else if (Arg = '--mir-only') and (I < ParamCount()) then
     begin

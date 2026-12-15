@@ -4,6 +4,7 @@
 #   ./tests/check.sh --self   also the upstream compiler itself (about a minute)
 set -e
 cd "$(dirname "$0")/.."
+HERE=$PWD
 UP=$PWD/upstream/compiler/target/blaise
 MIR=$PWD/target/blaise-mir
 W=$(mktemp -d)
@@ -117,6 +118,28 @@ echo "ok  ir: string subscripts and set membership give the same output"
 cmp manyargs.up.out manyargs.mir.out
 echo "ok  ir: arguments past the sixth, passed on the stack, give the same output"
 echo "ok  ir: try/finally and try/except give the same output, temporaries and exception objects dying at the same moments"
+# Output alone does not show a reference that is never released, least of
+# all a string, which has no destructor to print.  So each program is run
+# again under gdb, counting entries to the runtime's allocation and release
+# routines: the IR build must allocate and free exactly as upstream's does.
+if command -v gdb > /dev/null; then
+  N=0
+  for P in *.mir; do
+    P="${P%.mir}"
+    [ -x "$P.up" ] || continue
+    U="$("$HERE/tests/heapcount.sh" "./$P.up")"
+    M="$("$HERE/tests/heapcount.sh" "./$P.mir")"
+    if [ "$U" != "$M" ]; then
+      echo "FAIL heap: $P allocates and frees differently: upstream $U, IR $M"
+      exit 1
+    fi
+    N=$((N + 1))
+  done
+  echo "ok  heap: $N programs allocate and free the same number of blocks in both builds"
+else
+  echo "skip heap: gdb not found, allocations and frees not compared"
+fi
+
 if [ "$1" = "--self" ]; then
   SRC=$OLDPWD/upstream/compiler/src/main/pascal
   STD=$OLDPWD/upstream/stdlib/src/main/pascal
@@ -128,4 +151,19 @@ if [ "$1" = "--self" ]; then
   ./blaise.ir --source "$SRC/Blaise.pas" --unit-path "$SRC" --unit-path "$STD" --rtl-src "$SRC" --no-incremental --output blaise.byir
   cmp blaise.up blaise.byir
   echo "ok  self: the compiler with IR routines ($(tail -1 self.rep)) rebuilds the compiler identically"
+  # The same compiler with and without IR routines, compiling one program:
+  # the blocks still allocated at the end must be as many.  The totals are
+  # not compared: they move by a few blocks from one run to the next,
+  # whichever compiler runs.
+  if command -v gdb > /dev/null; then
+    live() { "$HERE/tests/heapcount.sh" "$@" | awk '{ print $1 - $3, $2 - $4 }'; }
+    U="$(live ./blaise.up --source formats.pas --unit-path "$STD" --no-incremental --output heap.up)"
+    M="$(live ./blaise.ir --source formats.pas --unit-path "$STD" --no-incremental --output heap.ir)"
+    if [ "$U" != "$M" ] || [ -z "$U" ]; then
+      echo "FAIL heap: the compiler with IR routines ends with other blocks allocated: without $U, with $M"
+      exit 1
+    fi
+    cmp heap.up heap.ir
+    echo "ok  heap: the compiler with IR routines ends a compilation with as many blocks allocated ($U)"
+  fi
 fi
