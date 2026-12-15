@@ -274,6 +274,7 @@ Stato in `~/IdeaProjects/blaise-mir` al commit `6d64f54`: 64 test di unità verd
 | Array che sono campi: elementi letti e scritti con i controlli sui limiti, `Length`/`High`/`Low`, `SetLength` (sezione 15) | 2639 su 3193 (83%) |
 | Puntatori: `PChar`, aritmetica, `P^` letto e scritto, cast tra puntatori, `Inc`/`Dec`, `OrdAt` | 2688 su 3193 (84%) |
 | Costanti stringa, `PChar` di una stringa, cast tra puntatori e interi a 64 bit | 2727 su 3193 (85%) |
+| `Write`/`WriteLn`, membri `static` (metodi e variabili), `ClassName`; celle del frame condivise (sezione 16) | 2764 su 3193 (87%) |
 
 Il denominatore è passato da 890 a 3193 quando i metodi delle classi sono diventati candidati. A ogni incremento il compilatore di upstream costruito con `--mir` ricompila se stesso in modo identico, byte per byte, al compilatore costruito da upstream.
 
@@ -374,3 +375,17 @@ Nell'IR non servono istruzioni nuove: indirizzo dell'elemento = base + (indice �
 **Il perimetro.** Solo array che sono **campi** (di `Self` o di un altro oggetto): lì l'array non è posseduto dal frame, quindi non serve conteggio dei riferimenti sull'array stesso. L'indice non deve contenere chiamate (l'ordine di upstream in quel caso non è stato verificato). `SetLength` passa al runtime la routine che gestisce gli elementi contati, per stringhe e oggetti; altri elementi contati sono rifiutati.
 
 **Fuori, per ora:** array locali e parametri (serve il conteggio dei riferimenti dell'array e la sua voce nella tabella di unwind: il tipo `akDynArray` esiste già nell'IR), array aperti (`array of T` come parametro, che viaggia come coppia puntatore e `High`), array globali, array a più dimensioni.
+
+## 16. La dimensione dei frame (15 dicembre 2026)
+
+**Il guasto.** Tolto l'ultimo ostacolo a `TX86_64Backend.EmitExprToEax` (l'emettitore ricorsivo delle espressioni, una delle routine più lunghe del compilatore), il compilatore costruito dall'IR andava in *segmentation fault* compilando qualsiasi programma. L'ha trovato l'auto-ricompilazione di `check.sh --self`; la routine è stata individuata per bisezione con `--mir-range` (12 ricostruzioni).
+
+**La causa.** Nessun errore di traduzione: lo stack. L'emettitore teneva ogni registro dell'IR in una cella propria del frame, quindi il frame cresceva con la lunghezza della routine: per quella routine **107.344 byte per attivazione, contro i 480 di upstream**. Essendo ricorsiva, esauriva gli 8 MB di stack.
+
+**Il rimedio: `mir.homes`.** Quasi tutti i registri sono il valore di un passo di un'espressione: definiti una volta, letti più avanti nello stesso blocco e mai più. Un registro così è morto dopo l'ultimo uso e la sua cella può servire al successivo. Il passo assegna a questi registri celle prese da una riserva che ogni blocco ricomincia da capo; ogni altro registro (un parametro, uno assegnato più volte, uno letto in un altro blocco o prima della sua definizione in un ciclo) tiene una cella sua. La cella scritta da un'istruzione non è mai una di quelle che legge. È indipendente dal processore, quindi servirà tale e quale ad arm64.
+
+**Il risultato.** Quella routine scende a **7.648 byte** per attivazione e il compilatore dall'IR ricompila sé stesso identico.
+
+**Cosa resta, detto chiaramente.** 7.648 byte sono ancora 16 volte il frame di upstream. Il resto sono gli slot (un temporaneo contato per ogni risultato di chiamata tenuto fino a fine istruzione, i blocchi di `Format`, i buffer di `try`) e i registri con cella propria. Finché non si riducono anche quelli, una routine ricorsiva passata dall'IR regge una profondità di ricorsione più bassa di quella di upstream: un programma con annidamento molto profondo potrebbe esaurire lo stack con l'IR e non senza. Le verifiche attuali non lo misurano. È il primo lavoro da fare nella tappa 5 (condivisione degli slot dei temporanei, poi allocazione dei registri), e conviene aggiungere a `check.sh` un confronto delle dimensioni dei frame.
+
+**Una lezione sul metodo.** `check.sh` non ricostruiva `blaise-mir`: dopo una modifica all'emettitore ha verificato il binario vecchio. Ora lo ricostruisce sempre come prima cosa.

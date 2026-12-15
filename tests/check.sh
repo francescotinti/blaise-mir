@@ -1,10 +1,12 @@
 #!/bin/sh
-# Stage-0 checks: blaise-mir must reproduce the pinned upstream compiler.
+# Builds blaise-mir, then checks it against the pinned upstream compiler.
 #   ./tests/check.sh          the two sample programs and the splice
 #   ./tests/check.sh --self   also the upstream compiler itself (about a minute)
 set -e
 cd "$(dirname "$0")/.."
 HERE=$PWD
+# always the driver of the sources as they are now: a stale one checks nothing
+./build.sh > /dev/null
 UP=$PWD/upstream/compiler/target/blaise
 MIR=$PWD/target/blaise-mir
 W=$(mktemp -d)
@@ -111,14 +113,14 @@ echo "ok  ir: plain records (locals, parameters, fields, copies) give the same o
 ./globals.mir > globals.mir.out
 cmp globals.up.out globals.mir.out
 echo "ok  ir: module-level variables give the same output"
-for P in paths frees arrays pointers; do
+for P in paths frees arrays pointers output; do
   "$UP" --source $P.pas --no-incremental --output $P.up
   "$MIR" --source $P.pas --output $P.mir --mir
   ./$P.up > $P.up.out
   ./$P.mir > $P.mir.out
   cmp $P.up.out $P.mir.out
 done
-echo "ok  ir: path routines, SizeOf, Free on fields and var parameters, arrays in fields, pointers give the same output"
+echo "ok  ir: path routines, SizeOf, Free on fields and var parameters, arrays in fields, pointers, Write and static members give the same output"
 "$UP" --source places.pas --no-incremental --output places.up
 "$MIR" --source places.pas --output places.mir --mir
 ./places.up > places.up.out
