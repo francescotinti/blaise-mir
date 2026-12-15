@@ -105,6 +105,12 @@ echo "ok  ir: Format gives the same output"
 ./records.mir > records.mir.out
 cmp records.up.out records.mir.out
 echo "ok  ir: plain records (locals, parameters, fields, copies) give the same output"
+"$UP" --source globals.pas --no-incremental --output globals.up
+"$MIR" --source globals.pas --output globals.mir --mir
+./globals.up > globals.up.out
+./globals.mir > globals.mir.out
+cmp globals.up.out globals.mir.out
+echo "ok  ir: module-level variables give the same output"
 "$UP" --source places.pas --no-incremental --output places.up
 "$MIR" --source places.pas --output places.mir --mir
 ./places.up > places.up.out

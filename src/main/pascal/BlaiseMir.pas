@@ -155,11 +155,58 @@ type
     Module: TAsmModule;     { not owned }
     function StringLabel(const AValue: string): string; override;
     function HasSymbol(const AName: string): Boolean; override;
+    function GlobalLabel(const AName: string): string; override;
   end;
+
+var
+  MirUnitNames: TStringList;        { the units of the program, for the labels
+                                      of their variables }
 
 function TAsmEnv.StringLabel(const AValue: string): string;
 begin
   Result := Module.StringLabel(AValue);
+end;
+
+{ Upstream gives a module-level variable its bare name, its name behind its
+  unit's prefix, or '__pv_' and its name when a routine is called the same.
+  Which one is decided by rules private to its backend, so this does not
+  decide: it answers when exactly one of those labels exists and no routine
+  is called that. }
+function TAsmEnv.GlobalLabel(const AName: string): string;
+var
+  I, J: Int;
+  C, U: string;
+
+  procedure Candidate(const ALabel: string);
+  begin
+    if Module.HasLabel(ALabel) and (ALabel <> Result) then
+    begin
+      if Result = '' then
+        Result := ALabel
+      else
+        Result := '?';
+    end;
+  end;
+
+begin
+  Result := '';
+  Candidate(AName);
+  Candidate('__pv_' + AName);
+  if MirUnitNames <> nil then
+    for I := 0 to MirUnitNames.Count - 1 do
+    begin
+      U := MirUnitNames.Strings[I];
+      C := '';
+      for J := 0 to Length(U) - 1 do
+        if Copy(U, J, 1) = '.' then
+          C := C + '_'
+        else
+          C := C + Copy(U, J, 1);
+      if Result <> '?' then
+        Candidate(C + '_' + AName);
+    end;
+  if (Result = '?') or ((Result <> '') and (Module.Find(Result) <> nil)) then
+    Result := '';
 end;
 
 function TAsmEnv.HasSymbol(const AName: string): Boolean;
@@ -504,6 +551,10 @@ begin
   Module := TAsmModule.Create(AsmText);
   if MirEnabled then
   begin
+    MirUnitNames := TStringList.Create();
+    if Units <> nil then
+      for I := 0 to Units.Count - 1 do
+        MirUnitNames.Add(TUnit(Units.Items[I]).Name);
     if Units <> nil then
       for I := 0 to Units.Count - 1 do
       begin

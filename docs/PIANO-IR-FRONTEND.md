@@ -269,6 +269,7 @@ Stato in `~/IdeaProjects/blaise-mir` al commit `6d64f54`: 64 test di unità verd
 | Campi come destinazione (`Inc`/`Dec`, argomenti `var`/`out`), confronto con l'oggetto restituito da una chiamata | 2331 su 3193 (73%) |
 | Record semplici: locali, parametri, campi, copie (progetto alla sezione 13) | 2381 su 3193 (75%) |
 | Campi di record con contenuto gestito, raggiunti per indirizzo | 2478 su 3193 (78%) |
+| Variabili globali: lettura, scrittura, `Inc`/`Dec`, per riferimento, campi (sezione 14) | 2501 su 3193 (78%) |
 
 Il denominatore è passato da 890 a 3193 quando i metodi delle classi sono diventati candidati. A ogni incremento il compilatore di upstream costruito con `--mir` ricompila se stesso in modo identico, byte per byte, al compilatore costruito da upstream.
 
@@ -346,3 +347,11 @@ Il rilascio del temporaneo sovrascrive il registro che tiene il selettore. L'IR 
 **Il perimetro: solo record "semplici".** Un record che contiene stringhe, oggetti, interfacce o array dinamici non si copia con `memcpy`: ogni campo gestito va trattenuto e rilasciato, e il record va pulito all'uscita e durante l'unwind. La domanda "è semplice?" è girata a upstream (`ArcTypeHasManagedContent`), così i due lati non possono divergere. Ma la distinzione riguarda la *copia*, non l'*accesso*: leggere o scrivere un campo di un record con contenuto gestito è lo stesso calcolo di indirizzo, e scrivere un suo campo stringa segue le regole di un campo di oggetto. Quindi un record con contenuto gestito è ammesso dove è solo un indirizzo (campo di un oggetto, parametro `var`, argomento passato a un'altra routine) e rifiutato dove andrebbe copiato o posseduto dal frame (locale, parametro per valore o `const`, assegnazione dell'intero record, argomento `out`). Restano a upstream anche le funzioni che restituiscono un record (upstream passa un puntatore nascosto alla destinazione) e i metodi dei record.
 
 **Cosa resta fuori, per ora.** Confronto tra record; record globali; elementi di array di record; puntatori a record (`P^.Campo`).
+
+## 14. Variabili globali (15 dicembre 2026)
+
+Per upstream una variabile di modulo è un indirizzo fisso, letto e scritto con le stesse regole di conteggio dei riferimenti di un campo di oggetto: nell'IR è `symaddr` più gli stessi `LoadAt`/`StoreAt` dei campi, quindi nessuna istruzione nuova.
+
+**Il punto delicato è il nome dell'etichetta.** Upstream la sceglie con regole interne al suo backend (nome nudo per il programma e le unità del runtime, prefisso dell'unità per le altre, `__pv_` se una routine ha lo stesso nome, e una precedenza tra unità che dichiarano lo stesso nome). Ricopiare quelle regole sarebbe il tipo di duplicazione che si rompe a ogni spostamento del pin. Quindi `blaise-mir` **non decide**: cerca nell'assembly di upstream le etichette candidate (nome nudo, `__pv_` + nome, prefisso di ciascuna unità + nome) e procede solo se ne esiste **esattamente una** e non è il nome di una routine. Due unità con una variabile omonima danno due candidate, e la routine resta a upstream.
+
+**Fuori, per ora:** `threadvar`, variabili scritte con il qualificatore dell'unità, variabili di classe, chiamate di metodo su un oggetto globale (non se ne conosce il tipo senza la tabella dei simboli), costanti tipizzate e stringhe costanti.
