@@ -56,6 +56,8 @@ type
     FByName: TDictionary<string, TAsmRoutine>;
     FUnwind: TUnwBlock;                              { nil when there is no table }
     FOldRecord: TDictionary<string, TUnwRoutine>;    { by start label; not owned }
+    FLabels: TDictionary<string, Boolean>;           { every global label }
+    FStrings: TDictionary<string, string>;           { pool label by escaped text }
     FReplaced: Int;
     procedure Scan;
     procedure WriteUnwind(AOut: TStringList);
@@ -72,9 +74,16 @@ type
     { The same, with the routine's new record for the unwind table; the
       module takes ownership of AUnwind.  Its start and end labels are filled
       in here. }
+    { Whether the module defines the global label AName. }
+    function HasLabel(const AName: string): Boolean;
+    { The pool label of the string literal AValue; '' when upstream emitted none. }
+    function StringLabel(const AValue: string): string;
     procedure ReplaceRoutine(const AName: string; ABody: TStringList; AUnwind: TUnwRoutine);
     function Text: string;
   end;
+
+{ A string as upstream's backend writes it in an .ascii directive. }
+function AsmEscapeString(const AStr: string): string;
 
 implementation
 
@@ -99,6 +108,8 @@ begin
   FRoutines := TObjectList.Create(True);
   FByName := TDictionary<string, TAsmRoutine>.Create();
   FOldRecord := TDictionary<string, TUnwRoutine>.Create();
+  FLabels := TDictionary<string, Boolean>.Create();
+  FStrings := TDictionary<string, string>.Create();
   Scan();
 end;
 
@@ -112,6 +123,38 @@ begin
   inherited Destroy();
 end;
 
+function AsmEscapeString(const AStr: string): string;
+var
+  I, C: Int;
+begin
+  Result := '';
+  for I := 0 to Length(AStr) - 1 do
+  begin
+    C := Ord(AStr[I]);
+    if C = 34 then
+      Result := Result + '\"'
+    else if C = 92 then
+      Result := Result + '\\'
+    else if (C < 32) or (C > 126) then
+      Result := Result + '\' + Chr(48 + ((C shr 6) and 7)) + Chr(48 + ((C shr 3) and 7)) +
+        Chr(48 + (C and 7))
+    else
+      Result := Result + Chr(C);
+  end;
+end;
+
+function TAsmModule.HasLabel(const AName: string): Boolean;
+begin
+  Result := FLabels.ContainsKey(AName);
+end;
+
+function TAsmModule.StringLabel(const AValue: string): string;
+begin
+  Result := '';
+  if not FStrings.TryGetValue(AsmEscapeString(AValue), Result) then
+    Result := '';
+end;
+
 procedure TAsmModule.Scan;
 var
   I, J, Prev, Listed: Int;
@@ -122,6 +165,32 @@ begin
   FRoutines.Clear();
   FByName.Clear();
   FOldRecord.Clear();
+  FLabels.Clear();
+  FStrings.Clear();
+  for I := 0 to FLines.Count - 1 do
+  begin
+    L := FLines.Strings[I];
+    if (Length(L) < 2) or (Copy(L, Length(L) - 1, 1) <> ':') or
+       (Copy(L, 0, 1) = '.') or (Copy(L, 0, 1) = #9) or (Pos(' ', L) >= 0) then
+      Continue;
+    Name := Copy(L, 0, Length(L) - 1);
+    if not FLabels.ContainsKey(Name) then
+      FLabels.Add(Name, True);
+    { a string literal of upstream's pool: a 24-byte header, the bytes, a NUL }
+    if (Copy(Name, 0, 3) = '__s') and (I + 5 < FLines.Count) and
+       (FLines.Strings[I + 3] = #9'.long -1') then
+    begin
+      L := FLines.Strings[I + 5];
+      if L = #9'.byte 0' then
+        L := ''
+      else if (Copy(L, 0, 9) = #9'.ascii "') and (Copy(L, Length(L) - 1, 1) = '"') then
+        L := Copy(L, 9, Length(L) - 10)
+      else
+        Continue;
+      if not FStrings.ContainsKey(L) then
+        FStrings.Add(L, Name);
+    end;
+  end;
   for I := 0 to FLines.Count - 1 do
   begin
     L := FLines.Strings[I];

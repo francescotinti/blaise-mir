@@ -57,6 +57,12 @@ echo "ok  ir: methods, fields and virtual calls give the same output"
 ./temps.mir > temps.mir.out
 cmp temps.up.out temps.mir.out
 echo "ok  ir: temporary objects die at the same moments"
+"$UP" --source strs.pas --no-incremental --output strs.up
+"$MIR" --source strs.pas --output strs.mir --mir
+./strs.up > strs.up.out
+./strs.mir > strs.mir.out
+cmp strs.up.out strs.mir.out
+echo "ok  ir: string literals, Length, string equality, casts and is give the same output"
 if [ "$1" = "--self" ]; then
   SRC=$OLDPWD/upstream/compiler/src/main/pascal
   STD=$OLDPWD/upstream/stdlib/src/main/pascal
