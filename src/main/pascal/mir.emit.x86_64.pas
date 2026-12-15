@@ -320,6 +320,8 @@ begin
     Routine := '_String'
   else if AInstr.ArcKind = akClass then
     Routine := '_Class'
+  else if AInstr.ArcKind = akDynArray then
+    Routine := '_DynArray'
   else
     Unsupported(MirOpName(AInstr.Op) + ' ' + MirArcKindName(AInstr.ArcKind));
   LoadTo(AInstr.Arg(0), '%rdi');
@@ -503,6 +505,8 @@ begin
       FUnwind.AddSlot(FSlotOfs[I], UNW_SHAPE_STRING)
     else if S.ArcKind = akClass then
       FUnwind.AddSlot(FSlotOfs[I], UNW_SHAPE_CLASS)
+    else if S.ArcKind = akDynArray then
+      FUnwind.AddSlot(FSlotOfs[I], UNW_SHAPE_DYNARRAY)
     else
       Unsupported('managed slot of kind ' + MirArcKindName(S.ArcKind));
   end;

@@ -414,6 +414,20 @@ begin
     Idx := LowerInt(AExpr.IndexExpr, 'array index');
     Exit(LoadAt(ElemAddr(S, Arr, Idx), ElemTypeOf(Arr), 'array element'));
   end;
+  if (AExpr.StrExpr.ResolvedType <> nil) and (AExpr.IndexExpr <> nil) and
+     (AExpr.StrExpr.ResolvedType.Kind = tyPChar) then
+  begin
+    { a byte at a raw pointer: nothing is checked }
+    if ExprMayCall(AExpr.IndexExpr) then
+      Unsupported('index of a PChar that may call');
+    S := LowerExpr(AExpr.StrExpr);
+    if FOwned or (S.Typ <> mtPtr) then
+      Unsupported('subscript of a PChar that is not a plain pointer');
+    Idx := LowerInt(AExpr.IndexExpr, 'PChar index');
+    Ch := B.Load(mtI8, B.R(B.Binary(moAdd, mtPtr, S,
+      B.R(B.Convert(moBitcast, mtPtr, Idx), mtPtr)), mtPtr));
+    Exit(B.R(B.Convert(moZExt, mtI64, B.R(Ch, mtI8)), mtI64));
+  end;
   if (AExpr.StrExpr.ResolvedType = nil) or (AExpr.StrExpr.ResolvedType.Kind <> tyString) or
      (AExpr.IndexExpr = nil) then
     Unsupported('subscript of something that is not a string');
@@ -767,9 +781,41 @@ end;
 function TLowerExpr.ArrayStorage(AExpr: TASTExpr; out AArr: TTypeDesc): TMirOperand;
 var
   Field: TFieldInfo;
+  V: TLocal;
 begin
   if not IsFieldPlace(AExpr) then
-    Unsupported('array that is not a field');
+  begin
+    { a local or a parameter: the variable's own place in the frame, or the
+      caller's when it came by reference }
+    V := nil;
+    if (AExpr is TIdentExpr) and (TIdentExpr(AExpr).ConstArraySymbol <> '') and
+       (AExpr.ResolvedType <> nil) and (AExpr.ResolvedType.Kind = tyStaticArray) and
+       (ElemTypeOf(AExpr.ResolvedType) <> nil) then
+    begin
+      { a table of constants, at the label the semantic pass gave it }
+      if (FEnv = nil) or not FEnv.HasSymbol(TIdentExpr(AExpr).ConstArraySymbol) then
+        Unsupported('table of constants ' + TIdentExpr(AExpr).Name + ' whose label is not in the program');
+      AArr := AExpr.ResolvedType;
+      Exit(B.R(B.SymAddr(TIdentExpr(AExpr).ConstArraySymbol), mtPtr));
+    end;
+    if (AExpr is TIdentExpr) and TIdentExpr(AExpr).IsGlobal and (FindVar(TIdentExpr(AExpr).Name) = nil) and
+       (AExpr.ResolvedType <> nil) and (AExpr.ResolvedType.Kind in [tyDynArray, tyStaticArray]) and
+       (ElemTypeOf(AExpr.ResolvedType) <> nil) then
+    begin
+      { a module-level array, a table of constants among them }
+      AArr := AExpr.ResolvedType;
+      Exit(GlobalAddr(TIdentExpr(AExpr).Name));
+    end;
+    if (AExpr is TIdentExpr) and (not TIdentExpr(AExpr).IsGlobal) then
+      V := FindVar(TIdentExpr(AExpr).Name);
+    if (V = nil) or (V.Desc = nil) or (V.Desc.Kind <> tyDynArray) or
+       ((V.Slot = '') and not V.ByRef) then
+      Unsupported('array that is not a field or a local dynamic array');
+    AArr := V.Desc;
+    if ElemTypeOf(AArr) = nil then
+      Unsupported('subscript of something that is not an array');
+    Exit(AddrOf(V));
+  end;
   Result := FieldPlace(AExpr, 'array', Field);
   AArr := Field.TypeDesc;
   if (AArr = nil) or not (AArr.Kind in [tyDynArray, tyStaticArray]) or (ElemTypeOf(AArr) = nil) then

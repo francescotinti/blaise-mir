@@ -155,6 +155,7 @@ var
   Idx, Value, Addr: TMirOperand;
   Owned: Boolean;
   IndexExpr, ValueExpr: TASTExpr;
+  Local: TLocal;
 
   function Storage(): TMirOperand;
   var
@@ -162,6 +163,8 @@ var
     RecvType: TTypeDesc;
     Base: TFieldInfo;
   begin
+    if Local <> nil then
+      Exit(AddrOf(Local));
     if ASub <> nil then
       Exit(FieldAddr(SelfValue(), ASub.ImplicitFieldInfo));
     Base := nil;
@@ -177,7 +180,34 @@ var
   end;
 
 begin
-  if ASub <> nil then
+  Local := nil;
+  if (ASub <> nil) and (not ASub.IsImplicitSelf) and (ASub.BaseExpr = nil) and
+     (not ASub.IsGlobal) and (ASub.PropWriteInfo = nil) and (ASub.SetterCall = nil) then
+  begin
+    { a local dynamic array, or one that came by reference }
+    Local := FindVar(ASub.ArrayName);
+    if (Local <> nil) and (Local.Desc <> nil) and (Local.Desc.Kind = tyPChar) then
+    begin
+      { a byte through a raw pointer: the index, the byte, then the pointer }
+      Idx := LowerInt(ASub.IndexExpr, 'PChar index');
+      Value := LowerInt(ASub.ValueExpr, 'byte stored through a PChar');
+      if Value.IsReg then
+        Value := B.R(B.Convert(moTrunc, mtI8, Value), mtI8)
+      else
+        Value := B.Imm(WrapConst(Value.Value, 1, False), mtI8);
+      Addr := B.R(B.Binary(moAdd, mtPtr, ReadVar(Local),
+        B.R(B.Convert(moBitcast, mtPtr, Idx), mtPtr)), mtPtr);
+      B.Store(mtI8, Value, Addr);
+      Exit;
+    end;
+    if (Local = nil) or (Local.Desc = nil) or (Local.Desc.Kind <> tyDynArray) or
+       ((Local.Slot = '') and not Local.ByRef) then
+      Unsupported('element write to an array that is not a field or a local dynamic array');
+    Arr := Local.Desc;
+    IndexExpr := ASub.IndexExpr;
+    ValueExpr := ASub.ValueExpr;
+  end
+  else if ASub <> nil then
   begin
     if (not ASub.IsImplicitSelf) or (ASub.ImplicitFieldInfo = nil) or (ASub.BaseExpr <> nil) or
        ASub.IsGlobal or ASub.IsVarParam or (ASub.PropWriteInfo <> nil) or
@@ -229,10 +259,30 @@ var
   N, Storage, P: TMirOperand;
   New: Int;
   Hook: string;
+  Target: TASTExpr;
+  V: TLocal;
 begin
+  if (ACall.Args.Count = 2) and (TASTExpr(ACall.Args.Items[0]).ResolvedType <> nil) and
+     (TASTExpr(ACall.Args.Items[0]).ResolvedType.Kind = tyString) then
+  begin
+    { S := _StringSetLength(S, N): the string, the length, then a new
+      string takes the place of the old one }
+    Target := TASTExpr(ACall.Args.Items[0]);
+    V := nil;
+    if (Target is TIdentExpr) and (not TIdentExpr(Target).IsGlobal) and
+       (not TIdentExpr(Target).IsImplicitSelf) then
+      V := FindVar(TIdentExpr(Target).Name);
+    if V = nil then
+      Unsupported('SetLength of a string that is not a local');
+    P := ReadVar(V);
+    N := LowerInt(TASTExpr(ACall.Args.Items[1]), 'SetLength');
+    New := B.Call('_StringSetLength', mtPtr, [P, N]);
+    WriteVar(V, FreshString(New), True, 'SetLength');
+    Exit;
+  end;
   if (ACall.Args.Count <> 2) or (TASTExpr(ACall.Args.Items[0]).ResolvedType = nil) or
      (TASTExpr(ACall.Args.Items[0]).ResolvedType.Kind <> tyDynArray) then
-    Unsupported('SetLength of something that is not a dynamic array');
+    Unsupported('SetLength of something that is not a dynamic array or a string');
   N := LowerInt(TASTExpr(ACall.Args.Items[1]), 'SetLength');
   Storage := ArrayStorage(TASTExpr(ACall.Args.Items[0]), Arr);
   Elem := ElemTypeOf(Arr);

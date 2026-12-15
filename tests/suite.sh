@@ -90,4 +90,5 @@ if [ "$1" = --coverage ]; then
   cd tree/compiler
   echo "ok  suite: IR routines executed, of those in the test binary: $("$HERE/tests/ircoverage.sh" "$W/tr.syms" ./target/TestRunner)"
   cp "$W/tr.syms.unreached" "$HERE/target/suite.unreached"
+  cp "$W/tr.syms" "$HERE/target/suite.syms"
 fi

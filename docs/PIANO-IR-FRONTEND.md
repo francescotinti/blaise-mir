@@ -474,3 +474,21 @@ Le percentuali della sezione 11 sono calcolate su tutte le routine del compilato
 | Solo quelle con un corpo | 3135 | 2765 (88,2%) | 2822 |
 
 **Regola da qui in avanti:** si riportano sempre entrambi i numeri. Il traguardo della tappa 3 è il 90% delle routine con un corpo (2822), perché è l'unico totale che l'IR può raggiungere; la serie storica resta accanto, così i numeri passati restano confrontabili. Accanto a entrambi va il numero delle routine eseguite dalle verifiche (sezione 17).
+
+## 22. Array dinamici, stringhe ridimensionate, `PChar`, tabelle di costanti (16 dicembre 2026)
+
+**Array dinamici come valori.** Upstream li conta come le stringhe: il blocco ha un contatore, una variabile che lo tiene ha un riferimento, un'assegnazione prende un riferimento sul nuovo valore (tranne quando è il risultato di una chiamata, che arriva già con il suo) e rilascia il vecchio. L'IR aveva già il tipo `akDynArray` riservato; ora è usato: `_DynArrayAddRef`/`_DynArrayRelease`, forma 4 nella tabella di unwind. Con questo passano dall'IR gli array dinamici locali, i parametri (per valore, `const`, `var`), i risultati di funzione, l'assegnazione dell'intero array e il passaggio a un campo. Un parametro `const` è preso in prestito e riceve un posto nel frame solo per essere raggiunto come gli altri.
+
+**`SetLength` di una stringa locale**: `_StringSetLength`, poi la nuova stringa prende il posto della vecchia.
+
+**`P[I]` con `P: PChar`**, in lettura e scrittura: un byte a un puntatore grezzo, senza controlli, nell'ordine di upstream (indice, byte, poi il puntatore).
+
+**Tabelle di costanti** (`const T: array[..] of X = (...)`): lette all'etichetta che la semantica ha già scritto nel nodo (`ConstArraySymbol`), senza indovinarla.
+
+Programmi di prova `dynarrays.pas` e `buffers.pas`: uscita e conteggi di memoria identici.
+
+**Copertura:** 2828 routine dall'IR. Sul totale delle routine con un corpo (3135) è il **90,2%**: il traguardo della tappa 3 (2822) è superato. Sul totale storico (3194) è l'88,5%.
+
+**Non ancora coperti:** array statici locali, array aperti, scrittura di elementi in array globali, `SetLength` di una stringa che è un campo, letterali di array, `Copy`/`Insert`/`Delete` sugli array.
+
+**Eseguite dalle verifiche:** l'auto-ricompilazione esegue 1364 delle 2828; con la suite dei test del compilatore sono almeno 2434 (86.1%), e 394 al più non sono mai eseguite. "Almeno" perché l'elenco delle routine presenti nel binario dei test usato per l'unione è quello della misura precedente: le routine passate dall'IR in questo incremento contano solo se le esegue l'auto-ricompilazione. `suite.sh --coverage` ora salva anche quell'elenco (`target/suite.syms`), così la prossima unione è esatta.

@@ -49,6 +49,7 @@ type
     Desc: TTypeDesc;     { not owned }
     ByRef: Boolean;
     Slot: string;        { the managed slot that holds the value; '' for none }
+    IsConst: Boolean;    { a const parameter kept in the frame: never written }
   end;
 
   TLowerBase = class
@@ -192,7 +193,7 @@ begin
       Result := vkInt;
     tyBoolean:
       Result := vkBool;
-    tyPointer, tyPChar, tyNil, tyClass, tyString:
+    tyPointer, tyPChar, tyNil, tyClass, tyString, tyDynArray:
       Result := vkPtr;
   end;
 end;
@@ -208,13 +209,17 @@ end;
 { A value the frame owns a reference to once it is stored. }
 function IsManaged(AType: TTypeDesc): Boolean;
 begin
-  Result := (AType <> nil) and ((AType.Kind = tyClass) or (AType.Kind = tyString));
+  { a dynamic array is counted like a string: its block has a count, and a
+    variable that holds it holds a reference }
+  Result := (AType <> nil) and (AType.Kind in [tyClass, tyString, tyDynArray]);
 end;
 
 function ArcKindOf(AType: TTypeDesc): TMirArcKind;
 begin
   if AType.Kind = tyString then
     Result := akString
+  else if AType.Kind = tyDynArray then
+    Result := akDynArray
   else
     Result := akClass;
 end;
@@ -613,6 +618,8 @@ procedure TLowerBase.WriteVar(AVar: TLocal; AValue: TMirOperand; AOwned: Boolean
 var
   Want: TMirType;
 begin
+  if AVar.IsConst then
+    Unsupported(AWhat + ' to a const parameter');
   if (AVar.Slot <> '') or AVar.ByRef then
   begin
     StoreAt(AddrOf(AVar), AVar.Desc, AValue, AOwned, False, AWhat);
