@@ -50,3 +50,5 @@ Move the pin only when the checks pass.
 No upstream file is edited, but code compiled through the IR has to behave exactly as upstream's does, so this project mirrors rules upstream does not promise to keep: when references are retained and released, the layout of the unwind table and of the string-literal pool, symbol names (`typeinfo_…`, `__sN`, routine names), field offsets and vtable slots, and the runtime's entry points. A new upstream commit can change any of them. `./tests/check.sh --self` is the guard: it compares the test programs against upstream and has the compiler rebuild itself, but it only sees the constructs the tests exercise. Where it can, the lowering declines instead of guessing: a routine whose literal or symbol upstream did not emit stays with upstream, and so does one where the lowering and upstream's own `ArcExprOwnsRef` disagree on who owns a value.
 
 `tests/upstream-bugs/` holds programs that show defects met in upstream on the way.
+
+The plan this follows, the state of each stage and the design notes (try regions, records, the heap and debugger checks) are in [docs/PIANO-IR-FRONTEND.md](docs/PIANO-IR-FRONTEND.md), in Italian.
