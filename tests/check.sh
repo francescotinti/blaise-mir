@@ -98,6 +98,12 @@ cmp tries.up.out tries.mir.out
 ./formats.mir > formats.mir.out
 cmp formats.up.out formats.mir.out
 echo "ok  ir: Format gives the same output"
+"$UP" --source places.pas --no-incremental --output places.up
+"$MIR" --source places.pas --output places.mir --mir
+./places.up > places.up.out
+./places.mir > places.mir.out
+cmp places.up.out places.mir.out
+echo "ok  ir: fields as places and comparisons with a call's object give the same output"
 "$UP" --source chars.pas --no-incremental --output chars.up
 "$MIR" --source chars.pas --output chars.mir --mir
 ./chars.up > chars.up.out
