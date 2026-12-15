@@ -19,7 +19,8 @@ BOOTSTRAP=/path/to/a/blaise/binary ./build.sh   # BOOTSTRAP only for the first b
 - `BlaiseMir.pas`: a driver that runs upstream's loader, semantic analysis, native backend, assembler and linker through their public units (whole-program path).
 - `mir.splice`: finds every routine in the assembly upstream generates and replaces the body of the ones the IR covers.
 - `mir.types`, `mir.instr`, `mir.build`, `mir.print`, `mir.parse`, `mir.verify`: the IR, its builder, its textual form (the format is described at the top of `mir.instr.pas`) and its verifier.
-- `mir.lower`: upstream AST to IR, for the constructs listed at the top of the unit. A routine using anything else keeps its upstream body.
+- `mir.unwind`: reads and rewrites upstream's exception-unwind table, so that a frame compiled through the IR releases what it owns when an exception passes through it.
+- `mir.lower`: upstream AST to IR, for the constructs listed at the top of the unit: integers of every width, class references and strings with reference counting, methods, fields, static and virtual calls, string literals, `is` and casts. A routine using anything else keeps its upstream body.
 - `mir.emit.x86_64`: IR to x86-64 assembly, without register allocation.
 
 ```sh
@@ -43,3 +44,7 @@ git -C upstream rev-parse HEAD > upstream.pin
 ```
 
 Move the pin only when the checks pass.
+
+## What ties this to upstream's internals
+
+No upstream file is edited, but code compiled through the IR has to behave exactly as upstream's does, so this project mirrors rules upstream does not promise to keep: when references are retained and released, the layout of the unwind table and of the string-literal pool, symbol names (`typeinfo_…`, `__sN`, routine names), field offsets and vtable slots, and the runtime's entry points. A new upstream commit can change any of them. `./tests/check.sh --self` is the guard: it compares the test programs against upstream and has the compiler rebuild itself, but it only sees the constructs the tests exercise. Where it can, the lowering declines instead of guessing: a routine whose literal or symbol upstream did not emit stays with upstream.
