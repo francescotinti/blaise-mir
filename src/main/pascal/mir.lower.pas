@@ -20,13 +20,16 @@ unit mir.lower;
       value, const, var or out), locals and results;
     * assignment, if, while, repeat, for, case, Exit, Break, Continue,
       begin..end, Inc and Dec;
+    * try/finally and try/except with their on clauses, raise; inside a
+      handler (not a jump that leaves a finally block);
     * integer arithmetic including div, mod and the shifts, comparisons,
       short-circuit Boolean operators, Ord and casts between integer types;
     * fields of class instances, read and written, also through an implicit
       Self;
     * string literals, Length and equality of strings, concatenation and
-      the runtime's string routines, casts between class references and
-      pointers, is;
+      the runtime's string routines, Format over integers, Booleans and
+      strings, S[I], casts between class references and pointers, is;
+    * X in [a set literal];
     * constructor calls, Free on a local or a field of Self, raise;
     * arguments passed by reference from locals and parameters;
     * direct calls passing arguments by value; method calls, dispatched
