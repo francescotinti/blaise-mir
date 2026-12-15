@@ -63,6 +63,12 @@ echo "ok  ir: temporary objects die at the same moments"
 ./strs.mir > strs.mir.out
 cmp strs.up.out strs.mir.out
 echo "ok  ir: string literals, Length, string equality, casts and is give the same output"
+"$UP" --source order.pas --no-incremental --output order.up
+"$MIR" --source order.pas --output order.mir --mir
+./order.up > order.up.out
+./order.mir > order.mir.out
+cmp order.up.out order.mir.out
+echo "ok  ir: receiver, arguments and indexed properties are evaluated in the same order"
 if [ "$1" = "--self" ]; then
   SRC=$OLDPWD/upstream/compiler/src/main/pascal
   STD=$OLDPWD/upstream/stdlib/src/main/pascal

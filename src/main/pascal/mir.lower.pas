@@ -24,6 +24,8 @@ unit mir.lower;
       short-circuit Boolean operators, Ord and casts between integer types;
     * fields of class instances, read and written, also through an implicit
       Self;
+    * string literals, Length and equality of strings, casts between class
+      references and pointers, is;
     * direct calls passing arguments by value; method calls, dispatched
       through the vtable when the method is virtual; inherited calls; reads
       of properties backed by a getter.
@@ -161,6 +163,7 @@ type
     function LowerDivision(AExpr: TBinaryExpr; L, R: TMirOperand): TMirOperand;
     function LowerBinary(AExpr: TBinaryExpr): TMirOperand;
     function LowerFuncCall(ACall: TFuncCallExpr): TMirOperand;
+    function LowerBuiltin(ACall: TFuncCallExpr): TMirOperand;
     function LowerExpr(AExpr: TASTExpr): TMirOperand;
     function LowerInt(AExpr: TASTExpr; const AWhat: string): TMirOperand;
     function LowerCondition(AExpr: TASTExpr): TMirOperand;
@@ -705,17 +708,26 @@ end;
 
 function TLowering.LowerFieldAccess(AExpr: TFieldAccessExpr): TMirOperand;
 var
+  Index: TObjectList;
   Recv: TMirOperand;
   RecvType: TTypeDesc;
   Base: TFieldInfo;
 begin
   Result := nil;
   FCallOwned := False;
-  if (AExpr.LoweredSubscript <> nil) or AExpr.IsConstructorCall or AExpr.IsInterfaceCall or
-     AExpr.IsGlobal or AExpr.IsClassNameAccess or AExpr.IsClassTypeAccess or
-     AExpr.IsBuiltinToString or AExpr.IsVarParam or (AExpr.PropIndexExpr <> nil) or
-     AExpr.IsCharAccess or AExpr.IsArrayAccess or AExpr.IsClassVarRead or
-     AExpr.IsStaticPropGet or (AExpr.ConstArraySymbol <> '') then
+  if AExpr.IsConstructorCall then Unsupported('constructor call');
+  if AExpr.IsGlobal then Unsupported('member of a global variable');
+  if AExpr.IsVarParam then Unsupported('member of a var parameter');
+  if (AExpr.PropIndexExpr <> nil) and
+     ((AExpr.PropRead = nil) or (AExpr.PropReadDecl = nil) or AExpr.IsCharAccess or
+      AExpr.IsArrayAccess or (AExpr.LoweredSubscript <> nil)) then
+    Unsupported('indexed member that is not a property with a getter');
+  if AExpr.IsInterfaceCall then Unsupported('interface call');
+  if AExpr.IsClassNameAccess or AExpr.IsClassTypeAccess or AExpr.IsClassVarRead or
+     AExpr.IsStaticPropGet then
+    Unsupported('class-level member');
+  if (AExpr.LoweredSubscript <> nil) or AExpr.IsBuiltinToString or AExpr.IsCharAccess or
+     AExpr.IsArrayAccess or (AExpr.ConstArraySymbol <> '') then
     Unsupported('member access ' + AExpr.FieldName + ' of a kind not covered');
   if AExpr.IsConstant then
   begin
@@ -731,6 +743,19 @@ begin
   if AExpr.IsMethodCall then
     Exit(LowerMemberCall(AExpr.RecordName, AExpr.Base, Base,
       TMethodDecl(AExpr.ResolvedMethod), FNoArgs, AExpr.FieldName));
+  if (AExpr.PropRead <> nil) and (AExpr.PropIndexExpr <> nil) then
+  begin
+    { List.Items[I] is the getter called with the index }
+    Index := TObjectList.Create(False);
+    try
+      Index.Add(AExpr.PropIndexExpr);
+      Result := LowerMemberCall(AExpr.RecordName, AExpr.Base, Base,
+        TMethodDecl(AExpr.PropReadDecl), Index, AExpr.FieldName);
+    finally
+      Index.Free();
+    end;
+    Exit;
+  end;
   if AExpr.PropRead <> nil then
     Exit(LowerMemberCall(AExpr.RecordName, AExpr.Base, Base,
       TMethodDecl(AExpr.PropReadDecl), FNoArgs, AExpr.FieldName));
@@ -744,6 +769,8 @@ begin
   if FOwned then
     HoldForStatement(Recv, RecvType);
   Result := LoadAt(FieldAddr(Recv, AExpr.FieldInfo), AExpr.FieldInfo.TypeDesc, 'field');
+  { the field's value is borrowed, whoever owns the object }
+  FCallOwned := False;
 end;
 
 { Obj.Field := Value: the value is evaluated before the object. }
@@ -869,15 +896,26 @@ var
   LT, RT: TTypeDesc;
   Cond: TMirCond;
   Unsigned: Boolean;
+  Mark: Int;
 begin
   LT := AExpr.Left.ResolvedType;
   RT := AExpr.Right.ResolvedType;
+  { a string that a call returned lives until the comparison is made }
+  Mark := FHeld.Count;
   L := LowerExpr(AExpr.Left);
   if FOwned then
-    Unsupported('comparison of a call''s managed result');
+  begin
+    if (LT = nil) or (LT.Kind <> tyString) then
+      Unsupported('comparison of a call''s managed result');
+    HoldTemp(L, LT);
+  end;
   R := LowerExpr(AExpr.Right);
   if FOwned then
-    Unsupported('comparison of a call''s managed result');
+  begin
+    if (RT = nil) or (RT.Kind <> tyString) or (FHeld.Count > Mark + 1) then
+      Unsupported('comparison of a call''s managed result');
+    HoldTemp(R, RT);
+  end;
   if L.Typ <> R.Typ then
     Unsupported('comparison of operands of different kinds');
   if (LT = nil) or (RT = nil) then
@@ -888,6 +926,7 @@ begin
     if (LT.Kind <> RT.Kind) or not (AExpr.Op in [boEQ, boNE]) then
       Unsupported('ordering of strings');
     Result := B.R(B.Call('_StringEquals', mtI8, [L, R]), mtI8);
+    DropTemps(Mark);
     if AExpr.Op = boNE then
       Result := B.R(B.Binary(moXor, mtI8, Result, B.Imm(1, mtI8)), mtI8);
     Exit;
@@ -1046,9 +1085,6 @@ begin
 end;
 
 function TLowering.LowerFuncCall(ACall: TFuncCallExpr): TMirOperand;
-var
-  Arg: TMirOperand;
-  ArgType: TTypeDesc;
 begin
   Result := nil;
   FCallOwned := False;
@@ -1069,6 +1105,19 @@ begin
   end;
   if ACall.ResolvesToUserRoutine or (ACall.Args.Count <> 1) then
     Unsupported('call to built-in or unresolved routine ' + ACall.Name);
+  Result := LowerBuiltin(ACall);
+  { what a cast or a built-in yields is not a reference a call handed over,
+    whatever its argument was }
+  FCallOwned := False;
+end;
+
+function TLowering.LowerBuiltin(ACall: TFuncCallExpr): TMirOperand;
+var
+  Arg: TMirOperand;
+  ArgType: TTypeDesc;
+  Mark: Int;
+begin
+  Result := nil;
   ArgType := TASTExpr(ACall.Args.Items[0]).ResolvedType;
   if ACall.IsTypeCast then
   begin
@@ -1089,10 +1138,12 @@ begin
   end
   else if SameText(ACall.Name, 'Length') and (ArgType <> nil) and (ArgType.Kind = tyString) then
   begin
+    Mark := FHeld.Count;
     Arg := LowerExpr(TASTExpr(ACall.Args.Items[0]));
     if FOwned then
-      Unsupported('Length of a call''s result');
+      HoldTemp(Arg, ArgType);
     Result := B.R(B.Call('_StringLength', mtI64, [Arg]), mtI64);
+    DropTemps(Mark);
   end
   else if SameText(ACall.Name, 'Pointer') and (ArgType <> nil) and
           (ArgType.Kind in [tyClass, tyPointer, tyNil]) then
@@ -1223,8 +1274,11 @@ begin
   else if AExpr is TMethodCallExpr then
   begin
     MC := TMethodCallExpr(AExpr);
-    if (MC.LoweredCall <> nil) or MC.IsConstructorCall or MC.IsMetaclassDispatch or
-       MC.IsStaticCall or MC.IsGlobal or MC.IsVarParam or MC.IsBuiltinToString or
+    if MC.IsConstructorCall then Unsupported('constructor call');
+    if MC.IsGlobal then Unsupported('member of a global variable');
+    if MC.IsVarParam then Unsupported('member of a var parameter');
+    if MC.IsStaticCall then Unsupported('class-level member');
+    if (MC.LoweredCall <> nil) or MC.IsMetaclassDispatch or MC.IsBuiltinToString or
        MC.IsBuiltinInheritsFrom or MC.IsProcFieldCall then
       Unsupported('method call ' + MC.Name + ' of a kind not covered');
     Result := LowerMemberCall(MC.ObjectName, MC.ObjExpr, nil, TMethodDecl(MC.ResolvedMethod),
@@ -1599,9 +1653,12 @@ begin
   else if AStmt is TMethodCallStmt then
   begin
     MS := TMethodCallStmt(AStmt);
-    if (MS.LoweredCall <> nil) or MS.IsBuiltinToString or MS.IsConstructorCall or
-       MS.IsMetaclassDispatch or MS.IsStaticCall or MS.IsProcFieldCall or MS.IsGlobal or
-       MS.IsVarParam then
+    if MS.IsConstructorCall then Unsupported('constructor call');
+    if MS.IsGlobal then Unsupported('member of a global variable');
+    if MS.IsVarParam then Unsupported('member of a var parameter');
+    if MS.IsStaticCall then Unsupported('class-level member');
+    if (MS.LoweredCall <> nil) or MS.IsBuiltinToString or MS.IsMetaclassDispatch or
+       MS.IsProcFieldCall then
       Unsupported('method call ' + MS.Name + ' of a kind not covered');
     Base := nil;
     if MS.IsImplicitSelf then
