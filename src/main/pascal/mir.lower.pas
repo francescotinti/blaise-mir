@@ -14,10 +14,9 @@ unit mir.lower;
 
     * standalone routines (not methods, nested or generic) with up to six
       parameters;
-    * values of the integer types of every width, enumerations, Boolean and
-      unmanaged pointers, as parameters (by value, const, var or out), locals
-      and results; class references and strings only as const parameters,
-      which own nothing;
+    * values of the integer types of every width, enumerations, Boolean,
+      unmanaged pointers, class references and strings, as parameters (by
+      value, const, var or out), locals and results;
     * assignment, if, while, repeat, for, case, Exit, Break, Continue,
       begin..end, Inc and Dec;
     * integer arithmetic including div, mod and the shifts, comparisons,
@@ -31,9 +30,20 @@ unit mir.lower;
   operand with a 64-bit one.  A comparison of two narrow operands looks at
   their low 32 bits only.
 
-  A by-value variable is a register, since nothing covered takes its
-  address, and holds its value extended from the variable's type.  Locals
-  and Result start at zero, as the language requires (ADR-0102). *)
+  A by-value variable of an unmanaged type is a register, since nothing
+  covered takes its address, and holds its value extended from the
+  variable's type.  Locals and Result start at zero, as the language requires
+  (ADR-0102).
+
+  Reference counting follows the upstream backends.  A class reference or a
+  string the routine keeps lives in a managed slot of the frame: a by-value
+  parameter is retained on entry and released on exit, a local is released
+  on exit, and Result is handed to the caller.  Storing a borrowed value
+  (a variable, a const parameter) retains it; storing the result of a call
+  takes over the reference the call returned.  Either way the value stored
+  before is released.  A call's result passed straight on as an argument is
+  kept in a managed slot of its own across the call that uses it and
+  released right after, so an exception in that call does not leak it. *)
 
 interface
 
@@ -60,6 +70,7 @@ type
     Reg: Int;            { the value, or its address when ByRef }
     Desc: TTypeDesc;     { not owned }
     ByRef: Boolean;
+    Slot: string;        { the managed slot that holds the value; '' for none }
   end;
 
   TLowering = class
@@ -73,6 +84,10 @@ type
     FContinueTo: TStringList;
     FLabels: Int;
     FOpen: Boolean;               { the current block has no terminator yet }
+    FOwned: Boolean;              { the value LowerExpr just returned is a
+                                    reference this routine must release or
+                                    hand on }
+    FTemps: Int;
     procedure Unsupported(const AWhat: string);
     function ValueType(AType: TTypeDesc; const AWhat: string): TMirType;
     function OwnedType(AType: TTypeDesc; const AWhat: string): TMirType;
@@ -85,8 +100,14 @@ type
     function FindVar(const AName: string): TLocal;
     function Narrow(AValue: TMirOperand; AType: TTypeDesc): TMirOperand;
     function Low32(AValue: TMirOperand): TMirOperand;
+    function Dup(AValue: TMirOperand): TMirOperand;
+    function AddrOf(AVar: TLocal): TMirOperand;
+    function SlotValue(const ASlot: string): TMirOperand;
+    procedure StoreManaged(AAddr: TMirOperand; AKind: TMirArcKind; AValue: TMirOperand;
+      AOwned: Boolean);
     function ReadVar(AVar: TLocal): TMirOperand;
-    procedure WriteVar(AVar: TLocal; AValue: TMirOperand; const AWhat: string);
+    procedure WriteVar(AVar: TLocal; AValue: TMirOperand; AOwned: Boolean;
+      const AWhat: string);
     function LowerCall(ADecl: TMethodDecl; AArgs: TObjectList; const AName: string): TMirOperand;
     function LowerCompare(AExpr: TBinaryExpr): TMirOperand;
     function LowerShortCircuit(AExpr: TBinaryExpr): TMirOperand;
@@ -133,10 +154,18 @@ begin
   end;
 end;
 
-{ A value the frame would own a reference to if it were stored. }
+{ A value the frame owns a reference to once it is stored. }
 function IsManaged(AType: TTypeDesc): Boolean;
 begin
   Result := (AType <> nil) and ((AType.Kind = tyClass) or (AType.Kind = tyString));
+end;
+
+function ArcKindOf(AType: TTypeDesc): TMirArcKind;
+begin
+  if AType.Kind = tyString then
+    Result := akString
+  else
+    Result := akClass;
 end;
 
 function ByteSizeOf(AType: TTypeDesc): Int;
@@ -250,12 +279,9 @@ begin
   end;
 end;
 
-{ The type of a value the routine stores or returns: a managed one would need
-  the reference counting that is not covered yet. }
+{ The type of a value the routine stores or returns. }
 function TLowering.OwnedType(AType: TTypeDesc; const AWhat: string): TMirType;
 begin
-  if IsManaged(AType) then
-    Unsupported(AWhat + ' of managed type ' + AType.Name);
   Result := ValueType(AType, AWhat);
 end;
 
@@ -374,11 +400,49 @@ begin
     Result := B.Imm(WrapConst(AValue.Value, 4, False), mtI32);
 end;
 
+function TLowering.Dup(AValue: TMirOperand): TMirOperand;
+begin
+  if AValue.IsReg then
+    Result := B.R(AValue.Reg, AValue.Typ)
+  else
+    Result := B.Imm(AValue.Value, AValue.Typ);
+end;
+
+function TLowering.AddrOf(AVar: TLocal): TMirOperand;
+begin
+  if AVar.Slot <> '' then
+    Result := B.R(B.SlotAddr(AVar.Slot), mtPtr)
+  else
+    Result := B.R(AVar.Reg, mtPtr);
+end;
+
+function TLowering.SlotValue(const ASlot: string): TMirOperand;
+begin
+  Result := B.R(B.Load(mtPtr, B.R(B.SlotAddr(ASlot), mtPtr)), mtPtr);
+end;
+
+{ Stores a reference where the frame, or a caller's variable, owns one: the
+  new value is retained unless the routine already owns it (nil needs
+  nothing), then the value stored before is released. }
+procedure TLowering.StoreManaged(AAddr: TMirOperand; AKind: TMirArcKind;
+  AValue: TMirOperand; AOwned: Boolean);
+var
+  Old: Int;
+begin
+  if AValue.IsReg and (not AOwned) then
+    B.Retain(AKind, Dup(AValue));
+  Old := B.Load(mtPtr, Dup(AAddr));
+  B.Release(AKind, B.R(Old, mtPtr));
+  B.Store(mtPtr, AValue, AAddr);
+end;
+
 function TLowering.ReadVar(AVar: TLocal): TMirOperand;
 var
   Stored: TMirType;
   V: Int;
 begin
+  if AVar.Slot <> '' then
+    Exit(SlotValue(AVar.Slot));
   if not AVar.ByRef then
     Exit(B.R(AVar.Reg, ValueType(AVar.Desc, 'variable')));
   Stored := StorageType(AVar.Desc);
@@ -391,7 +455,8 @@ begin
     Result := B.R(B.Convert(moSExt, mtI64, B.R(V, Stored)), mtI64);
 end;
 
-procedure TLowering.WriteVar(AVar: TLocal; AValue: TMirOperand; const AWhat: string);
+procedure TLowering.WriteVar(AVar: TLocal; AValue: TMirOperand; AOwned: Boolean;
+  const AWhat: string);
 var
   Want, Stored: TMirType;
 begin
@@ -399,6 +464,13 @@ begin
   if AValue.Typ <> Want then
     Unsupported(AWhat + ' with a conversion from ' + MirTypeName(AValue.Typ) +
       ' to ' + MirTypeName(Want));
+  if IsManaged(AVar.Desc) then
+  begin
+    if (AVar.Slot = '') and (not AVar.ByRef) then
+      Unsupported(AWhat + ' to a const parameter');
+    StoreManaged(AddrOf(AVar), ArcKindOf(AVar.Desc), AValue, AOwned);
+    Exit;
+  end;
   if not AVar.ByRef then
   begin
     B.CopyTo(AVar.Reg, Want, Narrow(AValue, AVar.Desc));
@@ -419,9 +491,13 @@ function TLowering.LowerCall(ADecl: TMethodDecl; AArgs: TObjectList;
   const AName: string): TMirOperand;
 var
   Ops: TObjectList;
-  I, Reg: Int;
-  Op: TMirOperand;
+  Temps: TStringList;
+  TempKinds: array of TMirArcKind;
+  I, Reg, T: Int;
+  Op, Addr: TMirOperand;
   Want, Ret: TMirType;
+  ArgType: TTypeDesc;
+  Slot: string;
 begin
   Result := nil;
   if ADecl = nil then
@@ -430,6 +506,7 @@ begin
   if AArgs.Count <> ADecl.Params.Count then
     Unsupported('call to ' + AName + ' relying on default arguments');
   Ops := TObjectList.Create(False);
+  Temps := TStringList.Create();
   try
     for I := 0 to AArgs.Count - 1 do
     begin
@@ -437,15 +514,41 @@ begin
       Want := ValueType(TMethodParam(ADecl.Params.Items[I]).ResolvedType, 'argument');
       if Op.Typ <> Want then
         Unsupported('argument conversion in a call to ' + AName);
+      if FOwned then
+      begin
+        { a reference this routine owns only until the call returns }
+        ArgType := TASTExpr(AArgs.Items[I]).ResolvedType;
+        if not IsManaged(ArgType) then
+          Unsupported('owned argument of type ' + ArgType.Name);
+        { ahead of the variables' slots: an unwinding exception releases
+          the temporaries of the abandoned call first, as upstream does }
+        Slot := 'tmp' + IntToStr(FTemps + 1);
+        B.AddManagedSlot(Slot, ArcKindOf(ArgType), FTemps);
+        Inc(FTemps);
+        B.Store(mtPtr, Dup(Op), B.R(B.SlotAddr(Slot), mtPtr));
+        Temps.Add(Slot);
+        SetLength(TempKinds, Temps.Count);
+        TempKinds[Temps.Count - 1] := ArcKindOf(ArgType);
+      end;
       Ops.Add(Op);
     end;
     Ret := mtVoid;
     if ADecl.ResolvedReturnType <> nil then
       Ret := OwnedType(ADecl.ResolvedReturnType, 'result');
     Reg := B.CallList(MirRoutineSymbol(ADecl), Ret, Ops);
+    for I := 0 to Temps.Count - 1 do
+    begin
+      { emptied before the release, so that a destructor that raises does
+        not have the unwinder release the value again }
+      Addr := B.R(B.SlotAddr(Temps.Strings[I]), mtPtr);
+      T := B.Load(mtPtr, Addr);
+      B.Store(mtPtr, B.Imm(0, mtPtr), Dup(Addr));
+      B.Release(TempKinds[I], B.R(T, mtPtr));
+    end;
     if Ret <> mtVoid then
       Result := Narrow(B.R(Reg, Ret), ADecl.ResolvedReturnType);
   finally
+    Temps.Free();
     Ops.Free();
   end;
 end;
@@ -463,7 +566,11 @@ begin
   LT := AExpr.Left.ResolvedType;
   RT := AExpr.Right.ResolvedType;
   L := LowerExpr(AExpr.Left);
+  if FOwned then
+    Unsupported('comparison of a call''s managed result');
   R := LowerExpr(AExpr.Right);
+  if FOwned then
+    Unsupported('comparison of a call''s managed result');
   if L.Typ <> R.Typ then
     Unsupported('comparison of operands of different kinds');
   if (LT = nil) or (RT = nil) or (LT.Kind = tyString) or (RT.Kind = tyString) then
@@ -537,7 +644,7 @@ begin
   begin
     Ok := NewLabel('divok');
     Zero := NewLabel('divzero');
-    C := B.Compare(moICmp, mcNe, R, B.Imm(0, mtI64));
+    C := B.Compare(moICmp, mcNe, Dup(R), B.Imm(0, mtI64));
     Branch(B.R(C, mtI8), Ok, Zero);
     StartBlock(Zero);
     B.Call('_DivByZero', mtVoid, []);
@@ -675,8 +782,10 @@ var
   V: TLocal;
   Id: TIdentExpr;
   Inner: TMirOperand;
+  Owned: Boolean;
 begin
   Result := nil;
+  Owned := False;
   if AExpr is TIntLiteral then
   begin
     if (AExpr.ResolvedType <> nil) and (KindOf(AExpr.ResolvedType) <> vkInt) then
@@ -730,9 +839,14 @@ begin
     Result := B.R(B.Binary(moSub, mtI64, B.Imm(0, mtI64), Inner), mtI64);
   end
   else if AExpr is TFuncCallExpr then
-    Result := LowerFuncCall(TFuncCallExpr(AExpr))
+  begin
+    Result := LowerFuncCall(TFuncCallExpr(AExpr));
+    Owned := (TFuncCallExpr(AExpr).ResolvedDecl <> nil) and
+      IsManaged(TMethodDecl(TFuncCallExpr(AExpr).ResolvedDecl).ResolvedReturnType);
+  end
   else
     Unsupported('expression ' + AExpr.ClassName);
+  FOwned := Owned;
 end;
 
 function TLowering.LowerInt(AExpr: TASTExpr; const AWhat: string): TMirOperand;
@@ -752,13 +866,17 @@ end;
 procedure TLowering.LowerAssignment(AStmt: TAssignment);
 var
   V: TLocal;
+  Value: TMirOperand;
 begin
   V := FindVar(AStmt.Name);
   if (V = nil) or AStmt.IsGlobal or AStmt.IsThreadVar or
      (AStmt.ImplicitSelfField <> nil) or (AStmt.SetterCall <> nil) or
      (AStmt.QualifierUnit <> '') then
     Unsupported('assignment to ' + AStmt.Name + ', which is not a local');
-  WriteVar(V, LowerExpr(AStmt.Expr), 'assignment');
+  if AStmt.IsWeakLhs or AStmt.IsUnretainedLhs then
+    Unsupported('assignment to a weak or unretained variable');
+  Value := LowerExpr(AStmt.Expr);
+  WriteVar(V, Value, FOwned, 'assignment');
 end;
 
 { Inc(V), Dec(V), with an optional step: the step is evaluated first. }
@@ -781,7 +899,7 @@ begin
     Step := B.Imm(1, mtI64);
   Old := ReadVar(V);
   if AIsInc then Op := moAdd else Op := moSub;
-  WriteVar(V, B.R(B.Binary(Op, mtI64, Old, Step), mtI64), 'Inc or Dec');
+  WriteVar(V, B.R(B.Binary(Op, mtI64, Old, Step), mtI64), False, 'Inc or Dec');
 end;
 
 { for V := A to B.  Both bounds are evaluated once and the end is kept at
@@ -799,7 +917,7 @@ begin
   V := FindVar(AStmt.VarName);
   if AStmt.IsGlobal or (V = nil) or V.ByRef or (KindOf(V.Desc) <> vkInt) then
     Unsupported('for loop over ' + AStmt.VarName);
-  WriteVar(V, LowerInt(AStmt.StartExpr, 'for loop bound'), 'for loop');
+  WriteVar(V, LowerInt(AStmt.StartExpr, 'for loop bound'), False, 'for loop');
   Limit := B.Copy(mtI64, Narrow(LowerInt(AStmt.EndExpr, 'for loop bound'), V.Desc));
   Body := NewLabel('body');
   Next := NewLabel('next');
@@ -829,10 +947,10 @@ begin
   C := B.Compare(moICmp, mcEq, ReadVar(V), B.R(Limit, mtI64));
   Branch(B.R(C, mtI8), Last, Advance);
   StartBlock(Advance);
-  WriteVar(V, B.R(B.Binary(Op, mtI64, ReadVar(V), B.Imm(1, mtI64)), mtI64), 'for loop');
+  WriteVar(V, B.R(B.Binary(Op, mtI64, ReadVar(V), B.Imm(1, mtI64)), mtI64), False, 'for loop');
   Jump(Body);
   StartBlock(Last);
-  WriteVar(V, B.R(B.Binary(Op, mtI64, ReadVar(V), B.Imm(1, mtI64)), mtI64), 'for loop');
+  WriteVar(V, B.R(B.Binary(Op, mtI64, ReadVar(V), B.Imm(1, mtI64)), mtI64), False, 'for loop');
   Jump(Done);
   StartBlock(Done);
 end;
@@ -1019,7 +1137,12 @@ begin
             SameText(Call.Name, 'Dec') then
       LowerIncDec(Call, False)
     else
-      LowerCall(TMethodDecl(Call.ResolvedDecl), Call.Args, Call.Name);
+    begin
+      { a function called as a statement: the reference it returns is dropped }
+      Cond := LowerCall(TMethodDecl(Call.ResolvedDecl), Call.Args, Call.Name);
+      if (Cond <> nil) and IsManaged(TMethodDecl(Call.ResolvedDecl).ResolvedReturnType) then
+        B.Release(ArcKindOf(TMethodDecl(Call.ResolvedDecl).ResolvedReturnType), Cond);
+    end;
   end
   else
     Unsupported('statement ' + AStmt.ClassName);
@@ -1027,7 +1150,7 @@ end;
 
 function TLowering.Run: TMirFunction;
 var
-  I, J, Reg: Int;
+  I, J, Params: Int;
   P: TMethodParam;
   D: TVarDecl;
   Ret, T: TMirType;
@@ -1060,34 +1183,84 @@ begin
         AddVar(P.ParamName, B.AddParam(ValueType(P.ResolvedType, 'parameter')),
           P.ResolvedType, False);
     end;
-    StartBlock('entry');
-    { an integer argument arrives with only its type's bits defined }
-    for I := 0 to FVars.Count - 1 do
-    begin
-      V := TLocal(FVars.Items[I]);
-      if (not V.ByRef) and (KindOf(V.Desc) = vkInt) and (ByteSizeOf(V.Desc) < 8) then
-        B.CopyTo(V.Reg, mtI64, Narrow(B.R(V.Reg, mtI64), V.Desc));
-    end;
+    Params := FVars.Count;
     if Ret <> mtVoid then
-    begin
-      Reg := B.Copy(Ret, B.Imm(0, Ret));
-      AddVar('Result', Reg, FDecl.ResolvedReturnType, False);
-    end;
+      AddVar('Result', -1, FDecl.ResolvedReturnType, False);
     for I := 0 to Body.Decls.Count - 1 do
     begin
       D := TVarDecl(Body.Decls.Items[I]);
-      if D.IsGlobal or D.IsThreadVar or D.IsBlockScoped or (D.InitConst <> nil) then
+      if D.IsGlobal or D.IsThreadVar or D.IsBlockScoped or (D.InitConst <> nil) or
+         D.IsWeak or D.IsUnretained then
         Unsupported('local declaration that is not a plain variable');
-      T := OwnedType(D.ResolvedType, 'local');
+      OwnedType(D.ResolvedType, 'local');
       for J := 0 to D.Names.Count - 1 do
+        AddVar(D.Names.Strings[J], -1, D.ResolvedType, False);
+    end;
+    { the managed slots, in the order the runtime releases them when an
+      exception unwinds the frame: locals, parameters, Result }
+    for I := Params to FVars.Count - 1 do
+    begin
+      V := TLocal(FVars.Items[I]);
+      if IsManaged(V.Desc) and (FVarNames.Strings[I] <> 'result') then
       begin
-        Reg := B.Copy(T, B.Imm(0, T));
-        AddVar(D.Names.Strings[J], Reg, D.ResolvedType, False);
+        V.Slot := 'l.' + FVarNames.Strings[I];
+        B.AddManagedSlot(V.Slot, ArcKindOf(V.Desc));
+      end;
+    end;
+    for I := 0 to Params - 1 do
+    begin
+      V := TLocal(FVars.Items[I]);
+      if IsManaged(V.Desc) and (not V.ByRef) and
+         (not TMethodParam(FDecl.Params.Items[I]).IsConstParam) then
+      begin
+        V.Slot := 'p.' + FVarNames.Strings[I];
+        B.AddManagedSlot(V.Slot, ArcKindOf(V.Desc));
+      end;
+    end;
+    if (Ret <> mtVoid) and IsManaged(FDecl.ResolvedReturnType) then
+    begin
+      FindVar('Result').Slot := 'result';
+      B.AddManagedSlot('result', ArcKindOf(FDecl.ResolvedReturnType));
+    end;
+
+    StartBlock('entry');
+    for I := 0 to Params - 1 do
+    begin
+      V := TLocal(FVars.Items[I]);
+      if V.Slot <> '' then
+      begin
+        { a by-value reference is the routine's own from here on }
+        B.Retain(ArcKindOf(V.Desc), B.R(V.Reg, mtPtr));
+        B.Store(mtPtr, B.R(V.Reg, mtPtr), B.R(B.SlotAddr(V.Slot), mtPtr));
+      end
+      else if (not V.ByRef) and (KindOf(V.Desc) = vkInt) and (ByteSizeOf(V.Desc) < 8) then
+        { an integer argument arrives with only its type's bits defined }
+        B.CopyTo(V.Reg, mtI64, Narrow(B.R(V.Reg, mtI64), V.Desc));
+    end;
+    for I := Params to FVars.Count - 1 do
+    begin
+      V := TLocal(FVars.Items[I]);
+      if V.Slot = '' then
+      begin
+        T := ValueType(V.Desc, 'local');
+        V.Reg := B.Copy(T, B.Imm(0, T));
       end;
     end;
     LowerStmts(Body.Stmts);
     Jump('exit');
     StartBlock('exit');
+    for I := Params to FVars.Count - 1 do
+    begin
+      V := TLocal(FVars.Items[I]);
+      if (V.Slot <> '') and (V.Slot <> 'result') then
+        B.Release(ArcKindOf(V.Desc), SlotValue(V.Slot));
+    end;
+    for I := 0 to Params - 1 do
+    begin
+      V := TLocal(FVars.Items[I]);
+      if V.Slot <> '' then
+        B.Release(ArcKindOf(V.Desc), SlotValue(V.Slot));
+    end;
     if Ret = mtVoid then
       B.RetVoid()
     else

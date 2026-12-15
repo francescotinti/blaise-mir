@@ -39,6 +39,12 @@ echo "ok  ir: nine routines compiled through the IR give the same output"
 ./widths.mir > widths.mir.out
 cmp widths.up.out widths.mir.out
 echo "ok  ir: integer widths, case, loops and var parameters give the same output"
+"$UP" --source arcs.pas --no-incremental --output arcs.up
+"$MIR" --source arcs.pas --output arcs.mir --mir
+./arcs.up > arcs.up.out
+./arcs.mir > arcs.mir.out
+cmp arcs.up.out arcs.mir.out
+echo "ok  ir: strings and class references are released at the same moments, also when an exception unwinds"
 if [ "$1" = "--self" ]; then
   SRC=$OLDPWD/upstream/compiler/src/main/pascal
   STD=$OLDPWD/upstream/stdlib/src/main/pascal

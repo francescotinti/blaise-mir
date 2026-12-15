@@ -42,6 +42,7 @@ type
     procedure NeedDest(AInstr: TMirInstr; ANeeded: Boolean);
     procedure CheckConversion(AInstr: TMirInstr);
     procedure CheckInstr(AInstr: TMirInstr);
+    procedure CheckManagedSlots;
     procedure CheckBlocks;
     procedure CheckPaths;
   public
@@ -425,6 +426,43 @@ begin
   FBlockName := '';
 end;
 
+{ A managed slot holds one reference, and the function that has one returns
+  only from its last block: the frame owns its slots up to there. }
+procedure TVerifier.CheckManagedSlots;
+var
+  I, J: Int;
+  S: TMirSlot;
+  Any: Boolean;
+  B: TMirBlock;
+begin
+  Any := False;
+  for I := 0 to FFunc.Slots.Count - 1 do
+  begin
+    S := TMirSlot(FFunc.Slots.Items[I]);
+    if S.Managed then
+    begin
+      Any := True;
+      if (S.Size <> 8) or (S.Align <> 8) then
+        Err('managed slot $' + S.Name + ' must be 8 bytes, aligned to 8');
+      if (S.ArcKind <> akString) and (S.ArcKind <> akClass) then
+        Err('managed slot $' + S.Name + ' of a kind that is not supported');
+    end;
+  end;
+  if not Any then
+    Exit;
+  for I := 0 to FFunc.Blocks.Count - 2 do
+  begin
+    B := FFunc.Block(I);
+    for J := 0 to B.Instrs.Count - 1 do
+      if B.Instr(J).Op = moRet then
+      begin
+        FBlockName := B.Name;
+        Err('a function with managed slots returns only from its last block');
+        FBlockName := '';
+      end;
+  end;
+end;
+
 procedure TVerifier.Run;
 var
   I, J, Before: Int;
@@ -445,6 +483,7 @@ begin
         NoteDef(B.Instr(J).Dest, B.Instr(J).Typ);
   end;
   FBlockName := '';
+  CheckManagedSlots();
   CheckBlocks();
   if FErrors.Count = Before then
     CheckPaths();

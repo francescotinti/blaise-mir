@@ -29,7 +29,13 @@ unit mir.instr;
       }
 
   retain, release and boundscheck are instructions rather than calls so that
-  a pass can see and remove them. *)
+  a pass can see and remove them.
+
+  A slot declared 'slot $s 8 8 managed class' (or string) holds a reference
+  the frame owns.  It is nil when the function is entered, and when an
+  exception unwinds past the frame the runtime releases what it holds.  That
+  stops where control reaches the function's last block, which is its
+  epilogue: the one block with a ret, releasing the slots itself. *)
 
 interface
 
@@ -94,6 +100,8 @@ type
     Name: string;
     Size: Int;
     Align: Int;
+    Managed: Boolean;       { the frame owns the reference the slot holds }
+    ArcKind: TMirArcKind;   { of that reference, when Managed }
   end;
 
   TMirParam = class

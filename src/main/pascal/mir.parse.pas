@@ -277,6 +277,13 @@ begin
   S.Name := ParseName('$');
   S.Size := Int(ParseInt(Next()));
   S.Align := Int(ParseInt(Next()));
+  if not AtEnd() then
+  begin
+    Expect('managed');
+    S.Managed := True;
+    if not ParseMirArcKind(Next(), S.ArcKind) then
+      Error('unknown kind of managed slot');
+  end;
   ExpectEnd();
 end;
 

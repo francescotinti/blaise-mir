@@ -23,7 +23,7 @@ uses
   blaise.codegen.native.driver,
   uUnitLoader, uUnitInterface, uUnitInterfaceIO, uSemanticExport,
   uConfig, uToolchain,
-  mir.splice, mir.instr, mir.print, mir.verify, mir.lower, mir.emit.x86_64;
+  mir.splice, mir.unwind, mir.instr, mir.print, mir.verify, mir.lower, mir.emit.x86_64;
 
 procedure Fail(const AMsg: string);
 begin
@@ -149,6 +149,7 @@ var
   Fn: TMirFunction;
   Errs, Body: TStringList;
   Target: TAsmRoutine;
+  Unw: TUnwRoutine;
   Why: string;
 begin
   if (MirOnly <> '') and (not SameText(MirOnly, ADecl.Name)) then
@@ -170,14 +171,13 @@ begin
       Target := AModule.Find(Fn.Name);
       if Target = nil then
         Why := 'no routine ' + Fn.Name + ' in the upstream assembly'
-      else if Target.InUnwindTable then
-        Why := 'managed frame slots in the unwind table'
       else if ACPU <> cpuX86_64 then
         Why := 'no emitter for this CPU yet'
       else
       begin
-        EmitX86_64(Fn, MirDone, Body);
-        AModule.ReplaceBody(Fn.Name, Body);
+        Unw := TUnwRoutine.Create();
+        EmitX86_64(Fn, MirDone, Body, Unw);
+        AModule.ReplaceRoutine(Fn.Name, Body, Unw);
         if EmitMir then
           WriteLn(MirFunctionText(Fn));
       end;
@@ -186,6 +186,8 @@ begin
         Why := E.Message;
       on E: EMirEmitUnsupported do
         Why := 'emitter: ' + E.Message;
+      on E: ESpliceError do
+        Why := E.Message;
     end;
   finally
     Body.Free();
