@@ -35,6 +35,8 @@ unit mir.lower;
       written and whole records copied (not as results); a record holding
       strings or objects where it is only an address: a field of an object
       or a var parameter, its fields read and written;
+    * module-level variables whose label is certain: read, written, stepped
+      with Inc and Dec, passed by reference, and their fields;
     * constructor calls, Free on a local or a field of Self, raise;
     * arguments passed by reference from locals and parameters;
     * direct calls passing arguments by value; method calls, dispatched
@@ -86,6 +88,9 @@ type
     { The label of the pooled literal AValue, '' when there is none. }
     function StringLabel(const AValue: string): string; virtual;
     function HasSymbol(const AName: string): Boolean; virtual;
+    { The label of the module-level variable AName, '' unless exactly one
+      label can be it. }
+    function GlobalLabel(const AName: string): string; virtual;
   end;
 
 { The caller owns the result.  Raises EMirUnsupported.  Without AEnv a
@@ -118,7 +123,8 @@ type
   TLowering = class
   private
     FDecl: TMethodDecl;
-    FAppendReach: TStringList;    { locals something besides their slot can
+    FAppendReach: TStringList;
+    FRecvRecord: Boolean;      { LowerReceiver gave the address of a global record }    { locals something besides their slot can
                                     reach, by upstream's rule }
     FFunc: TMirFunction;
     B: TMirBuilder;
@@ -191,7 +197,7 @@ type
     function SelfValue: TMirOperand;
     function FieldAddr(ABase: TMirOperand; AField: TFieldInfo): TMirOperand;
     function LowerReceiver(const AName: string; AExpr: TASTExpr; AImplicitBase: TFieldInfo;
-      out AType: TTypeDesc): TMirOperand;
+      out AType: TTypeDesc; AGlobal: Int = 0): TMirOperand;
     function LowerMemberCall(const AName: string; AExpr: TASTExpr; AImplicitBase: TFieldInfo;
       ADecl: TMethodDecl; AArgs: TObjectList; const AMember: string): TMirOperand;
     function LowerFieldAccess(AExpr: TFieldAccessExpr): TMirOperand;
@@ -222,7 +228,9 @@ type
     function LowerBuiltin(ACall: TFuncCallExpr; out AFresh: Boolean): TMirOperand;
     function LowerFormat(ACall: TFuncCallExpr): TMirOperand;
     function PlaceHolds(AType: TTypeDesc; AIsClassAccess: Boolean): Boolean;
+    function GlobalAddr(const AName: string): TMirOperand;
     function IsFieldPlace(AExpr: TASTExpr): Boolean;
+    function IsGlobalPlace(AExpr: TASTExpr): Boolean;
     function FieldPlace(AExpr: TASTExpr; const AWhat: string; out AField: TFieldInfo): TMirOperand;
     function LowerSubscript(AExpr: TStringSubscriptExpr): TMirOperand;
     function LowerIn(AExpr: TBinaryExpr): TMirOperand;
@@ -749,6 +757,32 @@ end;
 { The object a member is reached through: an expression, a field of Self, or
   a variable by name.  AType is nil for Self, which is a class instance.
   FOwned tells whether the routine owns the reference. }
+{ The address of a module-level variable.  Upstream names its label by
+  rules of its own (the owning unit, a clash with a routine's name); the
+  environment answers only when one label alone can be the variable. }
+function TLowering.GlobalAddr(const AName: string): TMirOperand;
+var
+  Lbl: string;
+begin
+  Lbl := '';
+  if FEnv <> nil then
+    Lbl := FEnv.GlobalLabel(AName);
+  if Lbl = '' then
+    Unsupported('global variable ' + AName + ' whose label is not certain');
+  Result := B.R(B.SymAddr(Lbl), mtPtr);
+end;
+
+{ What LowerReceiver is to make of a name: 0 a local, 1 a global holding an
+  object, 2 a global record. }
+function GlobalKind(AIsGlobal, AIsClassAccess: Boolean): Int;
+begin
+  Result := 0;
+  if AIsGlobal then
+  begin
+    if AIsClassAccess then Result := 1 else Result := 2;
+  end;
+end;
+
 { Whether a receiver of type AType (nil for Self) is something a field can
   be offset from: an object when the access is a class access, else a plain
   record. }
@@ -761,11 +795,24 @@ begin
 end;
 
 function TLowering.LowerReceiver(const AName: string; AExpr: TASTExpr;
-  AImplicitBase: TFieldInfo; out AType: TTypeDesc): TMirOperand;
+  AImplicitBase: TFieldInfo; out AType: TTypeDesc; AGlobal: Int = 0): TMirOperand;
 var
   V: TLocal;
 begin
   AType := nil;
+  FRecvRecord := False;
+  if (AExpr = nil) and (AGlobal <> 0) then
+  begin
+    { a module-level variable: the object it holds, or the record it is.
+      Its type is not looked up: the access says which of the two it is. }
+    FOwned := False;
+    Result := GlobalAddr(AName);
+    if AGlobal = 1 then
+      Result := B.R(B.Load(mtPtr, Result), mtPtr)
+    else
+      FRecvRecord := True;
+    Exit;
+  end;
   if AExpr <> nil then
   begin
     Result := LowerExpr(AExpr);
@@ -825,7 +872,9 @@ begin
   if AExpr.IsConstructorCall then
     Exit(LowerConstruct(AExpr.ResolvedType, TMethodDecl(AExpr.ResolvedMethod), FNoArgs,
       AExpr.FieldName));
-  if AExpr.IsGlobal then Unsupported('member of a global variable');
+  if AExpr.IsGlobal and (AExpr.IsMethodCall or (AExpr.PropRead <> nil) or
+     (AExpr.FieldInfo = nil) or AExpr.IsImplicitSelf or (AExpr.Base <> nil)) then
+    Unsupported('member of a global variable');
   if (AExpr.PropIndexExpr <> nil) and
      ((AExpr.PropRead = nil) or (AExpr.PropReadDecl = nil) or AExpr.IsCharAccess or
       AExpr.IsArrayAccess or (AExpr.LoweredSubscript <> nil)) then
@@ -869,14 +918,15 @@ begin
       TMethodDecl(AExpr.PropReadDecl), FNoArgs, AExpr.FieldName));
   if AExpr.FieldInfo = nil then
     Unsupported('member ' + AExpr.FieldName + ' that is not a field');
-  if AExpr.IsGlobal or AExpr.IsCharAccess or AExpr.IsArrayAccess or
+  if AExpr.IsCharAccess or AExpr.IsArrayAccess or
      (AExpr.PropIndexExpr <> nil) or (AExpr.LoweredSubscript <> nil) then
     Unsupported('field ' + AExpr.FieldName + ' reached in a way not covered');
   if AExpr.FieldInfo.IsWeak then
     Unsupported('weak field ' + AExpr.FieldName);
-  Recv := LowerReceiver(AExpr.RecordName, AExpr.Base, Base, RecvType);
+  Recv := LowerReceiver(AExpr.RecordName, AExpr.Base, Base, RecvType,
+    GlobalKind(AExpr.IsGlobal, AExpr.IsClassAccess));
   { an object and a record are both an address the field is offset from }
-  if not PlaceHolds(RecvType, AExpr.IsClassAccess) then
+  if (not FRecvRecord) and not PlaceHolds(RecvType, AExpr.IsClassAccess) then
     Unsupported('field ' + AExpr.FieldName + ' of a value that is not a class instance or a plain record');
   if FOwned then
     HoldForStatement(Recv, RecvType);
@@ -899,7 +949,8 @@ begin
     Exit;
   end;
   if (AStmt.PropIndexExpr <> nil) or AStmt.IsElemWrite or AStmt.IsClassVarWrite or
-     AStmt.IsGlobal or (AStmt.FieldInfo = nil) then
+     (AStmt.FieldInfo = nil) or
+     (AStmt.IsGlobal and (AStmt.IsImplicitSelf or (AStmt.ObjExpr <> nil))) then
     Unsupported('assignment to member ' + AStmt.FieldName + ' of a kind not covered');
   if AStmt.FieldInfo.IsWeak then
     Unsupported('weak field ' + AStmt.FieldName);
@@ -908,8 +959,9 @@ begin
   Base := nil;
   if AStmt.IsImplicitSelf then
     Base := AStmt.ImplicitBaseInfo;
-  Recv := LowerReceiver(AStmt.RecordName, AStmt.ObjExpr, Base, RecvType);
-  if not PlaceHolds(RecvType, AStmt.IsClassAccess) then
+  Recv := LowerReceiver(AStmt.RecordName, AStmt.ObjExpr, Base, RecvType,
+    GlobalKind(AStmt.IsGlobal, AStmt.IsClassAccess));
+  if (not FRecvRecord) and not PlaceHolds(RecvType, AStmt.IsClassAccess) then
     Unsupported('assignment to member ' + AStmt.FieldName + ' of a value that is not a class instance or a plain record');
   if FOwned then
     HoldForStatement(Recv, RecvType);
@@ -951,6 +1003,14 @@ begin
             (ByteSizeOf(Field.TypeDesc) <> ByteSizeOf(AParam.ResolvedType)) then
       Unsupported('argument passed by reference to ' + AName + ' as another type');
     Exit;
+  end;
+  if IsGlobalPlace(AExpr) then
+  begin
+    if (AParam.ResolvedType = nil) or (AExpr.ResolvedType.Kind <> AParam.ResolvedType.Kind) or
+       (KindOf(AExpr.ResolvedType) = vkNone) or
+       (ByteSizeOf(AExpr.ResolvedType) <> ByteSizeOf(AParam.ResolvedType)) then
+      Unsupported('argument passed by reference to ' + AName + ' as another type');
+    Exit(GlobalAddr(TIdentExpr(AExpr).Name));
   end;
   if not (AExpr is TIdentExpr) then
     Unsupported('argument passed by reference to ' + AName + ' that is not a variable');
@@ -1818,9 +1878,17 @@ begin
     else
     begin
       V := FindVar(Id.Name);
-      if (V = nil) or Id.IsGlobal or Id.IsMetaclassRef or (Id.QualifierUnit <> '') then
-        Unsupported('identifier ' + Id.Name + ' that is not a local or parameter');
-      Result := ReadVar(V);
+      if Id.IsGlobal and (not Id.IsThreadVar) and (not Id.IsMetaclassRef) and
+         (Id.QualifierUnit = '') and (Id.ResolvedType <> nil) then
+        { a module-level variable: a place at a fixed address, read like a
+          field.  What it holds is borrowed. }
+        Result := LoadAt(GlobalAddr(Id.Name), Id.ResolvedType, 'global variable')
+      else
+      begin
+        if (V = nil) or Id.IsGlobal or Id.IsMetaclassRef or (Id.QualifierUnit <> '') then
+          Unsupported('identifier ' + Id.Name + ' that is not a local or parameter');
+        Result := ReadVar(V);
+      end;
     end;
   end
   else if AExpr is TFieldAccessExpr then
@@ -1955,6 +2023,16 @@ begin
       Field.IsUnretained, 'field assignment');
     Exit;
   end;
+  if AStmt.IsGlobal and (not AStmt.IsThreadVar) and (AStmt.QualifierUnit = '') and
+     (not AStmt.IsUnretainedLhs) and (AStmt.ResolvedLhsType <> nil) then
+  begin
+    { the value first, then the store, with a field's rules }
+    Value := LowerExpr(AStmt.Expr);
+    Owned := FOwned;
+    StoreAt(GlobalAddr(AStmt.Name), AStmt.ResolvedLhsType, Value, Owned, False,
+      'assignment to a global variable');
+    Exit;
+  end;
   V := FindVar(AStmt.Name);
   if (V = nil) or AStmt.IsGlobal or AStmt.IsThreadVar or (AStmt.QualifierUnit <> '') then
     Unsupported('assignment to ' + AStmt.Name + ', which is not a local');
@@ -1984,6 +2062,14 @@ begin
     (AExpr is TFieldAccessExpr);
 end;
 
+function TLowering.IsGlobalPlace(AExpr: TASTExpr): Boolean;
+begin
+  Result := (AExpr is TIdentExpr) and TIdentExpr(AExpr).IsGlobal and
+    (not TIdentExpr(AExpr).IsThreadVar) and (not TIdentExpr(AExpr).IsConstant) and
+    (not TIdentExpr(AExpr).IsMetaclassRef) and (TIdentExpr(AExpr).QualifierUnit = '') and
+    (AExpr.ResolvedType <> nil);
+end;
+
 { The address of that field.  The object is one the routine borrows: a
   variable, Self, or a field reached from them. }
 function TLowering.FieldPlace(AExpr: TASTExpr; const AWhat: string;
@@ -2003,7 +2089,8 @@ begin
   end;
   FA := TFieldAccessExpr(AExpr);
   if FA.IsConstant or FA.IsMethodCall or (FA.PropRead <> nil) or (FA.PropIndexExpr <> nil) or
-     (FA.FieldInfo = nil) or FA.IsGlobal or (FA.LoweredSubscript <> nil) then
+     (FA.FieldInfo = nil) or (FA.LoweredSubscript <> nil) or
+     (FA.IsGlobal and (FA.IsImplicitSelf or (FA.Base <> nil))) then
     Unsupported(AWhat + ' of a member that is not a field of a class instance');
   AField := FA.FieldInfo;
   if AField.IsWeak or AField.IsUnretained then
@@ -2011,8 +2098,9 @@ begin
   Base := nil;
   if FA.IsImplicitSelf then
     Base := FA.ImplicitBaseInfo;
-  Recv := LowerReceiver(FA.RecordName, FA.Base, Base, RecvType);
-  if not PlaceHolds(RecvType, FA.IsClassAccess) then
+  Recv := LowerReceiver(FA.RecordName, FA.Base, Base, RecvType,
+    GlobalKind(FA.IsGlobal, FA.IsClassAccess));
+  if (not FRecvRecord) and not PlaceHolds(RecvType, FA.IsClassAccess) then
     Unsupported('field of a value of type ' + RecvType.Name);
   if FOwned then
     Unsupported(AWhat + ' of a field of a call''s result');
@@ -2025,25 +2113,36 @@ var
   V: TLocal;
   Step, Old, Addr: TMirOperand;
   Field: TFieldInfo;
+  PlaceType: TTypeDesc;
   Op: TMirOp;
 begin
   if (ACall.Args.Count >= 1) and (ACall.Args.Count <= 2) and (not ACall.IsPointerStepScaled) and
-     IsFieldPlace(TASTExpr(ACall.Args.Items[0])) then
+     (IsFieldPlace(TASTExpr(ACall.Args.Items[0])) or
+      IsGlobalPlace(TASTExpr(ACall.Args.Items[0]))) then
   begin
-    { a field: its address is taken before the step is evaluated, and the
-      store is at the field's width }
-    Addr := FieldPlace(TASTExpr(ACall.Args.Items[0]), 'Inc or Dec', Field);
-    if KindOf(Field.TypeDesc) <> vkInt then
-      Unsupported('Inc or Dec of a field that is not an integer');
+    { a field or a global: its address is taken before the step is
+      evaluated, and the store is at its type's width }
+    if IsGlobalPlace(TASTExpr(ACall.Args.Items[0])) then
+    begin
+      Addr := GlobalAddr(TIdentExpr(ACall.Args.Items[0]).Name);
+      PlaceType := TASTExpr(ACall.Args.Items[0]).ResolvedType;
+    end
+    else
+    begin
+      Addr := FieldPlace(TASTExpr(ACall.Args.Items[0]), 'Inc or Dec', Field);
+      PlaceType := Field.TypeDesc;
+    end;
+    if KindOf(PlaceType) <> vkInt then
+      Unsupported('Inc or Dec of something that is not an integer');
     if Addr.IsReg then
       Addr := B.R(B.Copy(mtPtr, Addr), mtPtr);
     if ACall.Args.Count = 2 then
       Step := LowerInt(TASTExpr(ACall.Args.Items[1]), 'step')
     else
       Step := B.Imm(1, mtI64);
-    Old := LoadAt(Dup(Addr), Field.TypeDesc, 'field');
+    Old := LoadAt(Dup(Addr), PlaceType, 'place');
     if AIsInc then Op := moAdd else Op := moSub;
-    StoreAt(Dup(Addr), Field.TypeDesc, B.R(B.Binary(Op, mtI64, Old, Step), mtI64), False,
+    StoreAt(Dup(Addr), PlaceType, B.R(B.Binary(Op, mtI64, Old, Step), mtI64), False,
       False, 'Inc or Dec');
     Exit;
   end;
@@ -2826,6 +2925,11 @@ begin
 end;
 
 function TMirEnv.StringLabel(const AValue: string): string;
+begin
+  Result := '';
+end;
+
+function TMirEnv.GlobalLabel(const AName: string): string;
 begin
   Result := '';
 end;

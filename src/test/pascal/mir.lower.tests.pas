@@ -51,6 +51,7 @@ type
     procedure TestConcatenationTakesTheFirstReferenceOnItsResult;
     procedure TestAVariablePassedByReferenceLivesInTheFrame;
     procedure TestFinallyBlockIsCopiedOnBothPaths;
+    procedure TestGlobalIsReadAndWrittenAtItsLabel;
     procedure TestEmitterFramesEveryRegister;
   end;
 
@@ -67,6 +68,7 @@ type
   public
     function StringLabel(const AValue: string): string; override;
     function HasSymbol(const AName: string): Boolean; override;
+    function GlobalLabel(const AName: string): string; override;
   end;
 
   TAnalysed = class
@@ -93,6 +95,15 @@ function TTestEnv.HasSymbol(const AName: string): Boolean;
 begin
   Result := (AName = 'typeinfo_TBox') or (AName = 'vtable_TBox') or
     (AName = '_FieldCleanup_TBox');
+end;
+
+{ Only GKnown has a label that is certain. }
+function TTestEnv.GlobalLabel(const AName: string): string;
+begin
+  if AName = 'GKnown' then
+    Result := 'P_GKnown'
+  else
+    Result := '';
 end;
 
 constructor TAnalysed.Create(const ASource: string);
@@ -735,9 +746,31 @@ begin
     ''', 'Bump'));
 end;
 
+procedure TMirLowerTests.TestGlobalIsReadAndWrittenAtItsLabel;
+var
+  Text: string;
+begin
+  Text := Lower('''
+    program P;
+    var
+      GKnown: Int16;
+    function Bump(N: Int): Int;
+    begin
+      GKnown := N;
+      Result := GKnown;
+    end;
+    begin
+    end.
+    ''', 'Bump');
+  AssertTrue('the label is the one the environment gave: ' + Text,
+    Pos('symaddr @P_GKnown', Text) >= 0);
+  AssertTrue('stored at the variable''s width: ' + Text, Pos('store i16', Text) >= 0);
+  AssertTrue('read back at that width: ' + Text, Pos('load i16', Text) >= 0);
+end;
+
 procedure TMirLowerTests.TestGlobalAssignmentIsRefused;
 begin
-  AssertEquals('assignment to G, which is not a local', Refusal('''
+  AssertEquals('global variable G whose label is not certain', Refusal('''
     program P;
     var
       G: Int;

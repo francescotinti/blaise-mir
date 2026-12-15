@@ -20,7 +20,7 @@ BOOTSTRAP=/path/to/a/blaise/binary ./build.sh   # BOOTSTRAP only for the first b
 - `mir.splice`: finds every routine in the assembly upstream generates and replaces the body of the ones the IR covers.
 - `mir.types`, `mir.instr`, `mir.build`, `mir.print`, `mir.parse`, `mir.verify`: the IR, its builder, its textual form (the format is described at the top of `mir.instr.pas`) and its verifier.
 - `mir.unwind`: reads and rewrites upstream's exception-unwind table, so that a frame compiled through the IR releases what it owns when an exception passes through it.
-- `mir.lower`: upstream AST to IR, for the constructs listed at the top of the unit: integers of every width, class references and strings with reference counting, methods, fields, static and virtual calls, constructor calls, `Free`, `raise`, `try`/`finally` and `try`/`except`, string literals, concatenation, `Format` and the runtime's string routines, `S[I]`, `in` over a set literal, plain records, arguments by reference (locals and fields), `is` and casts. A routine using anything else keeps its upstream body.
+- `mir.lower`: upstream AST to IR, for the constructs listed at the top of the unit: integers of every width, class references and strings with reference counting, methods, fields, static and virtual calls, constructor calls, `Free`, `raise`, `try`/`finally` and `try`/`except`, string literals, concatenation, `Format` and the runtime's string routines, `S[I]`, `in` over a set literal, plain records, module-level variables, arguments by reference (locals and fields), `is` and casts. A routine using anything else keeps its upstream body.
 - `mir.emit.x86_64`: IR to x86-64 assembly, without register allocation.
 
 ```sh
