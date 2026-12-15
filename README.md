@@ -31,7 +31,7 @@ target/blaise-mir --source prog.pas --emit-mir --mir-only Fib     # print one ro
 target/blaise-mir --source prog.pas --list-routines
 ```
 
-`./tests/unit.sh` runs the unit tests; `./tests/check.sh` compares whole programs against the upstream compiler: their output, and (with gdb installed) how many blocks they allocate and free, since output alone does not show a reference that is never released. `--mir-range FROM UPTO` sends only some routines through the IR, to find by bisection the one behind a difference.
+`./tests/unit.sh` runs the unit tests; `./tests/check.sh` compares whole programs against the upstream compiler: their output, and (with gdb installed) how many blocks they allocate and free, since output alone does not show a reference that is never released. `--debug-opdf` emits upstream's OPDF debug information, with the IR's own line records for the routines it wrote (variables of those routines are not described yet); `pdr` from https://github.com/graemeg/opdebugger reads it, and `check.sh` uses the one at `$PDR` or `~/IdeaProjects/opdebugger/pdr-cli/target/pdr` when present. `--mir-range FROM UPTO` sends only some routines through the IR, to find by bisection the one behind a difference.
 
 Not handled yet: a unit as the top source, prebuilt unit objects on the search path, implementation-use cycles between units, targets other than the host, and every language construct outside the list in `mir.lower.pas`.
 

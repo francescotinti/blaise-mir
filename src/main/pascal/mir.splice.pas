@@ -42,6 +42,7 @@ type
     LabelLine: Int;          { the 'Name:' line }
     LastLine: Int;           { the '.type Name, @function' line }
     StartLbl, EndLbl: string; { the .Lunw_s and .Lunw_e labels; '' when absent }
+    DbgEndLbl: string;        { the .Ldbg_end label of a debug build, or '' }
     InUnwindTable: Boolean;
     Replaced: Boolean;
     NewBody: TStringList;    { owned; nil unless the body was replaced }
@@ -237,6 +238,13 @@ begin
     if IsLabelLine(L, '.Lunw_s') then
       R.StartLbl := Copy(L, 0, Length(L) - 1);
     L := FLines.Strings[I - 1];
+    if IsLabelLine(L, '.Ldbg_end_') then
+    begin
+      { a debug build marks the routine's end once more, for the debug
+        information; the label has to outlive a replaced body }
+      R.DbgEndLbl := Copy(L, 0, Length(L) - 1);
+      L := FLines.Strings[I - 2];
+    end;
     if IsLabelLine(L, '.Lunw_e') then
       R.EndLbl := Copy(L, 0, Length(L) - 1);
     R.InUnwindTable := (R.StartLbl <> '') and FOldRecord.ContainsKey(R.StartLbl);
@@ -387,6 +395,8 @@ begin
       Fresh.AddStrings(R.NewBody);
       if R.EndLbl <> '' then
         Fresh.Add(R.EndLbl + ':');
+      if R.DbgEndLbl <> '' then
+        Fresh.Add(R.DbgEndLbl + ':');
       I := R.LastLine;
     end;
     if not TableDone then

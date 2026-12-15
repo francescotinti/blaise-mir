@@ -265,6 +265,12 @@ begin
           if ArgCount(AInstr, 1) then
             CheckUse(AInstr.Arg(0), mtPtr);
         end;
+      moLine:
+        begin
+          NeedDest(AInstr, False);
+          if ArgCount(AInstr, 1) and AInstr.Arg(0).IsReg then
+            Err('line takes a line number');
+        end;
       moBoundsCheck:
         begin
           NeedDest(AInstr, False);

@@ -37,8 +37,10 @@ type
 { AId makes the function's local labels unique within the assembly file.
   AUnwind receives what the frame owns; it may be nil for a function without
   managed slots. }
+{ ADebugLines, when given, receives 'label=line' for every line marker of
+  the function, the label put where that line's code begins. }
 procedure EmitX86_64(AFunc: TMirFunction; AId: Int; ALines: TStringList;
-  AUnwind: TUnwRoutine = nil);
+  AUnwind: TUnwRoutine = nil; ADebugLines: TStringList = nil);
 
 implementation
 
@@ -51,6 +53,10 @@ type
     FUnwind: TUnwRoutine;
     FFrame: Int;
     FSlotOfs: array of Int;       { per slot: offset from rbp }
+    FMarkers: Int;
+  public
+    FDebugLines: TStringList;     { not owned; nil when no one asked }
+  private
     procedure Unsupported(const AWhat: string);
     procedure Ins(const AText: string);
     function Home(AReg: Int): string;
@@ -339,6 +345,14 @@ begin
         EmitCall(AInstr);
       moRetain, moRelease:
         EmitArc(AInstr);
+      moLine:
+        if FDebugLines <> nil then
+        begin
+          Inc(FMarkers);
+          FOut.Add('.Lmirl' + IntToStr(FId) + '_' + IntToStr(FMarkers) + ':');
+          FDebugLines.Add('.Lmirl' + IntToStr(FId) + '_' + IntToStr(FMarkers) + '=' +
+            IntToStr(AInstr.Arg(0).Value));
+        end;
       moSlotAddr:
         begin
           for I := 0 to FFunc.Slots.Count - 1 do
@@ -502,11 +516,12 @@ begin
 end;
 
 procedure EmitX86_64(AFunc: TMirFunction; AId: Int; ALines: TStringList;
-  AUnwind: TUnwRoutine);
+  AUnwind: TUnwRoutine; ADebugLines: TStringList);
 var
   E: TEmitter;
 begin
   E := TEmitter.Create(AFunc, AId, ALines, AUnwind);
+  E.FDebugLines := ADebugLines;
   try
     E.Run();
   finally

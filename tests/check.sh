@@ -118,6 +118,29 @@ echo "ok  ir: string subscripts and set membership give the same output"
 cmp manyargs.up.out manyargs.mir.out
 echo "ok  ir: arguments past the sixth, passed on the stack, give the same output"
 echo "ok  ir: try/finally and try/except give the same output, temporaries and exception objects dying at the same moments"
+# Debug builds.  Without IR routines the program is upstream's, byte for
+# byte.  With them it still runs the same, and a routine the IR wrote has
+# line records of its own: pdr, when there is one, steps through it.
+STDLIB=$HERE/upstream/stdlib/src/main/pascal
+"$UP" --source tries.pas --unit-path "$STDLIB" --no-incremental --debug-opdf --output tries.dbg.up
+"$MIR" --source tries.pas --unit-path "$STDLIB" --debug-opdf --output tries.dbg.plain
+cmp tries.dbg.up tries.dbg.plain
+"$MIR" --source tries.pas --unit-path "$STDLIB" --debug-opdf --mir --output tries.dbg.mir
+./tries.dbg.mir > tries.dbg.out
+cmp tries.up.out tries.dbg.out
+echo "ok  debug: a debug build is upstream's without IR routines and runs the same with them"
+PDR=${PDR:-$HOME/IdeaProjects/opdebugger/pdr-cli/target/pdr}
+if [ -x "$PDR" ]; then
+  "$PDR" -q --batch -ex "break Work" -ex run -ex continue -ex next -ex next -ex finish ./tries.dbg.mir > pdr.out 2>&1 || true
+  grep -q "Stepped to line: tries.pas:63" pdr.out
+  grep -q "Stepped to line: tries.pas:65" pdr.out
+  grep -q "Stepped to line: tries.pas:77" pdr.out
+  echo "ok  debug: pdr steps by source line through routines the IR wrote"
+else
+  echo "skip debug: no pdr at $PDR (set PDR), stepping not checked"
+fi
+rm -f tries.dbg.up tries.dbg.plain tries.dbg.mir
+
 # Output alone does not show a reference that is never released, least of
 # all a string, which has no destructor to print.  So each program is run
 # again under gdb, counting entries to the runtime's allocation and release
