@@ -441,3 +441,25 @@ Misurando la composizione dei frame più grandi è risultato che erano fatti di 
 | `TArm64Assembler.EncodeInstr` | 5.008 | 4.832 | 352 |
 
 Sopra i 2 KB e oltre tre volte upstream restano solo queste due; ciò che resta sono registri con cella propria, cioè lavoro dell'allocazione dei registri (tappa 5). `tests/frames.sh` fa il confronto e `check.sh --self` fallisce se una routine supera 8 KB e tre volte upstream.
+
+## 19. Primo spostamento del pin (16 dicembre 2026)
+
+Il pin era fermo a `4b1f5ce3` dall'inizio. Spostato a `1d36ee84` (due commit di upstream, nel backend x86-64 e nella semantica, 36 righe aggiunte e 13 tolte nei sorgenti del compilatore). Procedura: checkout nel submodule, ricostruzione di upstream con il binario precedente e poi con sé stesso (punto fisso raggiunto), `./build.sh`, test unitari, `check.sh --self`, `suite.sh`.
+
+**Esito: nessuna modifica necessaria a `blaise-mir`.** Tutte le verifiche passano; le suite di upstream sono salite a 6369 test e danno lo stesso resoconto nelle due costruzioni.
+
+Va letto per quello che è: uno spostamento piccolo, che non ha toccato nessuna delle regole che l'abbassamento ricopia da upstream (conteggio dei riferimenti, nomi dei simboli, disposizione dei campi). Dimostra che la procedura funziona e quanto dura (circa mezz'ora di macchina), non che uno spostamento grande sarà gratuito. Il costo vero si vedrà al primo commit di upstream che cambia una di quelle regole; le suite ora lo rileverebbero.
+
+## 20. `mir.lower.pas` diviso (16 dicembre 2026)
+
+Era a 3.649 righe contro il limite di 2.000 del §4.1. Ora sono cinque unità, una classe per strato, ciascuna erede della precedente:
+
+| Unità | Classe | Contenuto | Righe |
+|---|---|---|---|
+| `mir.lower.base` | `TLowerBase` | stato, tipi, variabili, load/store con conteggio dei riferimenti, temporanei | 805 |
+| `mir.lower.calls` | `TLowerCalls` | ricevitori, argomenti, chiamate, costruttori, routine del compilatore | 715 |
+| `mir.lower.expr` | `TLowerExpr` | campi, elementi di array, operatori, stringhe | 872 |
+| `mir.lower.stmt` | `TLowerStmt` | assegnazioni, cicli, case, try, raise | 1.060 |
+| `mir.lower` | `TLowering` | prologo della routine, `LowerRoutine` | 303 |
+
+Gli strati si chiamano a vicenda: i sette metodi che uno strato basso chiama in uno alto (`LowerExpr`, `StringOperand`, `FieldPlace` e simili) sono dichiarati astratti in `TLowerBase`. Verifica della divisione: l'IR di tutte le routine del compilatore, stampato prima e dopo, è identico byte per byte.

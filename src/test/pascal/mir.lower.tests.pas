@@ -60,7 +60,7 @@ implementation
 
 uses
   SysUtils, Classes, uLexer, uParser, uAST, uSemantic,
-  mir.instr, mir.print, mir.verify, mir.lower, mir.emit.x86_64;
+  mir.instr, mir.print, mir.verify, mir.lower.base, mir.lower, mir.emit.x86_64;
 
 type
   { Keeps the analysed program alive while a test looks at it. }

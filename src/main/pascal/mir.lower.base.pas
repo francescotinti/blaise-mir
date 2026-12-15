@@ -1,0 +1,805 @@
+{ blaise-mir — lowering: what every part of it shares. }
+unit mir.lower.base;
+
+{ The state of a routine being lowered and the helpers the rest is written
+  with: types, blocks, variables, loads and stores with their reference
+  counting, and the temporaries that hold owned values.  mir.lower says what
+  is covered; the layers above this one are mir.lower.calls, mir.lower.expr
+  and mir.lower.stmt. }
+
+interface
+
+uses
+  Classes, SysUtils, contnrs, uAST, uSymbolTable, blaise.codegen, blaise.codegen.arcshapes,
+  mir.types, mir.instr, mir.build;
+
+type
+  EMirUnsupported = class(Exception);
+  { internal: a variable turned out to have its address taken, and the
+    routine is lowered again with that variable in the frame }
+  EMirAddressTaken = class(Exception);
+
+  { What the lowering asks of the program the routine is part of.  The
+    string literals and the type information stay upstream's: a routine
+    refers to them by the labels upstream gave them. }
+  TMirEnv = class
+  public
+    { Asks for a line marker before each statement, for debug information. }
+    WantLines: Boolean;
+    { The label of the pooled literal AValue, '' when there is none. }
+    function StringLabel(const AValue: string): string; virtual;
+    function HasSymbol(const AName: string): Boolean; virtual;
+    { The label of the module-level variable AName, '' unless exactly one
+      label can be it. }
+    function GlobalLabel(const AName: string): string; virtual;
+  end;
+
+  TValKind = (vkNone, vkInt, vkBool, vkPtr);
+
+  { A try statement being lowered: the finally block a jump out of it has to
+    run, nil for a try/except. }
+  TTryCtx = class
+  public
+    FinallyBody: TCompoundStmt;   { not owned }
+  end;
+
+  TLocal = class
+  public
+    Reg: Int;            { the value, or its address when ByRef }
+    Desc: TTypeDesc;     { not owned }
+    ByRef: Boolean;
+    Slot: string;        { the managed slot that holds the value; '' for none }
+  end;
+
+  TLowerBase = class
+  protected
+    FDecl: TMethodDecl;
+    FAppendReach: TStringList;    { locals something besides their slot can
+                                    reach, by upstream's rule }
+    FRecvRecord: Boolean;         { LowerReceiver gave the address of a global
+                                    record }
+    FFunc: TMirFunction;
+    B: TMirBuilder;
+    FVarNames: TStringList;       { lower-case; index parallels FVars }
+    FVars: TObjectList;           { of TLocal, owned }
+    FBreakTo: TStringList;        { stacks of block names, innermost last }
+    FContinueTo: TStringList;
+    FLabels: Int;
+    FOpen: Boolean;               { the current block has no terminator yet }
+    FOwned: Boolean;              { the value LowerExpr just returned is a
+                                    reference this routine must release or
+                                    hand on }
+    FCallOwned: Boolean;          { the same, for what LowerCall returned }
+    FFresh: Boolean;              { the value LowerExpr just returned is a
+                                    string the runtime made, on which this
+                                    routine took the first reference }
+    FCallFresh: Boolean;          { the same, for what LowerFuncCall returned }
+    FTemps: Int;
+    FHeld: TStringList;           { slots of the temporaries held for the
+                                    calls being lowered, innermost last }
+    FHeldKinds: array of TMirArcKind;
+    FStmtHeld: TStringList;       { slots of the temporaries that live until
+                                    the statement, or its condition, is done }
+    FStmtKinds: array of TMirArcKind;
+    FSelfReg: Int;                { -1 outside a method }
+    FTries: TObjectList;          { the try statements open here, outermost
+                                    first; not owning }
+    FTryPool: TObjectList;        { owns every TTryCtx }
+    FLoopTry: array of Int;       { per open loop, FTries.Count when entered }
+    FInFinally: Int;              { depth of finally blocks being lowered }
+    FFinallyLoops: Int;           { FBreakTo.Count when the innermost began }
+    FHandlerVars: TStringList;    { the variable of each handler being
+                                    lowered, '' for none }
+    FTempKinds: array of TMirArcKind;
+    { Slots are reused once what held them is done, so a frame grows with
+      what is live at one time and not with the routine's length. }
+    FFreeStr, FFreeCls: TStringList;  { temporaries nothing holds, by kind }
+    FTmpLog: TStringList;             { every temporary taken, in order }
+    FTmpLogKinds: array of TMirArcKind;
+    FFreeFmt: TStringList;            { Format blocks not in use: 'N|slot' }
+    FFreeExc: TStringList;            { exception frames of finished tries }
+    FLastExcSlot: string;             { the one BeginTry took }
+    FExcSlots: Int;
+    FFormats: Int;
+    FNoArgs: TObjectList;
+    procedure Unsupported(const AWhat: string);
+    function ValueType(AType: TTypeDesc; const AWhat: string): TMirType;
+    function OwnedType(AType: TTypeDesc; const AWhat: string): TMirType;
+    procedure CheckSignature(ADecl: TMethodDecl; AIsCallee: Boolean);
+    function NewLabel(const ABase: string): string;
+    procedure StartBlock(const AName: string);
+    procedure Jump(const ATarget: string);
+    procedure Branch(ACond: TMirOperand; const AThen, AElse: string);
+    function AddVar(const AName: string; AReg: Int; ADesc: TTypeDesc; AByRef: Boolean): TLocal;
+    function FindVar(const AName: string): TLocal;
+    function Narrow(AValue: TMirOperand; AType: TTypeDesc): TMirOperand;
+    function Low32(AValue: TMirOperand): TMirOperand;
+    function Dup(AValue: TMirOperand): TMirOperand;
+    function AddrOf(AVar: TLocal): TMirOperand;
+    function SlotValue(const ASlot: string): TMirOperand;
+    procedure StoreManaged(AAddr: TMirOperand; AKind: TMirArcKind; AValue: TMirOperand;
+      AOwned: Boolean);
+    function LoadAt(AAddr: TMirOperand; AType: TTypeDesc; const AWhat: string): TMirOperand;
+    procedure StoreAt(AAddr: TMirOperand; AType: TTypeDesc; AValue: TMirOperand;
+      AOwned, AUnretained: Boolean; const AWhat: string);
+    function ReadVar(AVar: TLocal): TMirOperand;
+    procedure WriteVar(AVar: TLocal; AValue: TMirOperand; AOwned: Boolean;
+      const AWhat: string);
+    function NewTemp(AValue: TMirOperand; AType: TTypeDesc): string;
+    procedure ReleaseTemp(const ASlot: string; AKind: TMirArcKind);
+    procedure HoldTemp(AValue: TMirOperand; AType: TTypeDesc);
+    procedure GiveBack(const ASlot: string; AKind: TMirArcKind);
+    procedure DropTemps(AMark: Int);
+    procedure HoldForStatement(AValue: TMirOperand; AType: TTypeDesc);
+    procedure EndFullExpression;
+    function SelfValue: TMirOperand;
+    function FieldAddr(ABase: TMirOperand; AField: TFieldInfo): TMirOperand;
+    function GlobalAddr(const AName: string): TMirOperand;
+    function PlaceHolds(AType: TTypeDesc; AIsClassAccess: Boolean): Boolean;
+    function FreshString(AReg: Int): TMirOperand;
+    { Defined by the layers above, which call one another. }
+    function LowerExpr(AExpr: TASTExpr): TMirOperand; virtual; abstract;
+    function IsFieldPlace(AExpr: TASTExpr): Boolean; virtual; abstract;
+    function IsGlobalPlace(AExpr: TASTExpr): Boolean; virtual; abstract;
+    function FieldPlace(AExpr: TASTExpr; const AWhat: string; out AField: TFieldInfo; AIndexed: Boolean = False): TMirOperand; virtual; abstract;
+    function StringOperand(AExpr: TASTExpr): TMirOperand; virtual; abstract;
+    function LowerInt(AExpr: TASTExpr; const AWhat: string): TMirOperand; virtual; abstract;
+    function ArrayStorage(AExpr: TASTExpr; out AArr: TTypeDesc): TMirOperand; virtual; abstract;
+  public
+    FEnv: TMirEnv;                { not owned; may be nil }
+    FAddrTaken: TStringList;      { not owned: the variables, in lower case,
+                                    whose address a call takes }
+    constructor Create(ADecl: TMethodDecl);
+    destructor Destroy; override;
+  end;
+
+{ The assembly symbol of a routine, as the upstream backend names it. }
+function MirRoutineSymbol(ADecl: TMethodDecl): string;
+function KindOf(AType: TTypeDesc): TValKind;
+function IsPlainRecord(AType: TTypeDesc): Boolean;
+function IsManaged(AType: TTypeDesc): Boolean;
+function ArcKindOf(AType: TTypeDesc): TMirArcKind;
+function ByteSizeOf(AType: TTypeDesc): Int;
+function IsUnsignedType(AType: TTypeDesc): Boolean;
+function IsWideType(AType: TTypeDesc): Boolean;
+function IsNarrowInt(AType: TTypeDesc): Boolean;
+function Is32BitType(AType: TTypeDesc): Boolean;
+function StorageType(AType: TTypeDesc): TMirType;
+function WrapConst(AValue: Int64; ABytes: Int; AUnsigned: Boolean): Int64;
+function GlobalKind(AIsGlobal, AIsClassAccess: Boolean): Int;
+function ElemTypeOf(AArr: TTypeDesc): TTypeDesc;
+
+implementation
+
+
+function MirRoutineSymbol(ADecl: TMethodDecl): string;
+begin
+  if ADecl.IsExternal and (ADecl.ExternalName <> '') then
+    Result := ADecl.ExternalName
+  else if ADecl.ResolvedEmitName <> '' then
+    Result := CodegenMangle(ADecl.ResolvedEmitName)
+  else
+    Result := CodegenMangle(ADecl.Name);
+end;
+
+function KindOf(AType: TTypeDesc): TValKind;
+begin
+  Result := vkNone;
+  if AType = nil then
+    Exit;
+  case AType.Kind of
+    tyInteger, tyInt64, tyUInt32, tyUInt64, tySmallInt, tyWord, tyByte, tyInt8, tyEnum:
+      Result := vkInt;
+    tyBoolean:
+      Result := vkBool;
+    tyPointer, tyPChar, tyNil, tyClass, tyString:
+      Result := vkPtr;
+  end;
+end;
+
+{ A record with nothing in it the runtime counts references to: copying it
+  is copying its bytes. }
+function IsPlainRecord(AType: TTypeDesc): Boolean;
+begin
+  Result := (AType <> nil) and (AType.Kind = tyRecord) and
+    not ArcTypeHasManagedContent(AType);
+end;
+
+{ A value the frame owns a reference to once it is stored. }
+function IsManaged(AType: TTypeDesc): Boolean;
+begin
+  Result := (AType <> nil) and ((AType.Kind = tyClass) or (AType.Kind = tyString));
+end;
+
+function ArcKindOf(AType: TTypeDesc): TMirArcKind;
+begin
+  if AType.Kind = tyString then
+    Result := akString
+  else
+    Result := akClass;
+end;
+
+function ByteSizeOf(AType: TTypeDesc): Int;
+begin
+  case AType.Kind of
+    tyByte, tyInt8, tyBoolean:
+      Result := 1;
+    tySmallInt, tyWord:
+      Result := 2;
+    tyInteger, tyUInt32, tyEnum:
+      Result := 4;
+  else
+    Result := 8;
+  end;
+end;
+
+function IsUnsignedType(AType: TTypeDesc): Boolean;
+begin
+  Result := (AType <> nil) and
+    (AType.Kind in [tyByte, tyBoolean, tyWord, tyUInt32, tyUInt64, tyEnum, tySet]);
+end;
+
+function IsWideType(AType: TTypeDesc): Boolean;
+begin
+  Result := (AType <> nil) and
+    (AType.Kind in [tyInt64, tyUInt64, tyClass, tyPointer, tyInterface, tyString,
+                    tyDynArray, tyProcedural]);
+end;
+
+function IsNarrowInt(AType: TTypeDesc): Boolean;
+begin
+  Result := (AType <> nil) and
+    (AType.Kind in [tyInteger, tyUInt32, tySmallInt, tyWord, tyInt8, tyByte]);
+end;
+
+function Is32BitType(AType: TTypeDesc): Boolean;
+begin
+  Result := (AType <> nil) and ((AType.Kind = tyInteger) or (AType.Kind = tyUInt32));
+end;
+
+function StorageType(AType: TTypeDesc): TMirType;
+begin
+  if KindOf(AType) = vkPtr then
+    Exit(mtPtr);
+  case ByteSizeOf(AType) of
+    1: Result := mtI8;
+    2: Result := mtI16;
+    4: Result := mtI32;
+  else
+    Result := mtI64;
+  end;
+end;
+
+{ AValue brought to a width of ABytes and extended back to 64 bits. }
+function WrapConst(AValue: Int64; ABytes: Int; AUnsigned: Boolean): Int64;
+var
+  Span, Low: Int64;
+begin
+  if ABytes >= 8 then
+    Exit(AValue);
+  if ABytes = 1 then
+    Span := 256
+  else if ABytes = 2 then
+    Span := 65536
+  else
+    Span := 4294967296;
+  Low := AValue and (Span - 1);
+  if (not AUnsigned) and (Low >= Span div 2) then
+    Low := Low - Span;
+  Result := Low;
+end;
+
+{ What LowerReceiver is to make of a name: 0 a local, 1 a global holding an
+  object, 2 a global record. }
+function GlobalKind(AIsGlobal, AIsClassAccess: Boolean): Int;
+begin
+  Result := 0;
+  if AIsGlobal then
+  begin
+    if AIsClassAccess then Result := 1 else Result := 2;
+  end;
+end;
+
+function ElemTypeOf(AArr: TTypeDesc): TTypeDesc;
+begin
+  if AArr.Kind = tyDynArray then
+    Result := TDynArrayTypeDesc(AArr).ElementType
+  else
+    Result := TStaticArrayTypeDesc(AArr).ElementType;
+end;
+
+constructor TLowerBase.Create(ADecl: TMethodDecl);
+begin
+  FDecl := ADecl;
+  FAppendReach := TStringList.Create();
+  FAppendReach.CaseSensitive := False;
+  CollectReachableLocals(ADecl, FAppendReach);
+  FVarNames := TStringList.Create();
+  FVars := TObjectList.Create(True);
+  FBreakTo := TStringList.Create();
+  FContinueTo := TStringList.Create();
+  FHeld := TStringList.Create();
+  FStmtHeld := TStringList.Create();
+  FTries := TObjectList.Create(False);
+  FTryPool := TObjectList.Create(True);
+  FHandlerVars := TStringList.Create();
+  FNoArgs := TObjectList.Create(False);
+  FFreeStr := TStringList.Create();
+  FFreeCls := TStringList.Create();
+  FTmpLog := TStringList.Create();
+  FFreeFmt := TStringList.Create();
+  FFreeExc := TStringList.Create();
+  FSelfReg := -1;
+  FLabels := 0;
+  FOpen := False;
+end;
+
+destructor TLowerBase.Destroy;
+begin
+  FNoArgs.Free();
+  FFreeStr.Free();
+  FFreeCls.Free();
+  FTmpLog.Free();
+  FFreeFmt.Free();
+  FFreeExc.Free();
+  FAppendReach.Free();
+  FHandlerVars.Free();
+  FTryPool.Free();
+  FTries.Free();
+  FStmtHeld.Free();
+  FHeld.Free();
+  FContinueTo.Free();
+  FBreakTo.Free();
+  FVars.Free();
+  FVarNames.Free();
+  B.Free();
+  inherited Destroy();
+end;
+
+procedure TLowerBase.Unsupported(const AWhat: string);
+begin
+  raise EMirUnsupported.Create(AWhat);
+end;
+
+function TLowerBase.ValueType(AType: TTypeDesc; const AWhat: string): TMirType;
+begin
+  Result := mtVoid;
+  { a record is handled through its address }
+  if (AType <> nil) and (AType.Kind = tyRecord) then
+    Exit(mtPtr);
+  case KindOf(AType) of
+    vkInt:  Result := mtI64;
+    vkBool: Result := mtI8;
+    vkPtr:  Result := mtPtr;
+  else
+    if AType = nil then
+      Unsupported(AWhat + ' with no resolved type')
+    else
+      Unsupported(AWhat + ' of type ' + AType.Name);
+  end;
+end;
+
+{ The type of a value the routine stores or returns. }
+function TLowerBase.OwnedType(AType: TTypeDesc; const AWhat: string): TMirType;
+begin
+  Result := ValueType(AType, AWhat);
+end;
+
+procedure TLowerBase.CheckSignature(ADecl: TMethodDecl; AIsCallee: Boolean);
+var
+  I: Int;
+  P: TMethodParam;
+begin
+  if (ADecl.OwnerTypeName <> '') and
+     (ADecl.IsRecordMethod or ADecl.IsOperator) then
+    Unsupported('record or static method ' + ADecl.OwnerTypeName + '.' + ADecl.Name);
+  if (ADecl.TypeParams <> nil) or (ADecl.OwnerTypeParams <> nil) then
+    Unsupported('generic routine ' + ADecl.Name);
+  if ADecl.IsVarArgs or ADecl.IsExternal then
+    Unsupported('external routine ' + ADecl.Name);
+  if (ADecl.EnclosingDecl <> nil) or ADecl.IsAnonThunk or
+     ((ADecl.CapturedVars <> nil) and (ADecl.CapturedVars.Count > 0)) then
+    Unsupported('nested routine or closure ' + ADecl.Name);
+  for I := 0 to ADecl.Params.Count - 1 do
+  begin
+    P := TMethodParam(ADecl.Params.Items[I]);
+    if P.IsOpenArray then
+      Unsupported('open-array parameter ' + P.ParamName);
+    if P.IsVarParam or P.IsOutParam then
+      OwnedType(P.ResolvedType, 'var parameter ' + P.ParamName)
+    else if P.IsConstParam or AIsCallee then
+      { a const parameter is borrowed; a by-value one is the callee's to
+        retain, so the caller of either passes the bare value }
+      ValueType(P.ResolvedType, 'parameter ' + P.ParamName)
+    else
+      OwnedType(P.ResolvedType, 'parameter ' + P.ParamName);
+  end;
+  if ADecl.ResolvedReturnType <> nil then
+  begin
+    if ADecl.ResolvedReturnType.Kind = tyRecord then
+      Unsupported('result of record type ' + ADecl.ResolvedReturnType.Name);
+    OwnedType(ADecl.ResolvedReturnType, 'result');
+  end;
+end;
+
+function TLowerBase.NewLabel(const ABase: string): string;
+begin
+  Inc(FLabels);
+  Result := ABase + IntToStr(FLabels);
+end;
+
+procedure TLowerBase.StartBlock(const AName: string);
+begin
+  B.StartBlock(AName);
+  FOpen := True;
+end;
+
+{ Code after Exit, Break or Continue is unreachable but must still be
+  lowered into a well-formed block. }
+procedure TLowerBase.Jump(const ATarget: string);
+begin
+  if not FOpen then
+    StartBlock(NewLabel('dead'));
+  B.Br(ATarget);
+  FOpen := False;
+end;
+
+procedure TLowerBase.Branch(ACond: TMirOperand; const AThen, AElse: string);
+begin
+  B.CondBr(ACond, AThen, AElse);
+  FOpen := False;
+end;
+
+function TLowerBase.AddVar(const AName: string; AReg: Int; ADesc: TTypeDesc;
+  AByRef: Boolean): TLocal;
+begin
+  Result := TLocal.Create();
+  Result.Reg := AReg;
+  Result.Desc := ADesc;
+  Result.ByRef := AByRef;
+  FVarNames.Add(LowerCase(AName));
+  FVars.Add(Result);
+end;
+
+function TLowerBase.FindVar(const AName: string): TLocal;
+var
+  I: Int;
+begin
+  I := FVarNames.IndexOf(LowerCase(AName));
+  if I < 0 then
+    Result := nil
+  else
+    Result := TLocal(FVars.Items[I]);
+end;
+
+{ An integer value brought to the width of AType and extended back to 64
+  bits by the type's signedness: what the value is once stored in an AType. }
+function TLowerBase.Narrow(AValue: TMirOperand; AType: TTypeDesc): TMirOperand;
+var
+  Small: TMirType;
+  T: Int;
+begin
+  if (KindOf(AType) <> vkInt) or (ByteSizeOf(AType) = 8) then
+    Exit(AValue);
+  if not AValue.IsReg then
+    Exit(B.Imm(WrapConst(AValue.Value, ByteSizeOf(AType), IsUnsignedType(AType)), mtI64));
+  Small := StorageType(AType);
+  T := B.Convert(moTrunc, Small, AValue);
+  if IsUnsignedType(AType) then
+    Result := B.R(B.Convert(moZExt, mtI64, B.R(T, Small)), mtI64)
+  else
+    Result := B.R(B.Convert(moSExt, mtI64, B.R(T, Small)), mtI64);
+end;
+
+function TLowerBase.Low32(AValue: TMirOperand): TMirOperand;
+begin
+  if AValue.IsReg then
+    Result := B.R(B.Convert(moTrunc, mtI32, AValue), mtI32)
+  else
+    Result := B.Imm(WrapConst(AValue.Value, 4, False), mtI32);
+end;
+
+function TLowerBase.Dup(AValue: TMirOperand): TMirOperand;
+begin
+  if AValue.IsReg then
+    Result := B.R(AValue.Reg, AValue.Typ)
+  else
+    Result := B.Imm(AValue.Value, AValue.Typ);
+end;
+
+function TLowerBase.AddrOf(AVar: TLocal): TMirOperand;
+begin
+  if AVar.Slot <> '' then
+    Result := B.R(B.SlotAddr(AVar.Slot), mtPtr)
+  else
+    Result := B.R(AVar.Reg, mtPtr);
+end;
+
+function TLowerBase.SlotValue(const ASlot: string): TMirOperand;
+begin
+  Result := B.R(B.Load(mtPtr, B.R(B.SlotAddr(ASlot), mtPtr)), mtPtr);
+end;
+
+{ Stores a reference where the frame, or a caller's variable, owns one: the
+  new value is retained unless the routine already owns it (nil needs
+  nothing), then the value stored before is released. }
+procedure TLowerBase.StoreManaged(AAddr: TMirOperand; AKind: TMirArcKind;
+  AValue: TMirOperand; AOwned: Boolean);
+var
+  Old: Int;
+begin
+  if AValue.IsReg and (not AOwned) then
+    B.Retain(AKind, Dup(AValue));
+  Old := B.Load(mtPtr, Dup(AAddr));
+  B.Release(AKind, B.R(Old, mtPtr));
+  B.Store(mtPtr, AValue, AAddr);
+end;
+
+{ The value of type AType stored at AAddr, extended as a variable of that
+  type is. }
+function TLowerBase.LoadAt(AAddr: TMirOperand; AType: TTypeDesc; const AWhat: string): TMirOperand;
+var
+  Stored: TMirType;
+  V: Int;
+begin
+  ValueType(AType, AWhat);
+  if AType.Kind = tyRecord then
+    Exit(AAddr);      { the record's value is where it is }
+  Stored := StorageType(AType);
+  V := B.Load(Stored, AAddr);
+  if (KindOf(AType) <> vkInt) or (Stored = mtI64) then
+    Result := B.R(V, Stored)
+  else if IsUnsignedType(AType) then
+    Result := B.R(B.Convert(moZExt, mtI64, B.R(V, Stored)), mtI64)
+  else
+    Result := B.R(B.Convert(moSExt, mtI64, B.R(V, Stored)), mtI64);
+end;
+
+{ Stores AValue at AAddr, where a variable or field of type AType lives. }
+procedure TLowerBase.StoreAt(AAddr: TMirOperand; AType: TTypeDesc; AValue: TMirOperand;
+  AOwned, AUnretained: Boolean; const AWhat: string);
+var
+  Want, Stored: TMirType;
+begin
+  Want := ValueType(AType, AWhat);
+  if AValue.Typ <> Want then
+    Unsupported(AWhat + ' with a conversion from ' + MirTypeName(AValue.Typ) +
+      ' to ' + MirTypeName(Want));
+  if (AType.Kind = tyRecord) and not IsPlainRecord(AType) then
+    { its strings and objects would have to be retained one by one }
+    Unsupported(AWhat + ' of a whole record with managed fields');
+  if IsPlainRecord(AType) then
+  begin
+    { AValue is the address of the record to copy }
+    B.Call('memcpy', mtVoid, [AAddr, AValue, B.Imm(AType.RawSize(), mtI64)]);
+    Exit;
+  end;
+  if IsManaged(AType) and (not AUnretained) then
+  begin
+    StoreManaged(AAddr, ArcKindOf(AType), AValue, AOwned);
+    Exit;
+  end;
+  if AOwned then
+  begin
+    { a call's result stored where no reference is kept: upstream stores it
+      and gives back the reference the call handed over }
+    if (AType.Kind <> tyClass) or (not AUnretained) or (Want <> mtPtr) then
+      Unsupported(AWhat + ' of a call''s result to an unretained reference');
+    B.Store(mtPtr, AValue, AAddr);
+    B.Release(akClass, Dup(AValue));
+    Exit;
+  end;
+  Stored := StorageType(AType);
+  if Stored = Want then
+    B.Store(Stored, AValue, AAddr)
+  else if AValue.IsReg then
+    B.Store(Stored, B.R(B.Convert(moTrunc, Stored, AValue), Stored), AAddr)
+  else
+    B.Store(Stored, B.Imm(WrapConst(AValue.Value, ByteSizeOf(AType), False), Stored), AAddr);
+end;
+
+function TLowerBase.ReadVar(AVar: TLocal): TMirOperand;
+begin
+  if AVar.Slot <> '' then
+    Result := SlotValue(AVar.Slot)
+  else if AVar.ByRef then
+    Result := LoadAt(B.R(AVar.Reg, mtPtr), AVar.Desc, 'variable')
+  else
+    Result := B.R(AVar.Reg, ValueType(AVar.Desc, 'variable'));
+end;
+
+procedure TLowerBase.WriteVar(AVar: TLocal; AValue: TMirOperand; AOwned: Boolean;
+  const AWhat: string);
+var
+  Want: TMirType;
+begin
+  if (AVar.Slot <> '') or AVar.ByRef then
+  begin
+    StoreAt(AddrOf(AVar), AVar.Desc, AValue, AOwned, False, AWhat);
+    Exit;
+  end;
+  Want := ValueType(AVar.Desc, AWhat);
+  if AValue.Typ <> Want then
+    Unsupported(AWhat + ' with a conversion from ' + MirTypeName(AValue.Typ) +
+      ' to ' + MirTypeName(Want));
+  if IsManaged(AVar.Desc) then
+    Unsupported(AWhat + ' to a const parameter');
+  B.CopyTo(AVar.Reg, Want, Narrow(AValue, AVar.Desc));
+end;
+
+{ A managed slot of its own for a reference this routine owns only for a
+  while, so that an exception meanwhile does not leak it.  The slot goes
+  ahead of the variables' slots: an unwinding exception releases the
+  temporaries first, as upstream does. }
+function TLowerBase.NewTemp(AValue: TMirOperand; AType: TTypeDesc): string;
+var
+  Free: TStringList;
+begin
+  if not IsManaged(AType) then
+    Unsupported('owned value that is not a class reference or a string');
+  { one nothing holds any more, of the same kind (the unwind table records
+    the kind of each slot), or a new one.  A free slot holds nil. }
+  if ArcKindOf(AType) = akString then
+    Free := FFreeStr
+  else
+    Free := FFreeCls;
+  if Free.Count > 0 then
+  begin
+    Result := Free.Strings[Free.Count - 1];
+    Free.Delete(Free.Count - 1);
+  end
+  else
+  begin
+    Result := 'tmp' + IntToStr(FTemps + 1);
+    B.AddManagedSlot(Result, ArcKindOf(AType), FTemps);
+    SetLength(FTempKinds, FTemps + 1);
+    FTempKinds[FTemps] := ArcKindOf(AType);
+    Inc(FTemps);
+  end;
+  FTmpLog.Add(Result);
+  SetLength(FTmpLogKinds, FTmpLog.Count);
+  FTmpLogKinds[FTmpLog.Count - 1] := ArcKindOf(AType);
+  B.Store(mtPtr, Dup(AValue), B.R(B.SlotAddr(Result), mtPtr));
+end;
+
+{ The slot is emptied before the release, so that a destructor that raises
+  does not have the unwinder release the value again.  A slot never filled
+  on this path holds nil, whose release does nothing. }
+procedure TLowerBase.ReleaseTemp(const ASlot: string; AKind: TMirArcKind);
+var
+  T: Int;
+  Addr: TMirOperand;
+begin
+  Addr := B.R(B.SlotAddr(ASlot), mtPtr);
+  T := B.Load(mtPtr, Addr);
+  B.Store(mtPtr, B.Imm(0, mtPtr), Dup(Addr));
+  B.Release(AKind, B.R(T, mtPtr));
+end;
+
+{ An owned argument lives until the call it is passed to returns. }
+procedure TLowerBase.HoldTemp(AValue: TMirOperand; AType: TTypeDesc);
+begin
+  FHeld.Add(NewTemp(AValue, AType));
+  SetLength(FHeldKinds, FHeld.Count);
+  FHeldKinds[FHeld.Count - 1] := ArcKindOf(AType);
+end;
+
+{ The temporary's holder is done with it and has released it: the slot can
+  hold the next value of its kind. }
+procedure TLowerBase.GiveBack(const ASlot: string; AKind: TMirArcKind);
+begin
+  if AKind = akString then
+  begin
+    if FFreeStr.IndexOf(ASlot) < 0 then
+      FFreeStr.Add(ASlot);
+  end
+  else if FFreeCls.IndexOf(ASlot) < 0 then
+    FFreeCls.Add(ASlot);
+end;
+
+procedure TLowerBase.DropTemps(AMark: Int);
+var
+  I: Int;
+begin
+  for I := AMark to FHeld.Count - 1 do
+  begin
+    ReleaseTemp(FHeld.Strings[I], FHeldKinds[I]);
+    GiveBack(FHeld.Strings[I], FHeldKinds[I]);
+  end;
+  while FHeld.Count > AMark do
+    FHeld.Delete(FHeld.Count - 1);
+end;
+
+{ An owned object used as a receiver - of a method call or of a field
+  access - lives until the whole expression it is part of has been
+  evaluated and its value stored: the end of a simple statement, or of the
+  condition, bounds or selector of a compound one. }
+procedure TLowerBase.HoldForStatement(AValue: TMirOperand; AType: TTypeDesc);
+begin
+  FStmtHeld.Add(NewTemp(AValue, AType));
+  SetLength(FStmtKinds, FStmtHeld.Count);
+  FStmtKinds[FStmtHeld.Count - 1] := ArcKindOf(AType);
+end;
+
+{ Releases the receivers held, the latest first. }
+procedure TLowerBase.EndFullExpression;
+var
+  I: Int;
+begin
+  for I := FStmtHeld.Count - 1 downto 0 do
+  begin
+    ReleaseTemp(FStmtHeld.Strings[I], FStmtKinds[I]);
+    GiveBack(FStmtHeld.Strings[I], FStmtKinds[I]);
+  end;
+  FStmtHeld.Clear();
+end;
+
+function TLowerBase.SelfValue: TMirOperand;
+begin
+  if FSelfReg < 0 then
+    Unsupported('Self outside a method');
+  Result := B.R(FSelfReg, mtPtr);
+end;
+
+function TLowerBase.FieldAddr(ABase: TMirOperand; AField: TFieldInfo): TMirOperand;
+begin
+  if AField.Offset = 0 then
+    Result := ABase
+  else
+    Result := B.R(B.Binary(moAdd, mtPtr, ABase, B.Imm(AField.Offset, mtPtr)), mtPtr);
+end;
+
+{ The object a member is reached through: an expression, a field of Self, or
+  a variable by name.  AType is nil for Self, which is a class instance.
+  FOwned tells whether the routine owns the reference. }
+{ The address of a module-level variable.  Upstream names its label by
+  rules of its own (the owning unit, a clash with a routine's name); the
+  environment answers only when one label alone can be the variable. }
+function TLowerBase.GlobalAddr(const AName: string): TMirOperand;
+var
+  Lbl: string;
+begin
+  Lbl := '';
+  if FEnv <> nil then
+    Lbl := FEnv.GlobalLabel(AName);
+  if Lbl = '' then
+    Unsupported('global variable ' + AName + ' whose label is not certain');
+  Result := B.R(B.SymAddr(Lbl), mtPtr);
+end;
+
+{ Whether a receiver of type AType (nil for Self) is something a field can
+  be offset from: an object when the access is a class access, else a plain
+  record. }
+function TLowerBase.PlaceHolds(AType: TTypeDesc; AIsClassAccess: Boolean): Boolean;
+begin
+  if (AType = nil) or (AType.Kind = tyClass) then
+    Result := AIsClassAccess
+  else
+    Result := (not AIsClassAccess) and (AType.Kind = tyRecord);
+end;
+
+{ The runtime's string routines return a string nobody owns yet.  Taking
+  the first reference at once makes it a value this routine owns, like a
+  call's result: stored it is handed over, used it is released. }
+function TLowerBase.FreshString(AReg: Int): TMirOperand;
+begin
+  B.Retain(akString, B.R(AReg, mtPtr));
+  Result := B.R(AReg, mtPtr);
+end;
+
+function TMirEnv.StringLabel(const AValue: string): string;
+begin
+  Result := '';
+end;
+
+function TMirEnv.GlobalLabel(const AName: string): string;
+begin
+  Result := '';
+end;
+
+function TMirEnv.HasSymbol(const AName: string): Boolean;
+begin
+  Result := False;
+end;
+
+end.
