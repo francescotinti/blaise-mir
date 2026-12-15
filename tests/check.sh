@@ -98,6 +98,18 @@ cmp tries.up.out tries.mir.out
 ./formats.mir > formats.mir.out
 cmp formats.up.out formats.mir.out
 echo "ok  ir: Format gives the same output"
+"$UP" --source chars.pas --no-incremental --output chars.up
+"$MIR" --source chars.pas --output chars.mir --mir
+./chars.up > chars.up.out
+./chars.mir > chars.mir.out
+cmp chars.up.out chars.mir.out
+echo "ok  ir: string subscripts and set membership give the same output"
+"$UP" --source manyargs.pas --no-incremental --output manyargs.up
+"$MIR" --source manyargs.pas --output manyargs.mir --mir
+./manyargs.up > manyargs.up.out
+./manyargs.mir > manyargs.mir.out
+cmp manyargs.up.out manyargs.mir.out
+echo "ok  ir: arguments past the sixth, passed on the stack, give the same output"
 echo "ok  ir: try/finally and try/except give the same output, temporaries and exception objects dying at the same moments"
 if [ "$1" = "--self" ]; then
   SRC=$OLDPWD/upstream/compiler/src/main/pascal

@@ -22,8 +22,8 @@ unit mir.emit.x86_64;
   the label after that up to the label of the last block; both go into the
   routine's record for the unwind table, with each slot's frame offset.
 
-  Covered: the integer types and ptr, direct calls with up to six arguments,
-  retain and release of strings and class references.  Anything else raises
+  Covered: the integer types and ptr, calls (arguments past the sixth go on
+  the stack), retain and release of strings and class references.  Anything else raises
   EMirEmitUnsupported. }
 
 interface
@@ -264,15 +264,27 @@ end;
 
 procedure TEmitter.EmitCall(AInstr: TMirInstr);
 var
-  I, First: Int;
+  I, First, OnStack: Int;
 begin
   First := 0;
   if AInstr.Op = moCallInd then
     First := 1;     { the callee comes before the arguments }
+  { the seventh argument onwards goes on the stack, the seventh lowest, in
+    a block that keeps the stack aligned to 16 }
+  OnStack := 0;
   if AInstr.Args.Count - First > 6 then
-    Unsupported('call with more than six arguments');
+  begin
+    OnStack := (((AInstr.Args.Count - First - 6) * 8 + 15) div 16) * 16;
+    Ins('subq $' + IntToStr(OnStack) + ', %rsp');
+    for I := First + 6 to AInstr.Args.Count - 1 do
+    begin
+      LoadTo(AInstr.Arg(I), '%rax');
+      Ins('movq %rax, ' + IntToStr((I - First - 6) * 8) + '(%rsp)');
+    end;
+  end;
   for I := First to AInstr.Args.Count - 1 do
-    LoadTo(AInstr.Arg(I), ArgReg(I - First));
+    if I - First < 6 then
+      LoadTo(AInstr.Arg(I), ArgReg(I - First));
   if AInstr.Op = moCallInd then
   begin
     LoadTo(AInstr.Arg(0), '%rax');
@@ -280,6 +292,8 @@ begin
   end
   else
     Ins('callq ' + AInstr.Sym);
+  if OnStack > 0 then
+    Ins('addq $' + IntToStr(OnStack) + ', %rsp');
   if AInstr.Dest >= 0 then
   begin
     CheckType(AInstr.Typ);
@@ -415,8 +429,6 @@ var
   P: TMirParam;
   Blk: TMirBlock;
 begin
-  if FFunc.Params.Count > 6 then
-    Unsupported('more than six parameters');
   Ofs := 8 * FFunc.RegCount;
   SetLength(FSlotOfs, FFunc.Slots.Count);
   for I := 0 to FFunc.Slots.Count - 1 do
@@ -439,7 +451,15 @@ begin
   begin
     P := TMirParam(FFunc.Params.Items[I]);
     CheckType(P.Typ);
-    if (P.Typ <> mtI64) and (P.Typ <> mtPtr) then
+    if I >= 6 then
+    begin
+      { passed on the stack, above the return address }
+      Ins('movq ' + IntToStr(16 + (I - 6) * 8) + '(%rbp), %rax');
+      if (P.Typ <> mtI64) and (P.Typ <> mtPtr) then
+        ZeroExtend(P.Typ);
+      Ins('movq %rax, ' + Home(P.Reg));
+    end
+    else if (P.Typ <> mtI64) and (P.Typ <> mtPtr) then
     begin
       { Only the bits of the argument's type are defined. }
       Ins('movq ' + ArgReg(I) + ', %rax');
