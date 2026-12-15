@@ -1,0 +1,872 @@
+{ blaise-mir — lowering: expressions. }
+unit mir.lower.expr;
+
+{ Expressions: fields, array elements, operators, strings. }
+
+interface
+
+uses
+  Classes, SysUtils, contnrs, uAST, uSymbolTable, blaise.codegen, blaise.codegen.arcshapes,
+  mir.types, mir.instr, mir.build, mir.lower.base, mir.lower.calls;
+
+type
+  TLowerExpr = class(TLowerCalls)
+  protected
+    function LowerFieldAccess(AExpr: TFieldAccessExpr): TMirOperand;
+    function LowerCompare(AExpr: TBinaryExpr): TMirOperand;
+    function LowerShortCircuit(AExpr: TBinaryExpr): TMirOperand;
+    function LowerDivision(AExpr: TBinaryExpr; L, R: TMirOperand): TMirOperand;
+    function LowerBinary(AExpr: TBinaryExpr): TMirOperand;
+    function StringOperand(AExpr: TASTExpr): TMirOperand; override;
+    function LowerConcat(AExpr: TBinaryExpr): TMirOperand;
+    function LowerSubscript(AExpr: TStringSubscriptExpr): TMirOperand;
+    function LowerIn(AExpr: TBinaryExpr): TMirOperand;
+    function LowerExpr(AExpr: TASTExpr): TMirOperand; override;
+    function LowerInt(AExpr: TASTExpr; const AWhat: string): TMirOperand; override;
+    function LowerCondition(AExpr: TASTExpr): TMirOperand;
+    function IsFieldPlace(AExpr: TASTExpr): Boolean; override;
+    function ArrayStorage(AExpr: TASTExpr; out AArr: TTypeDesc): TMirOperand; override;
+    function ElemAddr(AStorage: TMirOperand; AArr: TTypeDesc; AIdx: TMirOperand): TMirOperand;
+    function IsGlobalPlace(AExpr: TASTExpr): Boolean; override;
+    function FieldPlace(AExpr: TASTExpr; const AWhat: string; out AField: TFieldInfo; AIndexed: Boolean = False): TMirOperand; override;
+  end;
+
+implementation
+
+
+function TLowerExpr.LowerFieldAccess(AExpr: TFieldAccessExpr): TMirOperand;
+var
+  Index: TObjectList;
+  Recv: TMirOperand;
+  RecvType: TTypeDesc;
+  Base, ArrField: TFieldInfo;
+begin
+  Result := nil;
+  FCallOwned := False;
+  if AExpr.IsConstructorCall then
+    Exit(LowerConstruct(AExpr.ResolvedType, TMethodDecl(AExpr.ResolvedMethod), FNoArgs,
+      AExpr.FieldName));
+  if AExpr.IsArrayAccess and (AExpr.PropIndexExpr <> nil) and (AExpr.PropRead = nil) and
+     (AExpr.FieldInfo <> nil) and (AExpr.LoweredSubscript = nil) and (not AExpr.IsCharAccess) and
+     (not AExpr.IsMethodCall) and (not AExpr.IsConstant) then
+  begin
+    { Obj.Arr[I]: an element of an array that is a field }
+    if ExprMayCall(AExpr.PropIndexExpr) then
+      Unsupported('array index that may call');
+    Recv := FieldPlace(AExpr, 'array', ArrField, True);
+    if (ArrField.TypeDesc = nil) or not (ArrField.TypeDesc.Kind in [tyDynArray, tyStaticArray]) or
+       (ElemTypeOf(ArrField.TypeDesc) = nil) then
+      Unsupported('subscript of something that is not an array');
+    Exit(LoadAt(ElemAddr(Recv, ArrField.TypeDesc,
+      LowerInt(AExpr.PropIndexExpr, 'array index')), ElemTypeOf(ArrField.TypeDesc),
+      'array element'));
+  end;
+  if AExpr.IsGlobal and (AExpr.IsMethodCall or (AExpr.PropRead <> nil) or
+     (AExpr.FieldInfo = nil) or AExpr.IsImplicitSelf or (AExpr.Base <> nil)) then
+    Unsupported('member of a global variable');
+  if (AExpr.PropIndexExpr <> nil) and
+     ((AExpr.PropRead = nil) or (AExpr.PropReadDecl = nil) or AExpr.IsCharAccess or
+      AExpr.IsArrayAccess or (AExpr.LoweredSubscript <> nil)) then
+    Unsupported('indexed member that is not a property with a getter');
+  if AExpr.IsInterfaceCall then Unsupported('interface call');
+  if AExpr.IsClassVarRead and (AExpr.ClassVarEmitName <> '') and (AExpr.ResolvedType <> nil) and
+     (FEnv <> nil) and FEnv.HasSymbol(AExpr.ClassVarEmitName) then
+    { a static variable is a global under the label the semantic pass gave }
+    Exit(LoadAt(B.R(B.SymAddr(AExpr.ClassVarEmitName), mtPtr), AExpr.ResolvedType,
+      'static variable'));
+  if AExpr.IsClassNameAccess and (AExpr.ResolvedType <> nil) and
+     (AExpr.ResolvedType.Kind = tyString) and (not AExpr.IsGlobal) then
+  begin
+    { Obj.ClassName: the object's vtable, its type information, and the
+      name kept 16 bytes in: an immortal string }
+    Base := nil;
+    if AExpr.IsImplicitSelf then
+      Base := AExpr.ImplicitBaseInfo;
+    Recv := LowerReceiver(AExpr.RecordName, AExpr.Base, Base, RecvType);
+    if (RecvType <> nil) and (RecvType.Kind <> tyClass) then
+      Unsupported('ClassName of something that is not an object');
+    if FOwned then
+      HoldForStatement(Recv, RecvType);
+    Recv := B.R(B.Load(mtPtr, Recv), mtPtr);
+    Recv := B.R(B.Load(mtPtr, Recv), mtPtr);
+    Result := B.R(B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, Recv, B.Imm(16, mtPtr)), mtPtr)), mtPtr);
+    FCallOwned := False;
+    Exit;
+  end;
+  if AExpr.IsClassNameAccess or AExpr.IsClassTypeAccess or AExpr.IsClassVarRead or
+     AExpr.IsStaticPropGet then
+    Unsupported('class-level member');
+  if (AExpr.LoweredSubscript <> nil) or AExpr.IsBuiltinToString or AExpr.IsCharAccess or
+     AExpr.IsArrayAccess or (AExpr.ConstArraySymbol <> '') then
+    Unsupported('member access ' + AExpr.FieldName + ' of a kind not covered');
+  if AExpr.IsConstant then
+  begin
+    if KindOf(AExpr.ResolvedType) = vkBool then
+      Exit(B.Imm(AExpr.ConstValue, mtI8));
+    if KindOf(AExpr.ResolvedType) = vkInt then
+      Exit(B.Imm(AExpr.ConstValue, mtI64));
+    Unsupported('constant ' + AExpr.FieldName);
+  end;
+  Base := nil;
+  if AExpr.IsImplicitSelf then
+    Base := AExpr.ImplicitBaseInfo;
+  if AExpr.IsMethodCall then
+    Exit(LowerMemberCall(AExpr.RecordName, AExpr.Base, Base,
+      TMethodDecl(AExpr.ResolvedMethod), FNoArgs, AExpr.FieldName));
+  if (AExpr.PropRead <> nil) and (AExpr.PropIndexExpr <> nil) then
+  begin
+    { List.Items[I] is the getter called with the index }
+    Index := TObjectList.Create(False);
+    try
+      Index.Add(AExpr.PropIndexExpr);
+      Result := LowerMemberCall(AExpr.RecordName, AExpr.Base, Base,
+        TMethodDecl(AExpr.PropReadDecl), Index, AExpr.FieldName);
+    finally
+      Index.Free();
+    end;
+    Exit;
+  end;
+  if AExpr.PropRead <> nil then
+    Exit(LowerMemberCall(AExpr.RecordName, AExpr.Base, Base,
+      TMethodDecl(AExpr.PropReadDecl), FNoArgs, AExpr.FieldName));
+  if AExpr.FieldInfo = nil then
+    Unsupported('member ' + AExpr.FieldName + ' that is not a field');
+  if AExpr.IsCharAccess or AExpr.IsArrayAccess or
+     (AExpr.PropIndexExpr <> nil) or (AExpr.LoweredSubscript <> nil) then
+    Unsupported('field ' + AExpr.FieldName + ' reached in a way not covered');
+  if AExpr.FieldInfo.IsWeak then
+    Unsupported('weak field ' + AExpr.FieldName);
+  Recv := LowerReceiver(AExpr.RecordName, AExpr.Base, Base, RecvType,
+    GlobalKind(AExpr.IsGlobal, AExpr.IsClassAccess));
+  { an object and a record are both an address the field is offset from }
+  if (not FRecvRecord) and not PlaceHolds(RecvType, AExpr.IsClassAccess) then
+    Unsupported('field ' + AExpr.FieldName + ' of a value that is not a class instance or a plain record');
+  if FOwned then
+    HoldForStatement(Recv, RecvType);
+  Result := LoadAt(FieldAddr(Recv, AExpr.FieldInfo), AExpr.FieldInfo.TypeDesc, 'field');
+  { the field's value is borrowed, whoever owns the object }
+  FCallOwned := False;
+end;
+
+{ A comparison is made at 64 bits when either operand is 64 bits wide, with
+  a narrow operand brought to its own type first; otherwise it looks at the
+  low 32 bits of both.  It is unsigned when either operand is. }
+function TLowerExpr.LowerCompare(AExpr: TBinaryExpr): TMirOperand;
+var
+  L, R: TMirOperand;
+  LT, RT: TTypeDesc;
+  Cond: TMirCond;
+  Unsigned: Boolean;
+  Mark: Int;
+begin
+  LT := AExpr.Left.ResolvedType;
+  RT := AExpr.Right.ResolvedType;
+  { a string that a call returned lives until the comparison is made }
+  Mark := FHeld.Count;
+  L := LowerExpr(AExpr.Left);
+  if FOwned then
+  begin
+    if (LT = nil) or ((LT.Kind <> tyString) and (LT.Kind <> tyClass)) then
+      Unsupported('comparison of a call''s managed result');
+    HoldTemp(L, LT);
+  end;
+  R := LowerExpr(AExpr.Right);
+  if FOwned then
+  begin
+    if (RT = nil) or ((RT.Kind <> tyString) and (RT.Kind <> tyClass)) or
+       (FHeld.Count > Mark + 1) then
+      Unsupported('comparison of a call''s managed result');
+    HoldTemp(R, RT);
+  end;
+  if L.Typ <> R.Typ then
+    Unsupported('comparison of operands of different kinds');
+  if ((LT <> nil) and (LT.Kind = tyRecord)) or ((RT <> nil) and (RT.Kind = tyRecord)) then
+    Unsupported('comparison of records');
+  if (LT = nil) or (RT = nil) then
+    Unsupported('comparison of untyped operands');
+  if (LT.Kind = tyString) or (RT.Kind = tyString) then
+  begin
+    { by content; the runtime answers a Boolean }
+    if (LT.Kind <> RT.Kind) or not (AExpr.Op in [boEQ, boNE]) then
+      Unsupported('ordering of strings');
+    Result := B.R(B.Call('_StringEquals', mtI8, [L, R]), mtI8);
+    DropTemps(Mark);
+    if AExpr.Op = boNE then
+      Result := B.R(B.Binary(moXor, mtI8, Result, B.Imm(1, mtI8)), mtI8);
+    Exit;
+  end;
+  Unsigned := IsUnsignedType(LT) or IsUnsignedType(RT) or
+    (LT.Kind in [tyPointer, tyClass, tyInterface, tyString, tyDynArray, tyProcedural]);
+  case AExpr.Op of
+    boEQ: Cond := mcEq;
+    boNE: Cond := mcNe;
+    boLT: if Unsigned then Cond := mcULt else Cond := mcSLt;
+    boGT: if Unsigned then Cond := mcUGt else Cond := mcSGt;
+    boLE: if Unsigned then Cond := mcULe else Cond := mcSLe;
+  else
+    if Unsigned then Cond := mcUGe else Cond := mcSGe;
+  end;
+  if L.Typ = mtI64 then
+  begin
+    if IsWideType(LT) or IsWideType(RT) then
+    begin
+      if IsNarrowInt(LT) then
+        L := Narrow(L, LT);
+      if R.IsReg and IsNarrowInt(RT) then
+        R := Narrow(R, RT);
+    end
+    else
+    begin
+      L := Low32(L);
+      R := Low32(R);
+    end;
+  end;
+  Result := B.R(B.Compare(moICmp, Cond, L, R), mtI8);
+  { an object a call returned for the comparison goes once it is made, the
+    left one first }
+  DropTemps(Mark);
+end;
+
+{ and / or between Booleans: the right operand is evaluated only when the
+  left one does not already decide the result. }
+function TLowerExpr.LowerShortCircuit(AExpr: TBinaryExpr): TMirOperand;
+var
+  L, R: TMirOperand;
+  Res: Int;
+  More, Done: string;
+begin
+  L := LowerExpr(AExpr.Left);
+  if L.Typ <> mtI8 then
+    Unsupported('Boolean operator on a non-Boolean');
+  Res := B.Copy(mtI8, L);
+  More := NewLabel('rhs');
+  Done := NewLabel('sc');
+  if AExpr.Op = boAnd then
+    Branch(B.R(Res, mtI8), More, Done)
+  else
+    Branch(B.R(Res, mtI8), Done, More);
+  StartBlock(More);
+  R := LowerExpr(AExpr.Right);
+  if R.Typ <> mtI8 then
+    Unsupported('Boolean operator on a non-Boolean');
+  B.CopyTo(Res, mtI8, R);
+  Jump(Done);
+  StartBlock(Done);
+  Result := B.R(Res, mtI8);
+end;
+
+{ div and mod: a zero divisor goes to the runtime, which raises EDivByZero or
+  ends the program (ADR-0035) and does not return. }
+function TLowerExpr.LowerDivision(AExpr: TBinaryExpr; L, R: TMirOperand): TMirOperand;
+var
+  Ok, Zero: string;
+  Op: TMirOp;
+  C: Int;
+begin
+  if R.IsReg or (R.Value = 0) then
+  begin
+    Ok := NewLabel('divok');
+    Zero := NewLabel('divzero');
+    C := B.Compare(moICmp, mcNe, Dup(R), B.Imm(0, mtI64));
+    Branch(B.R(C, mtI8), Ok, Zero);
+    StartBlock(Zero);
+    B.Call('_DivByZero', mtVoid, []);
+    B.Unreachable();
+    FOpen := False;
+    StartBlock(Ok);
+  end;
+  if IsUnsignedType(AExpr.ResolvedType) then
+  begin
+    if AExpr.Op = boDiv then Op := moUDiv else Op := moURem;
+  end
+  else
+  begin
+    if AExpr.Op = boDiv then Op := moSDiv else Op := moSRem;
+  end;
+  Result := B.R(B.Binary(Op, mtI64, L, R), mtI64);
+end;
+
+function TLowerExpr.LowerBinary(AExpr: TBinaryExpr): TMirOperand;
+var
+  L, R: TMirOperand;
+  Op: TMirOp;
+  Narrow32: Boolean;
+begin
+  Result := nil;
+  if AExpr.LoweredCall <> nil then
+    Unsupported('overloaded operator');
+  if AExpr.Op in [boEQ, boNE, boLT, boGT, boLE, boGE] then
+    Exit(LowerCompare(AExpr));
+  if ((AExpr.Op = boAnd) or (AExpr.Op = boOr)) and
+     ((AExpr.ResolvedType = nil) or (not AExpr.ResolvedType.IsNumeric())) then
+    Exit(LowerShortCircuit(AExpr));
+  if not (AExpr.Op in [boAdd, boSub, boMul, boDiv, boMod, boAnd, boOr, boXor,
+                       boShl, boShr, boSar]) then
+    Unsupported('binary operator ' + IntToStr(Ord(AExpr.Op)));
+  L := LowerExpr(AExpr.Left);
+  R := LowerExpr(AExpr.Right);
+  if (L.Typ = mtI8) and (R.Typ = mtI8) and (AExpr.Op = boXor) then
+    Exit(B.R(B.Binary(moXor, mtI8, L, R), mtI8));
+  if (L.Typ = mtPtr) and (R.Typ = mtI64) and ((AExpr.Op = boAdd) or (AExpr.Op = boSub)) and
+     (AExpr.ResolvedType <> nil) and (AExpr.ResolvedType.Kind in [tyPointer, tyPChar]) and
+     (AExpr.Left.ResolvedType <> nil) and (AExpr.Left.ResolvedType.Kind in [tyPointer, tyPChar]) then
+  begin
+    { a pointer moved by a count of bytes: the semantic pass has already
+      scaled the step of a typed pointer }
+    if R.IsReg then
+      R := B.R(B.Convert(moBitcast, mtPtr, R), mtPtr)
+    else
+      R := B.Imm(R.Value, mtPtr);
+    if AExpr.Op = boAdd then
+      Exit(B.R(B.Binary(moAdd, mtPtr, L, R), mtPtr));
+    Exit(B.R(B.Binary(moSub, mtPtr, L, R), mtPtr));
+  end;
+  if (L.Typ <> mtI64) or (R.Typ <> mtI64) or (KindOf(AExpr.ResolvedType) <> vkInt) then
+    Unsupported('arithmetic on a non-integer');
+  Narrow32 := Is32BitType(AExpr.ResolvedType);
+  case AExpr.Op of
+    boDiv, boMod:
+      Result := LowerDivision(AExpr, L, R);
+    boShl:
+      begin
+        Result := B.R(B.Binary(moShl, mtI64, L, R), mtI64);
+        if Narrow32 then
+          Result := Narrow(Result, AExpr.ResolvedType);
+      end;
+    boShr:
+      begin
+        { logical at the operand's width: a 32-bit value drops its sign
+          extension first }
+        if Narrow32 then
+          L := B.R(B.Convert(moZExt, mtI64, Low32(L)), mtI64);
+        Result := B.R(B.Binary(moLShr, mtI64, L, R), mtI64);
+        if Narrow32 then
+          Result := Narrow(Result, AExpr.ResolvedType);
+      end;
+    boSar:
+      begin
+        if Narrow32 then
+          L := Narrow(L, AExpr.ResolvedType);
+        Result := B.R(B.Binary(moAShr, mtI64, L, R), mtI64);
+        if Narrow32 then
+          Result := Narrow(Result, AExpr.ResolvedType);
+      end;
+  else
+    case AExpr.Op of
+      boAdd: Op := moAdd;
+      boSub: Op := moSub;
+      boMul: Op := moMul;
+      boAnd: Op := moAnd;
+      boOr:  Op := moOr;
+    else
+      Op := moXor;
+    end;
+    Result := B.R(B.Binary(Op, mtI64, L, R), mtI64);
+  end;
+end;
+
+{ A string operand of a runtime routine.  One this routine owns is held
+  until the routine returns. }
+function TLowerExpr.StringOperand(AExpr: TASTExpr): TMirOperand;
+begin
+  if (AExpr.ResolvedType = nil) or (AExpr.ResolvedType.Kind <> tyString) then
+    Unsupported('string built-in on something that is not a string');
+  Result := LowerExpr(AExpr);
+  if Result.Typ <> mtPtr then
+    Unsupported('string built-in on something that is not a string');
+  if FOwned then
+    HoldTemp(Result, AExpr.ResolvedType);
+end;
+
+function TLowerExpr.LowerConcat(AExpr: TBinaryExpr): TMirOperand;
+var
+  L, R: TMirOperand;
+  Mark: Int;
+begin
+  Mark := FHeld.Count;
+  L := StringOperand(AExpr.Left);
+  R := StringOperand(AExpr.Right);
+  Result := B.R(B.Call('_StringConcat', mtPtr, [L, R]), mtPtr);
+  DropTemps(Mark);
+  Result := FreshString(Result.Reg);
+end;
+
+{ S[I]: the byte at I, as an integer.  The index is checked against the
+  length the string keeps before its bytes; nil is the empty string, so
+  every index fails on it.  Left to right, except that a string free of
+  calls is read after an index that may run code and could reassign it.  A
+  string the expression owns lives to the end of the statement, and so does
+  a borrowed one while the index runs code. }
+function TLowerExpr.LowerSubscript(AExpr: TStringSubscriptExpr): TMirOperand;
+var
+  S, Idx: TMirOperand;
+  Len, Ch: Int;
+  Fail, Check, Ok: string;
+  Arr: TTypeDesc;
+begin
+  if (AExpr.StrExpr.ResolvedType <> nil) and (AExpr.IndexExpr <> nil) and
+     (AExpr.StrExpr.ResolvedType.Kind in [tyDynArray, tyStaticArray]) then
+  begin
+    { an element of an array: the array, then the index and its check }
+    if ExprMayCall(AExpr.IndexExpr) then
+      Unsupported('array index that may call');
+    S := ArrayStorage(AExpr.StrExpr, Arr);
+    Idx := LowerInt(AExpr.IndexExpr, 'array index');
+    Exit(LoadAt(ElemAddr(S, Arr, Idx), ElemTypeOf(Arr), 'array element'));
+  end;
+  if (AExpr.StrExpr.ResolvedType = nil) or (AExpr.StrExpr.ResolvedType.Kind <> tyString) or
+     (AExpr.IndexExpr = nil) then
+    Unsupported('subscript of something that is not a string');
+  if ExprMayCall(AExpr.IndexExpr) and not ExprMayCall(AExpr.StrExpr) then
+  begin
+    Idx := LowerInt(AExpr.IndexExpr, 'string index');
+    S := LowerExpr(AExpr.StrExpr);
+    if FOwned or (S.Typ <> mtPtr) then
+      Unsupported('subscript of an owned string free of calls');
+  end
+  else
+  begin
+    S := LowerExpr(AExpr.StrExpr);
+    if S.Typ <> mtPtr then
+      Unsupported('subscript of something that is not a string');
+    if FOwned then
+      HoldForStatement(S, AExpr.StrExpr.ResolvedType)
+    else if ExprMayCall(AExpr.IndexExpr) then
+    begin
+      B.Retain(akString, Dup(S));
+      HoldForStatement(S, AExpr.StrExpr.ResolvedType);
+    end;
+    Idx := LowerInt(AExpr.IndexExpr, 'string index');
+  end;
+  Fail := NewLabel('rngfail');
+  Check := NewLabel('rngcheck');
+  Ok := NewLabel('rngok');
+  Branch(B.R(B.Compare(moICmp, mcNe, Dup(S), B.Imm(0, mtPtr)), mtI8), Check, Fail);
+  StartBlock(Check);
+  Len := B.Load(mtI64, B.R(B.Binary(moSub, mtPtr, Dup(S), B.Imm(8, mtPtr)), mtPtr));
+  Branch(B.R(B.Compare(moICmp, mcULt, Dup(Idx), B.R(Len, mtI64)), mtI8), Ok, Fail);
+  StartBlock(Fail);
+  B.CallList('_Raise_RangeError', mtVoid, FNoArgs);
+  Jump(Ok);
+  StartBlock(Ok);
+  Ch := B.Load(mtI8, B.R(B.Binary(moAdd, mtPtr, Dup(S),
+    B.R(B.Convert(moBitcast, mtPtr, Dup(Idx)), mtPtr)), mtPtr));
+  Result := B.R(B.Convert(moZExt, mtI64, B.R(Ch, mtI8)), mtI64);
+end;
+
+{ X in [A, B, C] with members known when compiling: the set is a mask and
+  the test one of its bits.  An ordinal past the set's width, or negative,
+  is not a member. }
+function TLowerExpr.LowerIn(AExpr: TBinaryExpr): TMirOperand;
+var
+  Lit: TArrayLiteralExpr;
+  SetType: TSetTypeDesc;
+  Mask: Int64;
+  I, Res, Bit: Int;
+  E: TASTExpr;
+  L, M: TMirOperand;
+  Inside, Done, Slot: string;
+begin
+  if (AExpr.Right.ResolvedType = nil) or (AExpr.Right.ResolvedType.Kind <> tySet) then
+    Unsupported('in over something that is not a set');
+  SetType := TSetTypeDesc(AExpr.Right.ResolvedType);
+  if not (AExpr.Right is TArrayLiteralExpr) then
+    Unsupported('in over a set that is not a literal');
+  Lit := TArrayLiteralExpr(AExpr.Right);
+  if SetType.IsJumbo() then
+  begin
+    { more than 64 members: a bitmap in the frame, filled member by member
+      and asked through the runtime }
+    L := LowerInt(AExpr.Left, 'in');
+    Inc(FFormats);
+    Slot := 'set' + IntToStr(FFormats);
+    B.AddSlot(Slot, ((SetType.RawSize() + 7) div 8) * 8, 8);
+    B.Call('memset', mtVoid, [B.R(B.SlotAddr(Slot), mtPtr), B.Imm(0, mtI64),
+      B.Imm(SetType.RawSize(), mtI64)]);
+    for I := 0 to Lit.Elements.Count - 1 do
+    begin
+      M := LowerInt(TASTExpr(Lit.Elements.Items[I]), 'set member');
+      B.Call('_SetInclude', mtVoid, [B.R(B.SlotAddr(Slot), mtPtr), M]);
+    end;
+    Inside := NewLabel('inset');
+    Done := NewLabel('insetdone');
+    Res := B.Copy(mtI8, B.Imm(0, mtI8));
+    Branch(B.R(B.Compare(moICmp, mcULt, Dup(L), B.Imm(SetType.BitCount, mtI64)), mtI8),
+      Inside, Done);
+    StartBlock(Inside);
+    B.CopyTo(Res, mtI8, B.R(B.Call('_SetIn', mtI8,
+      [B.R(B.SlotAddr(Slot), mtPtr), Dup(L)]), mtI8));
+    Jump(Done);
+    StartBlock(Done);
+    Result := B.R(Res, mtI8);
+    Exit;
+  end;
+  Mask := 0;
+  for I := 0 to Lit.Elements.Count - 1 do
+  begin
+    E := TASTExpr(Lit.Elements.Items[I]);
+    if E is TIntLiteral then
+      Mask := Mask or (Int64(1) shl TIntLiteral(E).Value)
+    else if (E is TIdentExpr) and TIdentExpr(E).IsConstant then
+      Mask := Mask or (Int64(1) shl TIdentExpr(E).ConstValue)
+    else
+      Unsupported('set literal with a member computed at run time');
+  end;
+  L := LowerInt(AExpr.Left, 'in');
+  Inside := NewLabel('inset');
+  Done := NewLabel('insetdone');
+  Res := B.Copy(mtI8, B.Imm(0, mtI8));
+  Branch(B.R(B.Compare(moICmp, mcULt, L, B.Imm(SetType.BitCount, mtI64)), mtI8), Inside, Done);
+  StartBlock(Inside);
+  Bit := B.Binary(moAnd, mtI64,
+    B.R(B.Binary(moLShr, mtI64, B.Imm(Mask, mtI64), Dup(L)), mtI64), B.Imm(1, mtI64));
+  B.CopyTo(Res, mtI8, B.R(B.Compare(moICmp, mcNe, B.R(Bit, mtI64), B.Imm(0, mtI64)), mtI8));
+  Jump(Done);
+  StartBlock(Done);
+  Result := B.R(Res, mtI8);
+end;
+
+function TLowerExpr.LowerExpr(AExpr: TASTExpr): TMirOperand;
+var
+  V: TLocal;
+  Id: TIdentExpr;
+  MC: TMethodCallExpr;
+  Inner: TMirOperand;
+  Owned: Boolean;
+  Lbl: string;
+  Fresh: Boolean;
+begin
+  Result := nil;
+  Owned := False;
+  Fresh := False;
+  if AExpr is TIntLiteral then
+  begin
+    if (AExpr.ResolvedType <> nil) and (KindOf(AExpr.ResolvedType) <> vkInt) then
+      Unsupported('integer literal of type ' + AExpr.ResolvedType.Name);
+    Result := B.Imm(TIntLiteral(AExpr).Value, mtI64);
+  end
+  else if AExpr is TStringLiteral then
+  begin
+    if TStringLiteral(AExpr).IsCharCoerce then
+      Result := B.Imm(TStringLiteral(AExpr).CharOrdValue, mtI64)
+    else
+    begin
+      { an immortal string of upstream's pool: the value points past the
+        24-byte header }
+      if (AExpr.ResolvedType = nil) or (AExpr.ResolvedType.Kind <> tyString) or (FEnv = nil) then
+        Unsupported('string literal that is not a string');
+      Lbl := FEnv.StringLabel(TStringLiteral(AExpr).Value);
+      if Lbl = '' then
+        Unsupported('string literal upstream did not pool');
+      Result := B.R(B.Binary(moAdd, mtPtr, B.R(B.SymAddr(Lbl), mtPtr), B.Imm(24, mtPtr)), mtPtr);
+    end;
+  end
+  else if AExpr is TIsExpr then
+  begin
+    if (TIsExpr(AExpr).ResolvedTargetType = nil) or
+       (TIsExpr(AExpr).ResolvedTargetType.Kind <> tyClass) then
+      Unsupported('is with a target that is not a class');
+    Inner := LowerExpr(TIsExpr(AExpr).Obj);
+    if FOwned or (Inner.Typ <> mtPtr) then
+      Unsupported('is on a call''s result');
+    Result := B.R(B.Call('_IsInstance', mtI8,
+      [Inner, TypeInfoOf(TIsExpr(AExpr).ResolvedTargetType)]), mtI8);
+  end
+  else if AExpr is TNilLiteral then
+    Result := B.Imm(0, mtPtr)
+  else if AExpr is TIdentExpr then
+  begin
+    Id := TIdentExpr(AExpr);
+    if Id.LoweredExpr <> nil then
+      Unsupported('property read ' + Id.Name);
+    if Id.IsConstant then
+    begin
+      if KindOf(Id.ResolvedType) = vkBool then
+        Result := B.Imm(Id.ConstValue, mtI8)
+      else if KindOf(Id.ResolvedType) = vkInt then
+        Result := B.Imm(Id.ConstValue, mtI64)
+      else if (Id.ResolvedType <> nil) and (Id.ResolvedType.Kind = tyString) and (FEnv <> nil) then
+      begin
+        { a string constant is the pooled literal of its value }
+        Lbl := FEnv.StringLabel(Id.ConstString);
+        if Lbl = '' then
+          Unsupported('string constant ' + Id.Name + ' upstream did not pool');
+        Result := B.R(B.Binary(moAdd, mtPtr, B.R(B.SymAddr(Lbl), mtPtr), B.Imm(24, mtPtr)), mtPtr);
+      end
+      else
+        Unsupported('constant ' + Id.Name);
+    end
+    else if Id.IsImplicitSelf then
+    begin
+      if (Id.ImplicitFieldInfo = nil) or TFieldInfo(Id.ImplicitFieldInfo).IsWeak then
+        Unsupported('weak field ' + Id.Name);
+      Result := LoadAt(FieldAddr(SelfValue(), TFieldInfo(Id.ImplicitFieldInfo)),
+        TFieldInfo(Id.ImplicitFieldInfo).TypeDesc, 'field');
+    end
+    else if Id.IsImplicitSelfMethod then
+    begin
+      if Id.ImplicitMethodDecl = nil then
+        Unsupported('call to unresolved method ' + Id.Name);
+      Result := LowerCall(TMethodDecl(Id.ImplicitMethodDecl), FNoArgs, Id.Name,
+        SelfValue(), TMethodDecl(Id.ImplicitMethodDecl).VTableSlot >= 0);
+      if Result = nil then
+        Unsupported('procedure ' + Id.Name + ' used as a value');
+      Owned := FCallOwned;
+    end
+    else if SameText(Id.Name, 'Self') and (FSelfReg >= 0) then
+      Result := SelfValue()
+    else
+    begin
+      V := FindVar(Id.Name);
+      if Id.IsGlobal and (not Id.IsThreadVar) and (not Id.IsMetaclassRef) and
+         (Id.QualifierUnit = '') and (Id.ResolvedType <> nil) then
+        { a module-level variable: a place at a fixed address, read like a
+          field.  What it holds is borrowed. }
+        Result := LoadAt(GlobalAddr(Id.Name), Id.ResolvedType, 'global variable')
+      else
+      begin
+        if (V = nil) or Id.IsGlobal or Id.IsMetaclassRef or (Id.QualifierUnit <> '') then
+          Unsupported('identifier ' + Id.Name + ' that is not a local or parameter');
+        Result := ReadVar(V);
+      end;
+    end;
+  end
+  else if AExpr is TFieldAccessExpr then
+  begin
+    Result := LowerFieldAccess(TFieldAccessExpr(AExpr));
+    if Result = nil then
+      Unsupported('procedure ' + TFieldAccessExpr(AExpr).FieldName + ' used as a value');
+    Owned := FCallOwned;
+  end
+  else if AExpr is TMethodCallExpr then
+  begin
+    MC := TMethodCallExpr(AExpr);
+    if MC.IsMetaclassDispatch then Unsupported('call through a metaclass');
+    if MC.IsGlobal then Unsupported('member of a global variable');
+    if (MC.LoweredCall <> nil) or MC.IsBuiltinToString or
+       MC.IsBuiltinInheritsFrom or MC.IsProcFieldCall then
+      Unsupported('method call ' + MC.Name + ' of a kind not covered');
+    if MC.IsStaticCall then
+    begin
+      { TypeName.Method(): a routine with no receiver }
+      if (MC.ResolvedMethod = nil) or MC.IsConstructorCall or
+         (not TMethodDecl(MC.ResolvedMethod).IsStatic) then
+        Unsupported('class-level member');
+      Result := LowerCall(TMethodDecl(MC.ResolvedMethod), MC.Args, MC.Name);
+    end
+    else if MC.IsConstructorCall then
+      Result := LowerConstruct(MC.ResolvedClassType, TMethodDecl(MC.ResolvedMethod), MC.Args,
+        MC.Name)
+    else
+      Result := LowerMemberCall(MC.ObjectName, MC.ObjExpr, nil, TMethodDecl(MC.ResolvedMethod),
+        MC.Args, MC.Name);
+    if Result = nil then
+      Unsupported('procedure ' + MC.Name + ' used as a value');
+    Owned := FCallOwned;
+  end
+  else if AExpr is TInheritedCallExpr then
+  begin
+    Result := LowerCall(TMethodDecl(TInheritedCallExpr(AExpr).ResolvedMethod),
+      TInheritedCallExpr(AExpr).Args, TInheritedCallExpr(AExpr).Name, SelfValue());
+    if Result = nil then
+      Unsupported('procedure ' + TInheritedCallExpr(AExpr).Name + ' used as a value');
+    Owned := FCallOwned;
+  end
+  else if (AExpr is TBinaryExpr) and (TBinaryExpr(AExpr).Op = boAdd) and
+          (AExpr.ResolvedType <> nil) and (AExpr.ResolvedType.Kind = tyString) then
+  begin
+    Result := LowerConcat(TBinaryExpr(AExpr));
+    Owned := True;
+    Fresh := True;
+  end
+  else if (AExpr is TBinaryExpr) and (TBinaryExpr(AExpr).Op = boIn) then
+    Result := LowerIn(TBinaryExpr(AExpr))
+  else if AExpr is TStringSubscriptExpr then
+    Result := LowerSubscript(TStringSubscriptExpr(AExpr))
+  else if AExpr is TDerefExpr then
+  begin
+    { P^: what a typed pointer points at, read at its type's width.  Nothing
+      counted is read this way. }
+    if (TDerefExpr(AExpr).Expr.ResolvedType = nil) or
+       (TDerefExpr(AExpr).Expr.ResolvedType.Kind <> tyPointer) or (AExpr.ResolvedType = nil) or
+       IsManaged(AExpr.ResolvedType) then
+      Unsupported('dereference of something that is not a pointer to a plain value');
+    Inner := LowerExpr(TDerefExpr(AExpr).Expr);
+    if FOwned or (Inner.Typ <> mtPtr) then
+      Unsupported('dereference of a call''s result');
+    Result := LoadAt(Inner, AExpr.ResolvedType, 'dereference');
+  end
+  else if AExpr is TBinaryExpr then
+    Result := LowerBinary(TBinaryExpr(AExpr))
+  else if AExpr is TNotExpr then
+  begin
+    Inner := LowerExpr(TNotExpr(AExpr).Expr);
+    if Inner.Typ = mtI8 then
+      Result := B.R(B.Binary(moXor, mtI8, Inner, B.Imm(1, mtI8)), mtI8)
+    else if (Inner.Typ = mtI64) and (KindOf(AExpr.ResolvedType) = vkInt) then
+      { not keeps its operand's type }
+      Result := Narrow(B.R(B.Binary(moXor, mtI64, Inner, B.Imm(-1, mtI64)), mtI64),
+        AExpr.ResolvedType)
+    else
+      Unsupported('not on a non-integer');
+  end
+  else if AExpr is TNegExpr then
+  begin
+    if TNegExpr(AExpr).LoweredCall <> nil then
+      Unsupported('overloaded operator');
+    Inner := LowerInt(TNegExpr(AExpr).Expr, 'negation');
+    Result := B.R(B.Binary(moSub, mtI64, B.Imm(0, mtI64), Inner), mtI64);
+  end
+  else if AExpr is TFuncCallExpr then
+  begin
+    Result := LowerFuncCall(TFuncCallExpr(AExpr));
+    Owned := FCallOwned;
+    Fresh := FCallFresh;
+  end
+  else
+    Unsupported('expression ' + AExpr.ClassName);
+  { A second opinion on who owns a managed value: upstream's own rule.  A
+    string the runtime made is the one case it calls unowned, and there the
+    reference is the one FreshString took. }
+  if IsManaged(AExpr.ResolvedType) and (Result.Typ = mtPtr) and
+     ((Owned and not Fresh) <> ArcExprOwnsRef(AExpr)) then
+  begin
+    Lbl := AExpr.ClassName;
+    if AExpr is TFuncCallExpr then
+      Lbl := 'the call to ' + TFuncCallExpr(AExpr).Name;
+    Unsupported('ownership of ' + Lbl + ' that upstream sees differently');
+  end;
+  FOwned := Owned;
+  FFresh := Fresh;
+end;
+
+function TLowerExpr.LowerInt(AExpr: TASTExpr; const AWhat: string): TMirOperand;
+begin
+  Result := LowerExpr(AExpr);
+  if (Result.Typ <> mtI64) or (KindOf(AExpr.ResolvedType) <> vkInt) then
+    Unsupported(AWhat + ' of a non-integer');
+end;
+
+function TLowerExpr.LowerCondition(AExpr: TASTExpr): TMirOperand;
+begin
+  Result := LowerExpr(AExpr);
+  if Result.Typ <> mtI8 then
+    Unsupported('condition that is not Boolean');
+end;
+
+{ A field written as a place to store into: F inside a method, or Obj.F. }
+function TLowerExpr.IsFieldPlace(AExpr: TASTExpr): Boolean;
+begin
+  Result := ((AExpr is TIdentExpr) and TIdentExpr(AExpr).IsImplicitSelf) or
+    (AExpr is TFieldAccessExpr);
+end;
+
+{ Where an array is kept: for a static array the address of its elements,
+  for a dynamic one the address of the variable that points to them (nil
+  when it is empty).  Only an array that is a field, so far. }
+function TLowerExpr.ArrayStorage(AExpr: TASTExpr; out AArr: TTypeDesc): TMirOperand;
+var
+  Field: TFieldInfo;
+begin
+  if not IsFieldPlace(AExpr) then
+    Unsupported('array that is not a field');
+  Result := FieldPlace(AExpr, 'array', Field);
+  AArr := Field.TypeDesc;
+  if (AArr = nil) or not (AArr.Kind in [tyDynArray, tyStaticArray]) or (ElemTypeOf(AArr) = nil) then
+    Unsupported('subscript of something that is not an array');
+end;
+
+{ The address of element AIdx, after the range check upstream makes: a
+  dynamic array must not be nil and the index must be below the length kept
+  before its elements; a static array's index must be within its bounds. }
+function TLowerExpr.ElemAddr(AStorage: TMirOperand; AArr: TTypeDesc;
+  AIdx: TMirOperand): TMirOperand;
+var
+  P, Rel: TMirOperand;
+  Len, Size: Int;
+  SA: TStaticArrayTypeDesc;
+  Fail, Check, Ok: string;
+begin
+  if AArr.Kind = tyDynArray then
+  begin
+    Fail := NewLabel('rngfail');
+    Ok := NewLabel('rngok');
+    Size := ElemTypeOf(AArr).RawSize();
+    Check := NewLabel('rngcheck');
+    P := B.R(B.Load(mtPtr, AStorage), mtPtr);
+    Branch(B.R(B.Compare(moICmp, mcNe, P, B.Imm(0, mtPtr)), mtI8), Check, Fail);
+    StartBlock(Check);
+    Len := B.Load(mtI64, B.R(B.Binary(moSub, mtPtr, Dup(P), B.Imm(8, mtPtr)), mtPtr));
+    Branch(B.R(B.Compare(moICmp, mcULt, Dup(AIdx), B.R(Len, mtI64)), mtI8), Ok, Fail);
+    Rel := AIdx;
+  end
+  else
+  begin
+    { the semantic pass has already put the check around the index (an
+      index check, lowered as a built-in), or proved a constant in range }
+    SA := TStaticArrayTypeDesc(AArr);
+    Size := ElemTypeOf(AArr).ByteSize();
+    P := AStorage;
+    if SA.LowBound = 0 then
+      Rel := AIdx
+    else
+      Rel := B.R(B.Binary(moSub, mtI64, Dup(AIdx), B.Imm(SA.LowBound, mtI64)), mtI64);
+  end;
+  if AArr.Kind = tyDynArray then
+  begin
+    StartBlock(Fail);
+    B.CallList('_Raise_RangeError', mtVoid, FNoArgs);
+    Jump(Ok);
+    StartBlock(Ok);
+  end;
+  Result := B.R(B.Binary(moAdd, mtPtr, Dup(P), B.R(B.Convert(moBitcast, mtPtr,
+    B.R(B.Binary(moMul, mtI64, Dup(Rel), B.Imm(Size, mtI64)), mtI64)), mtPtr)), mtPtr);
+end;
+
+function TLowerExpr.IsGlobalPlace(AExpr: TASTExpr): Boolean;
+begin
+  Result := (AExpr is TIdentExpr) and TIdentExpr(AExpr).IsGlobal and
+    (not TIdentExpr(AExpr).IsThreadVar) and (not TIdentExpr(AExpr).IsConstant) and
+    (not TIdentExpr(AExpr).IsMetaclassRef) and (TIdentExpr(AExpr).QualifierUnit = '') and
+    (AExpr.ResolvedType <> nil);
+end;
+
+{ The address of that field.  The object is one the routine borrows: a
+  variable, Self, or a field reached from them. }
+function TLowerExpr.FieldPlace(AExpr: TASTExpr; const AWhat: string;
+  out AField: TFieldInfo; AIndexed: Boolean = False): TMirOperand;
+var
+  FA: TFieldAccessExpr;
+  Recv: TMirOperand;
+  RecvType: TTypeDesc;
+  Base: TFieldInfo;
+begin
+  if AExpr is TIdentExpr then
+  begin
+    AField := TFieldInfo(TIdentExpr(AExpr).ImplicitFieldInfo);
+    if (AField = nil) or AField.IsWeak or AField.IsUnretained then
+      Unsupported(AWhat + ' of a field that is weak or unretained');
+    Exit(FieldAddr(SelfValue(), AField));
+  end;
+  FA := TFieldAccessExpr(AExpr);
+  if FA.IsConstant or FA.IsMethodCall or (FA.PropRead <> nil) or
+     ((FA.PropIndexExpr <> nil) and not AIndexed) or
+     (FA.FieldInfo = nil) or (FA.LoweredSubscript <> nil) or
+     (FA.IsGlobal and (FA.IsImplicitSelf or (FA.Base <> nil))) then
+    Unsupported(AWhat + ' of a member that is not a field of a class instance');
+  AField := FA.FieldInfo;
+  if AField.IsWeak or AField.IsUnretained then
+    Unsupported(AWhat + ' of a field that is weak or unretained');
+  Base := nil;
+  if FA.IsImplicitSelf then
+    Base := FA.ImplicitBaseInfo;
+  Recv := LowerReceiver(FA.RecordName, FA.Base, Base, RecvType,
+    GlobalKind(FA.IsGlobal, FA.IsClassAccess));
+  if (not FRecvRecord) and not PlaceHolds(RecvType, FA.IsClassAccess) then
+    Unsupported('field of a value of type ' + RecvType.Name);
+  if FOwned then
+    Unsupported(AWhat + ' of a field of a call''s result');
+  Result := FieldAddr(Recv, AField);
+end;
+
+end.

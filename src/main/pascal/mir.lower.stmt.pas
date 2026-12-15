@@ -1,0 +1,1060 @@
+{ blaise-mir — lowering: statements. }
+unit mir.lower.stmt;
+
+{ Statements: assignments, loops, case, try, raise. }
+
+interface
+
+uses
+  Classes, SysUtils, contnrs, uAST, uSymbolTable, blaise.codegen, blaise.codegen.arcshapes,
+  mir.types, mir.instr, mir.build, mir.lower.base, mir.lower.expr;
+
+type
+  TLowerStmt = class(TLowerExpr)
+  protected
+    procedure LowerFieldAssignment(AStmt: TFieldAssignment);
+    procedure LowerAssignment(AStmt: TAssignment);
+    procedure StoreElement(AField: TFieldAssignment; ASub: TStaticSubscriptAssign);
+    procedure LowerSetLength(ACall: TProcCall);
+    procedure LowerWrite(ACall: TProcCall; ANewline: Boolean);
+    procedure LowerIncDec(ACall: TProcCall; AIsInc: Boolean);
+    procedure LowerFor(AStmt: TForStmt);
+    procedure LowerCaseStmt(AStmt: TCaseStmt);
+    procedure NoteLoop;
+    procedure PopExcFrame;
+    procedure LeaveTries(ADepth: Int);
+    procedure LowerFinally(ABody: TCompoundStmt);
+    procedure ReleaseTempsSince(AFirst, ALast: Int);
+    function BeginTry(AFinally: TCompoundStmt; out AHandler: string): Int;
+    procedure LowerTryFinally(AStmt: TTryFinallyStmt);
+    procedure LowerTryExcept(AStmt: TTryExceptStmt);
+    procedure LowerFree(AStmt: TMethodCallStmt);
+    procedure LowerRaise(AStmt: TRaiseStmt);
+    procedure LowerStmts(AStmts: TObjectList);
+    procedure LowerStmt(AStmt: TASTStmt);
+  end;
+
+implementation
+
+
+{ Obj.Field := Value: the value is evaluated before the object. }
+procedure TLowerStmt.LowerFieldAssignment(AStmt: TFieldAssignment);
+var
+  Value, Recv: TMirOperand;
+  Owned: Boolean;
+  RecvType: TTypeDesc;
+  Base: TFieldInfo;
+begin
+  if AStmt.SetterCall <> nil then
+  begin
+    LowerStmt(AStmt.SetterCall);
+    Exit;
+  end;
+  if AStmt.IsClassVarWrite and (AStmt.ClassVarEmitName <> '') and (AStmt.ClassVarLhsType <> nil) and
+     (FEnv <> nil) and FEnv.HasSymbol(AStmt.ClassVarEmitName) then
+  begin
+    Value := LowerExpr(AStmt.Expr);
+    Owned := FOwned;
+    StoreAt(B.R(B.SymAddr(AStmt.ClassVarEmitName), mtPtr), AStmt.ClassVarLhsType, Value, Owned,
+      False, 'assignment to a static variable');
+    Exit;
+  end;
+  if AStmt.IsElemWrite and (AStmt.PropIndexExpr <> nil) and (AStmt.PropWriteInfo = nil) then
+  begin
+    StoreElement(AStmt, nil);
+    Exit;
+  end;
+  if (AStmt.PropIndexExpr <> nil) or AStmt.IsElemWrite or AStmt.IsClassVarWrite or
+     (AStmt.FieldInfo = nil) or
+     (AStmt.IsGlobal and (AStmt.IsImplicitSelf or (AStmt.ObjExpr <> nil))) then
+    Unsupported('assignment to member ' + AStmt.FieldName + ' of a kind not covered');
+  if AStmt.FieldInfo.IsWeak then
+    Unsupported('weak field ' + AStmt.FieldName);
+  Value := LowerExpr(AStmt.Expr);
+  Owned := FOwned;
+  Base := nil;
+  if AStmt.IsImplicitSelf then
+    Base := AStmt.ImplicitBaseInfo;
+  Recv := LowerReceiver(AStmt.RecordName, AStmt.ObjExpr, Base, RecvType,
+    GlobalKind(AStmt.IsGlobal, AStmt.IsClassAccess));
+  if (not FRecvRecord) and not PlaceHolds(RecvType, AStmt.IsClassAccess) then
+    Unsupported('assignment to member ' + AStmt.FieldName + ' of a value that is not a class instance or a plain record');
+  if FOwned then
+    HoldForStatement(Recv, RecvType);
+  StoreAt(FieldAddr(Recv, AStmt.FieldInfo), AStmt.FieldInfo.TypeDesc, Value, Owned,
+    AStmt.FieldInfo.IsUnretained, 'field assignment');
+end;
+
+procedure TLowerStmt.LowerAssignment(AStmt: TAssignment);
+var
+  V: TLocal;
+  Value: TMirOperand;
+  Field: TFieldInfo;
+  Owned: Boolean;
+  Tail: TASTExpr;
+  Mark: Int;
+begin
+  if AStmt.SetterCall <> nil then
+  begin
+    LowerStmt(AStmt.SetterCall);
+    Exit;
+  end;
+  if AStmt.IsWeakLhs then
+    Unsupported('assignment to a weak variable');
+  if AStmt.ImplicitSelfField <> nil then
+  begin
+    { a bare field name inside a method }
+    Field := TFieldInfo(AStmt.ImplicitSelfField);
+    if Field.IsWeak then
+      Unsupported('weak field ' + Field.Name);
+    Value := LowerExpr(AStmt.Expr);
+    Owned := FOwned;
+    StoreAt(FieldAddr(SelfValue(), Field), Field.TypeDesc, Value, Owned,
+      Field.IsUnretained, 'field assignment');
+    Exit;
+  end;
+  if AStmt.IsGlobal and (not AStmt.IsThreadVar) and (AStmt.QualifierUnit = '') and
+     (not AStmt.IsUnretainedLhs) and (AStmt.ResolvedLhsType <> nil) then
+  begin
+    { the value first, then the store, with a field's rules }
+    Value := LowerExpr(AStmt.Expr);
+    Owned := FOwned;
+    StoreAt(GlobalAddr(AStmt.Name), AStmt.ResolvedLhsType, Value, Owned, False,
+      'assignment to a global variable');
+    Exit;
+  end;
+  V := FindVar(AStmt.Name);
+  if (V = nil) or AStmt.IsGlobal or AStmt.IsThreadVar or (AStmt.QualifierUnit <> '') then
+    Unsupported('assignment to ' + AStmt.Name + ', which is not a local');
+  if AStmt.IsUnretainedLhs then
+    Unsupported('assignment to an unretained variable');
+  Tail := InPlaceAppendTail(AStmt, FAppendReach);
+  if (Tail <> nil) and (V.Slot <> '') and (not V.ByRef) and (V.Desc <> nil) and
+     (V.Desc.Kind = tyString) and (Copy(V.Slot, 0, 2) <> 'p.') then
+  begin
+    { S := S + X on a string only its slot reaches: the runtime grows S in
+      place when the slot holds the only reference, as upstream has it do.
+      Concatenating instead copies the whole string at every step. }
+    Mark := FHeld.Count;
+    Value := StringOperand(Tail);
+    B.Call('_StringAppend', mtVoid, [B.R(B.SlotAddr(V.Slot), mtPtr), Value]);
+    DropTemps(Mark);
+    Exit;
+  end;
+  Value := LowerExpr(AStmt.Expr);
+  WriteVar(V, Value, FOwned, 'assignment');
+end;
+
+{ Arr[I] := V for an array that is a field.  Upstream's order differs by
+  kind and is kept: for a dynamic array the index, a first check, the value,
+  then the array read again and checked again (the value may have replaced
+  it); for a static array the value, then the index and its check. }
+procedure TLowerStmt.StoreElement(AField: TFieldAssignment; ASub: TStaticSubscriptAssign);
+var
+  Arr: TTypeDesc;
+  Idx, Value, Addr: TMirOperand;
+  Owned: Boolean;
+  IndexExpr, ValueExpr: TASTExpr;
+
+  function Storage(): TMirOperand;
+  var
+    Recv: TMirOperand;
+    RecvType: TTypeDesc;
+    Base: TFieldInfo;
+  begin
+    if ASub <> nil then
+      Exit(FieldAddr(SelfValue(), ASub.ImplicitFieldInfo));
+    Base := nil;
+    if AField.IsImplicitSelf then
+      Base := AField.ImplicitBaseInfo;
+    Recv := LowerReceiver(AField.RecordName, AField.ObjExpr, Base, RecvType,
+      GlobalKind(AField.IsGlobal, AField.IsClassAccess));
+    if (not FRecvRecord) and not PlaceHolds(RecvType, AField.IsClassAccess) then
+      Unsupported('element of an array field of a value that is not an object or a record');
+    if FOwned then
+      Unsupported('element of an array field of a call''s result');
+    Result := FieldAddr(Recv, AField.FieldInfo);
+  end;
+
+begin
+  if ASub <> nil then
+  begin
+    if (not ASub.IsImplicitSelf) or (ASub.ImplicitFieldInfo = nil) or (ASub.BaseExpr <> nil) or
+       ASub.IsGlobal or ASub.IsVarParam or (ASub.PropWriteInfo <> nil) or
+       (ASub.SetterCall <> nil) then
+      Unsupported('element write to an array that is not a field');
+    Arr := ASub.ImplicitFieldInfo.TypeDesc;
+    IndexExpr := ASub.IndexExpr;
+    ValueExpr := ASub.ValueExpr;
+    if ASub.ImplicitFieldInfo.IsWeak then
+      Unsupported('weak field ' + ASub.ArrayName);
+  end
+  else
+  begin
+    if (AField.FieldInfo = nil) or AField.IsClassVarWrite or AField.FieldInfo.IsWeak or
+       ((AField.ObjExpr <> nil) and ExprMayCall(AField.ObjExpr)) or
+       (AField.IsGlobal and (AField.IsImplicitSelf or (AField.ObjExpr <> nil))) then
+      Unsupported('element write to field ' + AField.FieldName + ' of a kind not covered');
+    Arr := AField.FieldInfo.TypeDesc;
+    IndexExpr := AField.PropIndexExpr;
+    ValueExpr := AField.Expr;
+  end;
+  if (Arr = nil) or not (Arr.Kind in [tyDynArray, tyStaticArray]) or (ElemTypeOf(Arr) = nil) then
+    Unsupported('element write to something that is not an array');
+  if (IndexExpr = nil) or ExprMayCall(IndexExpr) then
+    Unsupported('array index that may call');
+  if Arr.Kind = tyDynArray then
+  begin
+    Idx := LowerInt(IndexExpr, 'array index');
+    ElemAddr(Storage(), Arr, Idx);
+    Value := LowerExpr(ValueExpr);
+    Owned := FOwned;
+  end
+  else
+  begin
+    Value := LowerExpr(ValueExpr);
+    Owned := FOwned;
+    Idx := LowerInt(IndexExpr, 'array index');
+  end;
+  Addr := ElemAddr(Storage(), Arr, Idx);
+  StoreAt(Addr, ElemTypeOf(Arr), Value, Owned, False, 'array element');
+end;
+
+{ SetLength(Arr, N) on a dynamic array that is a field: the runtime gives
+  the elements' new address, which replaces the old.  It needs a routine to
+  retain and release elements that are counted. }
+procedure TLowerStmt.LowerSetLength(ACall: TProcCall);
+var
+  Arr, Elem: TTypeDesc;
+  N, Storage, P: TMirOperand;
+  New: Int;
+  Hook: string;
+begin
+  if (ACall.Args.Count <> 2) or (TASTExpr(ACall.Args.Items[0]).ResolvedType = nil) or
+     (TASTExpr(ACall.Args.Items[0]).ResolvedType.Kind <> tyDynArray) then
+    Unsupported('SetLength of something that is not a dynamic array');
+  N := LowerInt(TASTExpr(ACall.Args.Items[1]), 'SetLength');
+  Storage := ArrayStorage(TASTExpr(ACall.Args.Items[0]), Arr);
+  Elem := ElemTypeOf(Arr);
+  Hook := '?';
+  case ArcScopeExitReleaseKind(Elem) of
+    arkNone:   Hook := '';
+    arkString: Hook := '_DynElemsString';
+    arkClass:  Hook := '_DynElemsClass';
+  end;
+  if Hook = '?' then
+    Unsupported('SetLength of an array of ' + Elem.Name);
+  P := B.R(B.Load(mtPtr, Storage), mtPtr);
+  if Hook = '' then
+    New := B.Call('_DynArraySetLength', mtPtr, [P, N, B.Imm(Elem.RawSize(), mtI64)])
+  else
+    New := B.Call('_DynArraySetLengthM', mtPtr, [P, N, B.Imm(Elem.RawSize(), mtI64),
+      B.R(B.SymAddr(Hook), mtPtr)]);
+  B.Store(mtPtr, B.R(New, mtPtr), Dup(Storage));
+end;
+
+{ Write and WriteLn: one runtime call for each argument, chosen by its type
+  as upstream chooses it, to standard output or, after a leading StdErr, to
+  standard error.  A string made for the occasion is released once written. }
+procedure TLowerStmt.LowerWrite(ACall: TProcCall; ANewline: Boolean);
+var
+  I, First: Int;
+  Fd: Int64;
+  Arg: TASTExpr;
+  V: TMirOperand;
+  Owned: Boolean;
+  K: TTypeKind;
+begin
+  First := 0;
+  Fd := 1;
+  if (ACall.Args.Count > 0) and (ACall.Args.Items[0] is TIdentExpr) and
+     SameText(TIdentExpr(ACall.Args.Items[0]).Name, 'StdErr') then
+  begin
+    First := 1;
+    Fd := 2;
+  end;
+  for I := First to ACall.Args.Count - 1 do
+  begin
+    Arg := TASTExpr(ACall.Args.Items[I]);
+    if Arg.ResolvedType = nil then
+      Unsupported('Write of a value with no type');
+    K := Arg.ResolvedType.Kind;
+    if K = tyString then
+    begin
+      V := LowerExpr(Arg);
+      Owned := FOwned;
+      if V.Typ <> mtPtr then
+        Unsupported('Write of a string that is not one');
+      B.Call('_SysWriteStr', mtVoid, [B.Imm(Fd, mtI64), V]);
+      if Owned then
+        B.Release(akString, Dup(V));
+    end
+    else if K = tyBoolean then
+    begin
+      V := LowerExpr(Arg);
+      if V.Typ <> mtI8 then
+        Unsupported('Write of a Boolean that is not one');
+      if V.IsReg then
+        V := B.R(B.Convert(moZExt, mtI64, V), mtI64)
+      else
+        V := B.Imm(V.Value, mtI64);
+      B.Call('_SysWriteBool', mtVoid, [B.Imm(Fd, mtI64), V]);
+    end
+    else if KindOf(Arg.ResolvedType) = vkInt then
+    begin
+      V := LowerInt(Arg, 'Write');
+      if K in [tyUInt64, tyUInt32, tyWord] then
+        B.Call('_SysWriteUInt64', mtVoid, [B.Imm(Fd, mtI64), V])
+      else if K = tyInt64 then
+        B.Call('_SysWriteInt64', mtVoid, [B.Imm(Fd, mtI64), V])
+      else
+        { the runtime reads the low 32 bits }
+        B.Call('_SysWriteInt', mtVoid, [B.Imm(Fd, mtI64), V]);
+    end
+    else
+      Unsupported('Write of a value of type ' + Arg.ResolvedType.Name);
+  end;
+  if ANewline then
+    B.Call('_SysWriteNewline', mtVoid, [B.Imm(Fd, mtI64)]);
+end;
+
+{ Inc(V), Dec(V), with an optional step: the step is evaluated first. }
+procedure TLowerStmt.LowerIncDec(ACall: TProcCall; AIsInc: Boolean);
+var
+  V: TLocal;
+  Step, Old, Addr: TMirOperand;
+  Field: TFieldInfo;
+  PlaceType: TTypeDesc;
+  Op: TMirOp;
+begin
+  if (ACall.Args.Count >= 1) and (ACall.Args.Count <= 2) and (not ACall.IsPointerStepScaled) and
+     (IsFieldPlace(TASTExpr(ACall.Args.Items[0])) or
+      IsGlobalPlace(TASTExpr(ACall.Args.Items[0]))) then
+  begin
+    { a field or a global: its address is taken before the step is
+      evaluated, and the store is at its type's width }
+    if IsGlobalPlace(TASTExpr(ACall.Args.Items[0])) then
+    begin
+      Addr := GlobalAddr(TIdentExpr(ACall.Args.Items[0]).Name);
+      PlaceType := TASTExpr(ACall.Args.Items[0]).ResolvedType;
+    end
+    else
+    begin
+      Addr := FieldPlace(TASTExpr(ACall.Args.Items[0]), 'Inc or Dec', Field);
+      PlaceType := Field.TypeDesc;
+    end;
+    if KindOf(PlaceType) <> vkInt then
+      Unsupported('Inc or Dec of something that is not an integer');
+    if Addr.IsReg then
+      Addr := B.R(B.Copy(mtPtr, Addr), mtPtr);
+    if ACall.Args.Count = 2 then
+      Step := LowerInt(TASTExpr(ACall.Args.Items[1]), 'step')
+    else
+      Step := B.Imm(1, mtI64);
+    Old := LoadAt(Dup(Addr), PlaceType, 'place');
+    if AIsInc then Op := moAdd else Op := moSub;
+    StoreAt(Dup(Addr), PlaceType, B.R(B.Binary(Op, mtI64, Old, Step), mtI64), False,
+      False, 'Inc or Dec');
+    Exit;
+  end;
+  if (ACall.Args.Count >= 1) and (ACall.Args.Count <= 2) and
+     (TASTExpr(ACall.Args.Items[0]) is TIdentExpr) and
+     (not TIdentExpr(ACall.Args.Items[0]).IsGlobal) and
+     (not TIdentExpr(ACall.Args.Items[0]).IsImplicitSelf) then
+  begin
+    V := FindVar(TIdentExpr(ACall.Args.Items[0]).Name);
+    if (V <> nil) and (V.Desc <> nil) and (V.Desc.Kind in [tyPointer, tyPChar]) then
+    begin
+      { a pointer stepped by bytes: a typed pointer's step arrives scaled.
+        With no step given it is one byte, which is right only for a pointer
+        to bytes or to nothing in particular. }
+      if ACall.Args.Count = 2 then
+        Step := LowerInt(TASTExpr(ACall.Args.Items[1]), 'step')
+      else
+      begin
+        if ACall.IsPointerStepScaled or ((V.Desc.Kind = tyPointer) and
+           (TPointerTypeDesc(V.Desc).BaseType <> nil) and
+           (TPointerTypeDesc(V.Desc).BaseType.ByteSize() <> 1)) then
+          Unsupported('Inc or Dec of a typed pointer with no step');
+        Step := B.Imm(1, mtI64);
+      end;
+      if Step.IsReg then
+        Step := B.R(B.Convert(moBitcast, mtPtr, Step), mtPtr)
+      else
+        Step := B.Imm(Step.Value, mtPtr);
+      Old := ReadVar(V);
+      if AIsInc then Op := moAdd else Op := moSub;
+      WriteVar(V, B.R(B.Binary(Op, mtPtr, Old, Step), mtPtr), False, 'Inc or Dec');
+      Exit;
+    end;
+  end;
+  if (ACall.Args.Count < 1) or (ACall.Args.Count > 2) or
+     (not (TASTExpr(ACall.Args.Items[0]) is TIdentExpr)) or ACall.IsPointerStepScaled then
+    Unsupported('Inc or Dec of something that is not a variable');
+  V := FindVar(TIdentExpr(ACall.Args.Items[0]).Name);
+  if (V = nil) or TIdentExpr(ACall.Args.Items[0]).IsGlobal or
+     TIdentExpr(ACall.Args.Items[0]).IsImplicitSelf or (KindOf(V.Desc) <> vkInt) then
+    Unsupported('Inc or Dec of something that is not an integer local');
+  if ACall.Args.Count = 2 then
+    Step := LowerInt(TASTExpr(ACall.Args.Items[1]), 'step')
+  else
+    Step := B.Imm(1, mtI64);
+  Old := ReadVar(V);
+  if AIsInc then Op := moAdd else Op := moSub;
+  WriteVar(V, B.R(B.Binary(Op, mtI64, Old, Step), mtI64), False, 'Inc or Dec');
+end;
+
+{ for V := A to B.  Both bounds are evaluated once and the end is kept at
+  the counter's type.  One guard skips an empty range; after the body the
+  counter is compared with the end before it is stepped, so it cannot wrap
+  past the end of its type, and leaving that way still steps it once. }
+procedure TLowerStmt.LowerFor(AStmt: TForStmt);
+var
+  V: TLocal;
+  Limit, C: Int;
+  Body, Next, Advance, Last, Done: string;
+  Op: TMirOp;
+  Cond: TMirCond;
+begin
+  V := FindVar(AStmt.VarName);
+  if AStmt.IsGlobal or (V = nil) or V.ByRef or (KindOf(V.Desc) <> vkInt) then
+    Unsupported('for loop over ' + AStmt.VarName);
+  WriteVar(V, LowerInt(AStmt.StartExpr, 'for loop bound'), False, 'for loop');
+  Limit := B.Copy(mtI64, Narrow(LowerInt(AStmt.EndExpr, 'for loop bound'), V.Desc));
+  EndFullExpression();
+  Body := NewLabel('body');
+  Next := NewLabel('next');
+  Advance := NewLabel('step');
+  Last := NewLabel('last');
+  Done := NewLabel('done');
+  if AStmt.IsDownTo then
+  begin
+    Op := moSub;
+    if IsUnsignedType(V.Desc) then Cond := mcUGe else Cond := mcSGe;
+  end
+  else
+  begin
+    Op := moAdd;
+    if IsUnsignedType(V.Desc) then Cond := mcULe else Cond := mcSLe;
+  end;
+  C := B.Compare(moICmp, Cond, ReadVar(V), B.R(Limit, mtI64));
+  Branch(B.R(C, mtI8), Body, Done);
+  StartBlock(Body);
+  FBreakTo.Add(Done);
+  FContinueTo.Add(Next);
+  NoteLoop();
+  LowerStmt(AStmt.Body);
+  FBreakTo.Delete(FBreakTo.Count - 1);
+  FContinueTo.Delete(FContinueTo.Count - 1);
+  Jump(Next);
+  StartBlock(Next);
+  C := B.Compare(moICmp, mcEq, ReadVar(V), B.R(Limit, mtI64));
+  Branch(B.R(C, mtI8), Last, Advance);
+  StartBlock(Advance);
+  WriteVar(V, B.R(B.Binary(Op, mtI64, ReadVar(V), B.Imm(1, mtI64)), mtI64), False, 'for loop');
+  Jump(Body);
+  StartBlock(Last);
+  WriteVar(V, B.R(B.Binary(Op, mtI64, ReadVar(V), B.Imm(1, mtI64)), mtI64), False, 'for loop');
+  Jump(Done);
+  StartBlock(Done);
+end;
+
+{ case over an ordinal: the branches are tried in order, each label compared
+  with the low 32 bits of the selector, a range as a signed interval. }
+procedure TLowerStmt.LowerCaseStmt(AStmt: TCaseStmt);
+var
+  Sel, Lo, Hi: TMirOperand;
+  Labels: TStringList;
+  Branch1: TCaseBranch;
+  Value: TASTExpr;
+  I, J, C, Sel32: Int;
+  ElseL, Done, Next, Mid: string;
+begin
+  if AStmt.IsStringCase then
+    Unsupported('case over a string');
+  Sel := LowerInt(AStmt.Selector, 'case selector');
+  EndFullExpression();
+  if Sel.IsReg then
+    Sel32 := B.Convert(moTrunc, mtI32, Sel)
+  else
+    Sel32 := B.Copy(mtI32, Low32(Sel));
+  ElseL := NewLabel('caseelse');
+  Done := NewLabel('caseend');
+  Labels := TStringList.Create();
+  try
+    for I := 0 to AStmt.Branches.Count - 1 do
+      Labels.Add(NewLabel('case'));
+    for I := 0 to AStmt.Branches.Count - 1 do
+    begin
+      Branch1 := TCaseBranch(AStmt.Branches.Items[I]);
+      for J := 0 to Branch1.Values.Count - 1 do
+      begin
+        Value := TASTExpr(Branch1.Values.Items[J]);
+        Next := NewLabel('casenext');
+        if Value is TSetRangeExpr then
+        begin
+          Lo := Low32(LowerInt(TSetRangeExpr(Value).LowExpr, 'case label'));
+          C := B.Compare(moICmp, mcSLt, B.R(Sel32, mtI32), Lo);
+          Mid := NewLabel('caselow');
+          Branch(B.R(C, mtI8), Next, Mid);
+          StartBlock(Mid);
+          Hi := Low32(LowerInt(TSetRangeExpr(Value).HighExpr, 'case label'));
+          C := B.Compare(moICmp, mcSGt, B.R(Sel32, mtI32), Hi);
+          Branch(B.R(C, mtI8), Next, Labels.Strings[I]);
+        end
+        else
+        begin
+          Lo := Low32(LowerInt(Value, 'case label'));
+          C := B.Compare(moICmp, mcEq, B.R(Sel32, mtI32), Lo);
+          Branch(B.R(C, mtI8), Labels.Strings[I], Next);
+        end;
+        StartBlock(Next);
+      end;
+    end;
+    Jump(ElseL);
+    for I := 0 to AStmt.Branches.Count - 1 do
+    begin
+      StartBlock(Labels.Strings[I]);
+      LowerStmt(TCaseBranch(AStmt.Branches.Items[I]).Stmt);
+      Jump(Done);
+    end;
+    StartBlock(ElseL);
+    LowerStmt(AStmt.ElseStmt);
+    Jump(Done);
+    StartBlock(Done);
+  finally
+    Labels.Free();
+  end;
+end;
+
+procedure TLowerStmt.NoteLoop;
+begin
+  SetLength(FLoopTry, FBreakTo.Count);
+  FLoopTry[FBreakTo.Count - 1] := FTries.Count;
+end;
+
+procedure TLowerStmt.PopExcFrame;
+begin
+  B.CallList('_PopExcFrame', mtVoid, FNoArgs);
+end;
+
+{ A jump out of the try statements deeper than ADepth: each frame comes
+  off, the innermost first, and a finally block runs as it does at its own
+  try statement, with only the statements around that one open. }
+procedure TLowerStmt.LeaveTries(ADepth: Int);
+var
+  Saved: TObjectList;
+  Ctx: TTryCtx;
+  I: Int;
+begin
+  if FTries.Count <= ADepth then
+    Exit;
+  Saved := TObjectList.Create(False);
+  try
+    while FTries.Count > ADepth do
+    begin
+      Ctx := TTryCtx(FTries.Items[FTries.Count - 1]);
+      Saved.Add(Ctx);
+      FTries.Delete(FTries.Count - 1);
+      PopExcFrame();
+      if Ctx.FinallyBody <> nil then
+        LowerFinally(Ctx.FinallyBody);
+    end;
+    for I := Saved.Count - 1 downto 0 do
+      FTries.Add(Saved.Items[I]);
+  finally
+    Saved.Free();
+  end;
+end;
+
+{ One copy of a finally block.  A jump that would leave it is refused: on
+  the exception path it drops the exception in flight. }
+procedure TLowerStmt.LowerFinally(ABody: TCompoundStmt);
+var
+  SavedLoops: Int;
+begin
+  SavedLoops := FFinallyLoops;
+  FFinallyLoops := FBreakTo.Count;
+  Inc(FInFinally);
+  LowerStmts(ABody.Stmts);
+  Dec(FInFinally);
+  FFinallyLoops := SavedLoops;
+  if not FOpen then
+    StartBlock(NewLabel('dead'));
+end;
+
+{ The temporaries taken from entry AFirst of the log up to ALast were used
+  inside a try body.  Where an exception comes back to this frame, one of
+  them may still hold the reference of the evaluation the exception cut
+  short.  A slot taken more than once in the body is released once; one
+  that is free holds nil, and releasing it does nothing. }
+procedure TLowerStmt.ReleaseTempsSince(AFirst, ALast: Int);
+var
+  N, M: Int;
+  Seen: Boolean;
+begin
+  for N := ALast - 1 downto AFirst do
+  begin
+    Seen := False;
+    for M := N + 1 to ALast - 1 do
+      if FTmpLog.Strings[M] = FTmpLog.Strings[N] then
+        Seen := True;
+    if not Seen then
+      ReleaseTemp(FTmpLog.Strings[N], FTmpLogKinds[N]);
+  end;
+end;
+
+{ Opens a try and its body's block.  Returns the length of the log of
+  temporaries so far; AHandler is the label an exception enters.  The
+  exception frame it took is in FLastExcSlot, for the caller to hand back
+  when the whole statement is lowered. }
+function TLowerStmt.BeginTry(AFinally: TCompoundStmt; out AHandler: string): Int;
+var
+  Slot, Body: string;
+  Ctx: TTryCtx;
+begin
+  if FFreeExc.Count > 0 then
+  begin
+    Slot := FFreeExc.Strings[FFreeExc.Count - 1];
+    FFreeExc.Delete(FFreeExc.Count - 1);
+  end
+  else
+  begin
+    Inc(FExcSlots);
+    Slot := 'exc' + IntToStr(FExcSlots);
+    B.AddSlot(Slot, 512, 16);
+  end;
+  FLastExcSlot := Slot;
+  Body := NewLabel('try');
+  AHandler := NewLabel('caught');
+  if not FOpen then
+    StartBlock(NewLabel('dead'));
+  B.TryBegin(Slot, Body, AHandler);
+  FOpen := False;
+  StartBlock(Body);
+  Ctx := TTryCtx.Create();
+  Ctx.FinallyBody := AFinally;
+  FTryPool.Add(Ctx);
+  FTries.Add(Ctx);
+  Result := FTmpLog.Count;
+end;
+
+procedure TLowerStmt.LowerTryFinally(AStmt: TTryFinallyStmt);
+var
+  Caught, Done, Exc: string;
+  First, Last, E: Int;
+begin
+  Done := NewLabel('endtry');
+  First := BeginTry(AStmt.FinallyBody, Caught);
+  Exc := FLastExcSlot;
+  LowerStmts(AStmt.TryBody.Stmts);
+  FTries.Delete(FTries.Count - 1);
+  Last := FTmpLog.Count;
+  if not FOpen then
+    StartBlock(NewLabel('dead'));
+  PopExcFrame();
+  LowerFinally(AStmt.FinallyBody);
+  Jump(Done);
+  { the exception path: the block runs, then the exception goes on }
+  StartBlock(Caught);
+  ReleaseTempsSince(First, Last);
+  E := B.CallList('_CurrentException', mtPtr, FNoArgs);
+  PopExcFrame();
+  LowerFinally(AStmt.FinallyBody);
+  B.Call('_Reraise', mtVoid, [B.R(E, mtPtr)]);
+  Jump(Done);
+  StartBlock(Done);
+  FFreeExc.Add(Exc);
+end;
+
+procedure TLowerStmt.LowerTryExcept(AStmt: TTryExceptStmt);
+var
+  Caught, Done, Match, Next, Exc: string;
+  First, Last, E, I, T: Int;
+  H: TExceptHandlerClause;
+  V: TLocal;
+  Addr: TMirOperand;
+begin
+  Done := NewLabel('endtry');
+  First := BeginTry(nil, Caught);
+  Exc := FLastExcSlot;
+  LowerStmts(AStmt.TryBody.Stmts);
+  FTries.Delete(FTries.Count - 1);
+  Last := FTmpLog.Count;
+  if not FOpen then
+    StartBlock(NewLabel('dead'));
+  PopExcFrame();
+  Jump(Done);
+  StartBlock(Caught);
+  ReleaseTempsSince(First, Last);
+  E := B.CallList('_CurrentException', mtPtr, FNoArgs);
+  PopExcFrame();
+  if AStmt.Handlers.Count = 0 then
+  begin
+    { a plain catch-all: the body runs, then the exception is dropped }
+    if AStmt.ExceptBody = nil then
+      Unsupported('try/except with no handler');
+    FHandlerVars.Add('');
+    LowerStmts(AStmt.ExceptBody.Stmts);
+    FHandlerVars.Delete(FHandlerVars.Count - 1);
+    B.Release(akClass, B.R(E, mtPtr));
+    Jump(Done);
+    StartBlock(Done);
+    Exit;
+  end;
+  for I := 0 to AStmt.Handlers.Count - 1 do
+  begin
+    H := TExceptHandlerClause(AStmt.Handlers.Items[I]);
+    if H.ResolvedType = nil then
+      Unsupported('handler for an unresolved type ' + H.TypeName);
+    Match := NewLabel('on');
+    Next := NewLabel('noton');
+    Branch(B.R(B.Call('_IsInstance', mtI8,
+      [B.R(E, mtPtr), TypeInfoOf(H.ResolvedType)]), mtI8), Match, Next);
+    StartBlock(Match);
+    if H.VarName <> '' then
+    begin
+      { the reference in flight moves into the handler's variable, a local
+        of the routine; what an earlier handler left there goes first }
+      V := FindVar(H.VarName);
+      if (V = nil) or (V.Slot = '') or V.ByRef or (V.Desc = nil) or (V.Desc.Kind <> tyClass) then
+        Unsupported('handler variable ' + H.VarName + ' that is not a class local');
+      Addr := B.R(B.SlotAddr(V.Slot), mtPtr);
+      T := B.Load(mtPtr, Addr);
+      B.Release(akClass, B.R(T, mtPtr));
+      B.Store(mtPtr, B.R(E, mtPtr), Dup(Addr));
+    end;
+    FHandlerVars.Add(H.VarName);
+    LowerStmts(H.Body.Stmts);
+    FHandlerVars.Delete(FHandlerVars.Count - 1);
+    if H.VarName = '' then
+      B.Release(akClass, B.R(E, mtPtr));
+    Jump(Done);
+    StartBlock(Next);
+  end;
+  if AStmt.ElseBody <> nil then
+  begin
+    FHandlerVars.Add('');
+    LowerStmts(AStmt.ElseBody.Stmts);
+    FHandlerVars.Delete(FHandlerVars.Count - 1);
+    B.Release(akClass, B.R(E, mtPtr));
+  end
+  else
+    B.Call('_Reraise', mtVoid, [B.R(E, mtPtr)]);
+  Jump(Done);
+  StartBlock(Done);
+  FFreeExc.Add(Exc);
+end;
+
+{ Obj.Free() releases the reference a variable or a field of Self holds,
+  then clears it. }
+procedure TLowerStmt.LowerFree(AStmt: TMethodCallStmt);
+var
+  V: TLocal;
+  Addr: TMirOperand;
+  T: Int;
+  Field: TFieldInfo;
+begin
+  if AStmt.IsGlobal or (AStmt.Args.Count <> 0) then
+    Unsupported('Free of something that is not a local or a field of Self');
+  if (AStmt.ObjExpr <> nil) and (not AStmt.IsImplicitSelf) and IsFieldPlace(AStmt.ObjExpr) then
+  begin
+    { a field of some object: the same release and clear, at its address }
+    Addr := FieldPlace(AStmt.ObjExpr, 'Free', Field);
+    if Field.IsWeak or (Field.TypeDesc = nil) or (Field.TypeDesc.Kind <> tyClass) then
+      Unsupported('Free of a field that does not hold a class instance');
+  end
+  else if AStmt.IsImplicitSelf then
+  begin
+    if (AStmt.ImplicitBaseInfo = nil) or AStmt.ImplicitBaseInfo.IsWeak or
+       AStmt.ImplicitBaseInfo.IsUnretained or (AStmt.ImplicitBaseInfo.TypeDesc = nil) or
+       (AStmt.ImplicitBaseInfo.TypeDesc.Kind <> tyClass) then
+      Unsupported('Free of a field that does not own a class instance');
+    Addr := FieldAddr(SelfValue(), AStmt.ImplicitBaseInfo);
+  end
+  else
+  begin
+    V := nil;
+    if AStmt.ObjExpr = nil then
+      V := FindVar(AStmt.ObjectName);
+    if (V = nil) or (V.Desc = nil) or (V.Desc.Kind <> tyClass) or
+       ((V.Slot = '') and not V.ByRef) then
+      Unsupported('Free of something that is not a local or a field of Self');
+    if V.Slot <> '' then
+      Addr := B.R(B.SlotAddr(V.Slot), mtPtr)
+    else
+      Addr := B.R(V.Reg, mtPtr);    { a var parameter: the caller's variable }
+  end;
+  T := B.Load(mtPtr, Addr);
+  B.Release(akClass, B.R(T, mtPtr));
+  B.Store(mtPtr, B.Imm(0, mtPtr), Dup(Addr));
+end;
+
+{ raise E: the exception in flight owns one reference - the one a call or a
+  constructor hands over, or one taken on a borrowed value.  _Raise does
+  not return; what follows it is never reached. }
+procedure TLowerStmt.LowerRaise(AStmt: TRaiseStmt);
+var
+  E: TMirOperand;
+  V: TLocal;
+  Cur: Int;
+  Fetch, Send: string;
+begin
+  if AStmt.Expr = nil then
+  begin
+    { raise; sends on the exception being handled.  The handler's variable
+      owns it, so the reference moves back out of the variable; one the
+      body set to nil falls back to the runtime's current exception. }
+    V := nil;
+    if (FHandlerVars.Count > 0) and (FHandlerVars.Strings[FHandlerVars.Count - 1] <> '') then
+    begin
+      V := FindVar(FHandlerVars.Strings[FHandlerVars.Count - 1]);
+      if (V = nil) or (V.Slot = '') then
+        Unsupported('raise in a handler whose variable is not a local');
+    end;
+    if V = nil then
+      Cur := B.CallList('_CurrentException', mtPtr, FNoArgs)
+    else
+    begin
+      Cur := B.Copy(mtPtr, SlotValue(V.Slot));
+      Fetch := NewLabel('rrcur');
+      Send := NewLabel('rrsend');
+      Branch(B.R(B.Compare(moICmp, mcNe, B.R(Cur, mtPtr), B.Imm(0, mtPtr)), mtI8), Send, Fetch);
+      StartBlock(Fetch);
+      B.CopyTo(Cur, mtPtr, B.R(B.CallList('_CurrentException', mtPtr, FNoArgs), mtPtr));
+      Jump(Send);
+      StartBlock(Send);
+      B.Store(mtPtr, B.Imm(0, mtPtr), B.R(B.SlotAddr(V.Slot), mtPtr));
+    end;
+    B.Call('_Reraise', mtVoid, [B.R(Cur, mtPtr)]);
+    Exit;
+  end;
+  if (AStmt.Expr.ResolvedType = nil) or (AStmt.Expr.ResolvedType.Kind <> tyClass) then
+    Unsupported('raise of something that is not a class instance');
+  E := LowerExpr(AStmt.Expr);
+  if FStmtHeld.Count > 0 then
+    Unsupported('raise of a value read through a temporary');
+  if not FOwned then
+    B.Retain(akClass, E);
+  B.Call('_Raise', mtVoid, [Dup(E)]);
+end;
+
+procedure TLowerStmt.LowerStmts(AStmts: TObjectList);
+var
+  I: Int;
+begin
+  for I := 0 to AStmts.Count - 1 do
+    LowerStmt(TASTStmt(AStmts.Items[I]));
+end;
+
+procedure TLowerStmt.LowerStmt(AStmt: TASTStmt);
+var
+  ThenL, ElseL, Join, Head, Body, Done: string;
+  Cond, Addr: TMirOperand;
+  Call: TProcCall;
+  MS: TMethodCallStmt;
+  Base: TFieldInfo;
+begin
+  if AStmt = nil then
+    Exit;
+  if not FOpen then
+    StartBlock(NewLabel('dead'));
+  if (FEnv <> nil) and FEnv.WantLines and (AStmt.Line > 0) and
+     not (AStmt is TCompoundStmt) then
+    B.Line(AStmt.Line);
+  if AStmt is TCompoundStmt then
+    LowerStmts(TCompoundStmt(AStmt).Stmts)
+  else if AStmt is TAssignment then
+    LowerAssignment(TAssignment(AStmt))
+  else if AStmt is TIfStmt then
+  begin
+    Cond := LowerCondition(TIfStmt(AStmt).Condition);
+    EndFullExpression();
+    ThenL := NewLabel('then');
+    Join := NewLabel('endif');
+    ElseL := Join;
+    if TIfStmt(AStmt).ElseStmt <> nil then
+      ElseL := NewLabel('else');
+    Branch(Cond, ThenL, ElseL);
+    StartBlock(ThenL);
+    LowerStmt(TIfStmt(AStmt).ThenStmt);
+    Jump(Join);
+    if TIfStmt(AStmt).ElseStmt <> nil then
+    begin
+      StartBlock(ElseL);
+      LowerStmt(TIfStmt(AStmt).ElseStmt);
+      Jump(Join);
+    end;
+    StartBlock(Join);
+  end
+  else if AStmt is TWhileStmt then
+  begin
+    Head := NewLabel('while');
+    Body := NewLabel('body');
+    Done := NewLabel('done');
+    Jump(Head);
+    StartBlock(Head);
+    Cond := LowerCondition(TWhileStmt(AStmt).Condition);
+    EndFullExpression();
+    Branch(Cond, Body, Done);
+    StartBlock(Body);
+    FBreakTo.Add(Done);
+    FContinueTo.Add(Head);
+    NoteLoop();
+    LowerStmt(TWhileStmt(AStmt).Body);
+    FBreakTo.Delete(FBreakTo.Count - 1);
+    FContinueTo.Delete(FContinueTo.Count - 1);
+    Jump(Head);
+    StartBlock(Done);
+  end
+  else if AStmt is TRepeatStmt then
+  begin
+    Body := NewLabel('repeat');
+    Head := NewLabel('until');
+    Done := NewLabel('done');
+    Jump(Body);
+    StartBlock(Body);
+    FBreakTo.Add(Done);
+    FContinueTo.Add(Head);
+    NoteLoop();
+    LowerStmt(TRepeatStmt(AStmt).Body);
+    FBreakTo.Delete(FBreakTo.Count - 1);
+    FContinueTo.Delete(FContinueTo.Count - 1);
+    Jump(Head);
+    StartBlock(Head);
+    Cond := LowerCondition(TRepeatStmt(AStmt).Condition);
+    EndFullExpression();
+    Branch(Cond, Done, Body);
+    StartBlock(Done);
+  end
+  else if AStmt is TForStmt then
+    LowerFor(TForStmt(AStmt))
+  else if AStmt is TCaseStmt then
+    LowerCaseStmt(TCaseStmt(AStmt))
+  else if AStmt is TExitStmt then
+  begin
+    if TExitStmt(AStmt).ResultAssign <> nil then
+      LowerStmt(TExitStmt(AStmt).ResultAssign)
+    else if TExitStmt(AStmt).Value <> nil then
+      Unsupported('Exit with a value the analyser did not lower');
+    if FInFinally > 0 then
+      Unsupported('Exit inside a finally block');
+    LeaveTries(0);
+    Jump('exit');
+  end
+  else if AStmt is TBreakStmt then
+  begin
+    if FBreakTo.Count = 0 then
+      Unsupported('Break outside a loop');
+    if (FInFinally > 0) and (FBreakTo.Count <= FFinallyLoops) then
+      Unsupported('Break out of a finally block');
+    LeaveTries(FLoopTry[FBreakTo.Count - 1]);
+    Jump(FBreakTo.Strings[FBreakTo.Count - 1]);
+  end
+  else if AStmt is TContinueStmt then
+  begin
+    if FContinueTo.Count = 0 then
+      Unsupported('Continue outside a loop');
+    if (FInFinally > 0) and (FBreakTo.Count <= FFinallyLoops) then
+      Unsupported('Continue out of a finally block');
+    LeaveTries(FLoopTry[FBreakTo.Count - 1]);
+    Jump(FContinueTo.Strings[FContinueTo.Count - 1]);
+  end
+  else if AStmt is TProcCall then
+  begin
+    Call := TProcCall(AStmt);
+    if (Call.LoweredCall <> nil) or Call.IsIndirectCall or Call.IsProcFieldCall then
+      Unsupported('indirect call ' + Call.Name);
+    if (Call.ResolvedDecl = nil) and (not Call.ResolvesToUserRoutine) and
+       SameText(Call.Name, 'Inc') then
+      LowerIncDec(Call, True)
+    else if (Call.ResolvedDecl = nil) and (not Call.ResolvesToUserRoutine) and
+            SameText(Call.Name, 'Dec') then
+      LowerIncDec(Call, False)
+    else if (Call.ResolvedDecl = nil) and (not Call.ResolvesToUserRoutine) and
+            SameText(Call.Name, 'SetLength') then
+      LowerSetLength(Call)
+    else if IsBuiltinCall(Call, 'WriteLn') then
+      LowerWrite(Call, True)
+    else if IsBuiltinCall(Call, 'Write') then
+      LowerWrite(Call, False)
+    else if Call.IsImplicitSelfMethod and (Call.ResolvedDecl <> nil) then
+      DiscardResult(LowerCall(TMethodDecl(Call.ResolvedDecl), Call.Args, Call.Name,
+        SelfValue(), TMethodDecl(Call.ResolvedDecl).VTableSlot >= 0),
+        TMethodDecl(Call.ResolvedDecl))
+    else
+    begin
+      Cond := LowerCall(TMethodDecl(Call.ResolvedDecl), Call.Args, Call.Name);
+      DiscardResult(Cond, TMethodDecl(Call.ResolvedDecl));
+    end;
+  end
+  else if AStmt is TFieldAssignment then
+    LowerFieldAssignment(TFieldAssignment(AStmt))
+  else if AStmt is TMethodCallStmt then
+  begin
+    MS := TMethodCallStmt(AStmt);
+    if MS.IsConstructorCall then Unsupported('constructor call');
+    if MS.IsGlobal then Unsupported('member of a global variable');
+    if (MS.LoweredCall <> nil) or MS.IsBuiltinToString or MS.IsMetaclassDispatch or
+       MS.IsProcFieldCall then
+      Unsupported('method call ' + MS.Name + ' of a kind not covered');
+    if MS.IsStaticCall then
+    begin
+      if (MS.ResolvedMethod = nil) or (not TMethodDecl(MS.ResolvedMethod).IsStatic) then
+        Unsupported('class-level member');
+      DiscardResult(LowerCall(TMethodDecl(MS.ResolvedMethod), MS.Args, MS.Name),
+        TMethodDecl(MS.ResolvedMethod));
+    end
+    else if (MS.ResolvedMethod = nil) and SameText(MS.Name, 'Free') then
+      LowerFree(MS)
+    else
+    begin
+      Base := nil;
+      if MS.IsImplicitSelf then
+        Base := MS.ImplicitBaseInfo;
+      Cond := LowerMemberCall(MS.ObjectName, MS.ObjExpr, Base, TMethodDecl(MS.ResolvedMethod),
+        MS.Args, MS.Name);
+      DiscardResult(Cond, TMethodDecl(MS.ResolvedMethod));
+    end;
+  end
+  else if AStmt is TStaticSubscriptAssign then
+    StoreElement(nil, TStaticSubscriptAssign(AStmt))
+  else if AStmt is TPointerWriteStmt then
+  begin
+    { P^ := V: the value, then the pointer, stored at the pointed type's
+      width.  Nothing counted and no whole record is written this way. }
+    if (TPointerWriteStmt(AStmt).BaseTy = nil) or IsManaged(TPointerWriteStmt(AStmt).BaseTy) or
+       (TPointerWriteStmt(AStmt).BaseTy.Kind = tyRecord) then
+      Unsupported('write through a pointer to something that is not a plain value');
+    Cond := LowerExpr(TPointerWriteStmt(AStmt).ValExpr);
+    if FOwned then
+      Unsupported('write of a call''s result through a pointer');
+    Addr := LowerExpr(TPointerWriteStmt(AStmt).PtrExpr);
+    if FOwned or (Addr.Typ <> mtPtr) then
+      Unsupported('write through something that is not a pointer');
+    StoreAt(Addr, TPointerWriteStmt(AStmt).BaseTy, Cond, False, False, 'write through a pointer');
+  end
+  else if AStmt is TRaiseStmt then
+    LowerRaise(TRaiseStmt(AStmt))
+  else if AStmt is TTryFinallyStmt then
+    LowerTryFinally(TTryFinallyStmt(AStmt))
+  else if AStmt is TTryExceptStmt then
+    LowerTryExcept(TTryExceptStmt(AStmt))
+  else if (AStmt is TInheritedCallStmt) and (TInheritedCallStmt(AStmt).ResolvedMethod = nil) then
+  begin
+    { inherited on a method TObject has no body for does nothing }
+  end
+  else if AStmt is TInheritedCallStmt then
+  begin
+    Cond := LowerCall(TMethodDecl(TInheritedCallStmt(AStmt).ResolvedMethod),
+      TInheritedCallStmt(AStmt).Args, TInheritedCallStmt(AStmt).Name, SelfValue());
+    DiscardResult(Cond, TMethodDecl(TInheritedCallStmt(AStmt).ResolvedMethod));
+  end
+  else
+    Unsupported('statement ' + AStmt.ClassName);
+  { a simple statement is done: a compound one has let go already }
+  if FStmtHeld.Count > 0 then
+    EndFullExpression();
+end;
+
+end.

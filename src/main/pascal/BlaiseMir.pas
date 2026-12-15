@@ -23,7 +23,7 @@ uses
   blaise.codegen.native.driver,
   uUnitLoader, uUnitInterface, uUnitInterfaceIO, uSemanticExport,
   uConfig, uToolchain, uDebugOPDF, uDebugFacts,
-  mir.splice, mir.unwind, mir.instr, mir.print, mir.verify, mir.lower, mir.emit.x86_64;
+  mir.splice, mir.unwind, mir.instr, mir.print, mir.verify, mir.lower.base, mir.lower, mir.emit.x86_64;
 
 procedure Fail(const AMsg: string);
 begin
