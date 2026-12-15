@@ -473,7 +473,7 @@ begin
       Any := True;
       if (S.Size <> 8) or (S.Align <> 8) then
         Err('managed slot $' + S.Name + ' must be 8 bytes, aligned to 8');
-      if (S.ArcKind <> akString) and (S.ArcKind <> akClass) then
+      if not (S.ArcKind in [akString, akClass, akDynArray]) then
         Err('managed slot $' + S.Name + ' of a kind that is not supported');
     end;
   end;

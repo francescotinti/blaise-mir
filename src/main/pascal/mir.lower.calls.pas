@@ -155,6 +155,8 @@ begin
      ((V.Desc.Kind = tyRecord) and ((V.Desc <> AParam.ResolvedType) or
       (AParam.IsOutParam and not IsPlainRecord(V.Desc)))) then
     Unsupported('argument passed by reference to ' + AName + ' as another type');
+  if V.IsConst then
+    Unsupported('argument passed by reference to ' + AName + ' from a const parameter');
   if V.ByRef then
     Result := B.R(V.Reg, mtPtr)
   else if V.Slot <> '' then

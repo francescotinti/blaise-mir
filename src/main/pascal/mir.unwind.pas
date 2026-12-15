@@ -34,6 +34,7 @@ const
   UNW_MAGIC_TEXT = '827807042';     { 'BUW1' }
   UNW_SHAPE_STRING = 1;
   UNW_SHAPE_CLASS = 2;
+  UNW_SHAPE_DYNARRAY = 4;
 
 type
   EUnwindTable = class(Exception);

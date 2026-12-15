@@ -39,6 +39,9 @@ unit mir.lower;
       the runtime's path and file routines over one string;
     * arrays that are fields, dynamic or static: elements read and written
       with upstream's range checks, Length, High and Low, SetLength;
+    * dynamic arrays as values, counted like strings: locals, parameters,
+      results, whole assignment; tables of constants, read;
+    * SetLength of a local string; P[I] on a PChar, read and written;
     * pointers: arithmetic in bytes (the semantic pass scales a typed
       pointer's step), P^ read and written for a plain pointed type, casts
       between pointer types, Inc and Dec, OrdAt;
@@ -192,6 +195,17 @@ begin
           V.Reg := J;
           V.ByRef := True;
         end;
+      end
+      else if (V.Slot = '') and (not V.ByRef) and (V.Desc <> nil) and (V.Desc.Kind = tyDynArray) then
+      begin
+        { a const array is borrowed; it gets a place in the frame only so
+          that its elements are reached the way every array's are }
+        B.AddSlot('c.' + FVarNames.Strings[I], 8, 8);
+        J := B.SlotAddr('c.' + FVarNames.Strings[I]);
+        B.Store(mtPtr, B.R(V.Reg, mtPtr), B.R(J, mtPtr));
+        V.Reg := J;
+        V.ByRef := True;
+        V.IsConst := True;
       end
       else if V.Slot <> '' then
       begin
