@@ -412,19 +412,22 @@ Le percentuali della sezione 11 contano le routine **generate** dall'IR, non que
 | Verifica | Routine dell'IR eseguite |
 |---|---|
 | Auto-ricompilazione (`check.sh --self`) | 1337 (48%) |
-| Più la suite di test di upstream costruita attraverso l'IR | 2405 (87%) |
-| Mai eseguite da nessuna verifica | 359 (13%) |
+| Più la suite di test del compilatore costruita attraverso l'IR | 2406 (87%) |
+| Mai eseguite da nessuna verifica | 358 (13%) |
 
 Quindi con la sola auto-ricompilazione **metà delle routine generate non era mai stata fatta girare**.
 
-**Il rimedio: la suite di upstream.** Upstream ha 235 unità di test (6359 test) che collegano le unità del compilatore. `tests/suite.sh` costruisce il loro `TestRunner` due volte, con upstream e attraverso l'IR, li esegue nello stesso ambiente e pretende lo stesso resoconto, test per test. Oggi è identico. Costa circa cinque minuti, quindi è uno script a parte da `check.sh`.
+**Il rimedio: le suite di upstream.** Upstream ha 235 unità di test del compilatore (6359 test) che collegano le unità del compilatore, e 99 della libreria standard (1210 test). `tests/suite.sh` costruisce i due programmi di test due volte, con upstream e attraverso l'IR, li esegue nella disposizione di cartelle che si aspettano (ricostruita con collegamenti in una cartella temporanea, senza scrivere nel submodule) e pretende lo stesso resoconto, test per test. Oggi sono identici: la suite della libreria passa tutta (1210 test, 12 ignorati), quella del compilatore ha un solo fallimento, uguale nelle due costruzioni (uno script che qui non trova un comando). Costa circa quindici minuti, quindi è uno script a parte da `check.sh`.
+
+Nei test del compilatore che compilano ed eseguono programmi, il compilatore usato è a sua volta quello costruito attraverso l'IR.
 
 **I limiti di questa prova, detti chiaramente.**
 
-- Qui 435 test falliscono e 165 danno errore *in entrambe le costruzioni*, per l'ambiente (cercano file e strumenti che in questa disposizione non trovano). Falliscono allo stesso modo, ma un test che si ferma presto esercita meno codice.
 - "Eseguita" non vuol dire "verificata in ogni ramo": conta l'ingresso nella routine.
-- Le 359 mai eseguite: 150 tra driver, linker e debug, 72 della libreria standard, 50 del front-end, 33 del backend x86-64, 26 di arm64, 13 Mach-O, 11 del runtime, 4 Windows. Un errore lì resterebbe invisibile.
-- La suite è stata misurata per la prima volta dopo tutti gli incrementi della tappa 3: non ha trovato differenze, ma fino a oggi quella metà del codice era stata pubblicata senza mai girare.
+- Le 358 mai eseguite: 150 tra driver, linker e debug, 72 della libreria standard, 50 del front-end, 33 del backend x86-64, 25 di arm64, 13 Mach-O, 11 del runtime, 4 Windows. Buona parte è codice della libreria collegato ma che il compilatore non chiama mai (per esempio le classi di `Streams`); la suite della libreria standard ne esercita una parte in un altro programma, ma il conteggio qui sopra riguarda solo il binario del compilatore.
+- La misura conta le routine eseguite nel processo dei test, non nei compilatori figli che i test lanciano.
+- Le suite sono state fatte girare per la prima volta dopo tutti gli incrementi della tappa 3: non hanno trovato differenze, ma fino a quel momento metà del codice generato non era mai girato in una verifica.
+- La suite della libreria costruita attraverso l'IR impiega 58 secondi contro 39: il codice dell'IR oggi è più lento (ogni registro vive in memoria). È materia della tappa 5.
 
 **Da qui in avanti** `suite.sh` va lanciato insieme a `check.sh --self` a ogni incremento, e il numero da riferire accanto alla copertura è quello delle routine eseguite, non solo generate.
 
