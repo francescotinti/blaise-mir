@@ -42,6 +42,8 @@ unit mir.lower;
     * pointers: arithmetic in bytes (the semantic pass scales a typed
       pointer's step), P^ read and written for a plain pointed type, casts
       between pointer types, Inc and Dec, OrdAt;
+    * Write and WriteLn of strings, Booleans and integers; static methods
+      and static variables of a class; ClassName;
     * module-level variables whose label is certain: read, written, stepped
       with Inc and Dec, passed by reference, and their fields;
     * constructor calls, Free on a local or a field of Self, raise;
@@ -130,9 +132,10 @@ type
   TLowering = class
   private
     FDecl: TMethodDecl;
-    FAppendReach: TStringList;
-    FRecvRecord: Boolean;      { LowerReceiver gave the address of a global record }    { locals something besides their slot can
+    FAppendReach: TStringList;    { locals something besides their slot can
                                     reach, by upstream's rule }
+    FRecvRecord: Boolean;         { LowerReceiver gave the address of a global
+                                    record }
     FFunc: TMirFunction;
     B: TMirBuilder;
     FVarNames: TStringList;       { lower-case; index parallels FVars }
@@ -240,6 +243,7 @@ type
     function ElemAddr(AStorage: TMirOperand; AArr: TTypeDesc; AIdx: TMirOperand): TMirOperand;
     procedure StoreElement(AField: TFieldAssignment; ASub: TStaticSubscriptAssign);
     procedure LowerSetLength(ACall: TProcCall);
+    procedure LowerWrite(ACall: TProcCall; ANewline: Boolean);
     function IsFieldPlace(AExpr: TASTExpr): Boolean;
     function IsGlobalPlace(AExpr: TASTExpr): Boolean;
     function FieldPlace(AExpr: TASTExpr; const AWhat: string; out AField: TFieldInfo; AIndexed: Boolean = False): TMirOperand;
@@ -453,7 +457,7 @@ var
   P: TMethodParam;
 begin
   if (ADecl.OwnerTypeName <> '') and
-     (ADecl.IsRecordMethod or ADecl.IsStatic or ADecl.IsOperator) then
+     (ADecl.IsRecordMethod or ADecl.IsOperator) then
     Unsupported('record or static method ' + ADecl.OwnerTypeName + '.' + ADecl.Name);
   if (ADecl.TypeParams <> nil) or (ADecl.OwnerTypeParams <> nil) then
     Unsupported('generic routine ' + ADecl.Name);
@@ -914,6 +918,30 @@ begin
       AExpr.IsArrayAccess or (AExpr.LoweredSubscript <> nil)) then
     Unsupported('indexed member that is not a property with a getter');
   if AExpr.IsInterfaceCall then Unsupported('interface call');
+  if AExpr.IsClassVarRead and (AExpr.ClassVarEmitName <> '') and (AExpr.ResolvedType <> nil) and
+     (FEnv <> nil) and FEnv.HasSymbol(AExpr.ClassVarEmitName) then
+    { a static variable is a global under the label the semantic pass gave }
+    Exit(LoadAt(B.R(B.SymAddr(AExpr.ClassVarEmitName), mtPtr), AExpr.ResolvedType,
+      'static variable'));
+  if AExpr.IsClassNameAccess and (AExpr.ResolvedType <> nil) and
+     (AExpr.ResolvedType.Kind = tyString) and (not AExpr.IsGlobal) then
+  begin
+    { Obj.ClassName: the object's vtable, its type information, and the
+      name kept 16 bytes in: an immortal string }
+    Base := nil;
+    if AExpr.IsImplicitSelf then
+      Base := AExpr.ImplicitBaseInfo;
+    Recv := LowerReceiver(AExpr.RecordName, AExpr.Base, Base, RecvType);
+    if (RecvType <> nil) and (RecvType.Kind <> tyClass) then
+      Unsupported('ClassName of something that is not an object');
+    if FOwned then
+      HoldForStatement(Recv, RecvType);
+    Recv := B.R(B.Load(mtPtr, Recv), mtPtr);
+    Recv := B.R(B.Load(mtPtr, Recv), mtPtr);
+    Result := B.R(B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, Recv, B.Imm(16, mtPtr)), mtPtr)), mtPtr);
+    FCallOwned := False;
+    Exit;
+  end;
   if AExpr.IsClassNameAccess or AExpr.IsClassTypeAccess or AExpr.IsClassVarRead or
      AExpr.IsStaticPropGet then
     Unsupported('class-level member');
@@ -980,6 +1008,15 @@ begin
   if AStmt.SetterCall <> nil then
   begin
     LowerStmt(AStmt.SetterCall);
+    Exit;
+  end;
+  if AStmt.IsClassVarWrite and (AStmt.ClassVarEmitName <> '') and (AStmt.ClassVarLhsType <> nil) and
+     (FEnv <> nil) and FEnv.HasSymbol(AStmt.ClassVarEmitName) then
+  begin
+    Value := LowerExpr(AStmt.Expr);
+    Owned := FOwned;
+    StoreAt(B.R(B.SymAddr(AStmt.ClassVarEmitName), mtPtr), AStmt.ClassVarLhsType, Value, Owned,
+      False, 'assignment to a static variable');
     Exit;
   end;
   if AStmt.IsElemWrite and (AStmt.PropIndexExpr <> nil) and (AStmt.PropWriteInfo = nil) then
@@ -1092,7 +1129,7 @@ begin
   if ADecl = nil then
     Unsupported('call to built-in or unresolved routine ' + AName);
   CheckSignature(ADecl, True);
-  if (ADecl.OwnerTypeName <> '') <> (ASelf <> nil) then
+  if ((ADecl.OwnerTypeName <> '') and (not ADecl.IsStatic)) <> (ASelf <> nil) then
     Unsupported('call to ' + AName + ' with or without a receiver, against its declaration');
   if AArgs.Count <> ADecl.Params.Count then
     Unsupported('call to ' + AName + ' relying on default arguments');
@@ -2112,11 +2149,18 @@ begin
     MC := TMethodCallExpr(AExpr);
     if MC.IsMetaclassDispatch then Unsupported('call through a metaclass');
     if MC.IsGlobal then Unsupported('member of a global variable');
-    if MC.IsStaticCall then Unsupported('class-level member');
     if (MC.LoweredCall <> nil) or MC.IsBuiltinToString or
        MC.IsBuiltinInheritsFrom or MC.IsProcFieldCall then
       Unsupported('method call ' + MC.Name + ' of a kind not covered');
-    if MC.IsConstructorCall then
+    if MC.IsStaticCall then
+    begin
+      { TypeName.Method(): a routine with no receiver }
+      if (MC.ResolvedMethod = nil) or MC.IsConstructorCall or
+         (not TMethodDecl(MC.ResolvedMethod).IsStatic) then
+        Unsupported('class-level member');
+      Result := LowerCall(TMethodDecl(MC.ResolvedMethod), MC.Args, MC.Name);
+    end
+    else if MC.IsConstructorCall then
       Result := LowerConstruct(MC.ResolvedClassType, TMethodDecl(MC.ResolvedMethod), MC.Args,
         MC.Name)
     else
@@ -2459,6 +2503,71 @@ begin
     New := B.Call('_DynArraySetLengthM', mtPtr, [P, N, B.Imm(Elem.RawSize(), mtI64),
       B.R(B.SymAddr(Hook), mtPtr)]);
   B.Store(mtPtr, B.R(New, mtPtr), Dup(Storage));
+end;
+
+{ Write and WriteLn: one runtime call for each argument, chosen by its type
+  as upstream chooses it, to standard output or, after a leading StdErr, to
+  standard error.  A string made for the occasion is released once written. }
+procedure TLowering.LowerWrite(ACall: TProcCall; ANewline: Boolean);
+var
+  I, First: Int;
+  Fd: Int64;
+  Arg: TASTExpr;
+  V: TMirOperand;
+  Owned: Boolean;
+  K: TTypeKind;
+begin
+  First := 0;
+  Fd := 1;
+  if (ACall.Args.Count > 0) and (ACall.Args.Items[0] is TIdentExpr) and
+     SameText(TIdentExpr(ACall.Args.Items[0]).Name, 'StdErr') then
+  begin
+    First := 1;
+    Fd := 2;
+  end;
+  for I := First to ACall.Args.Count - 1 do
+  begin
+    Arg := TASTExpr(ACall.Args.Items[I]);
+    if Arg.ResolvedType = nil then
+      Unsupported('Write of a value with no type');
+    K := Arg.ResolvedType.Kind;
+    if K = tyString then
+    begin
+      V := LowerExpr(Arg);
+      Owned := FOwned;
+      if V.Typ <> mtPtr then
+        Unsupported('Write of a string that is not one');
+      B.Call('_SysWriteStr', mtVoid, [B.Imm(Fd, mtI64), V]);
+      if Owned then
+        B.Release(akString, Dup(V));
+    end
+    else if K = tyBoolean then
+    begin
+      V := LowerExpr(Arg);
+      if V.Typ <> mtI8 then
+        Unsupported('Write of a Boolean that is not one');
+      if V.IsReg then
+        V := B.R(B.Convert(moZExt, mtI64, V), mtI64)
+      else
+        V := B.Imm(V.Value, mtI64);
+      B.Call('_SysWriteBool', mtVoid, [B.Imm(Fd, mtI64), V]);
+    end
+    else if KindOf(Arg.ResolvedType) = vkInt then
+    begin
+      V := LowerInt(Arg, 'Write');
+      if K in [tyUInt64, tyUInt32, tyWord] then
+        B.Call('_SysWriteUInt64', mtVoid, [B.Imm(Fd, mtI64), V])
+      else if K = tyInt64 then
+        B.Call('_SysWriteInt64', mtVoid, [B.Imm(Fd, mtI64), V])
+      else
+        { the runtime reads the low 32 bits }
+        B.Call('_SysWriteInt', mtVoid, [B.Imm(Fd, mtI64), V]);
+    end
+    else
+      Unsupported('Write of a value of type ' + Arg.ResolvedType.Name);
+  end;
+  if ANewline then
+    B.Call('_SysWriteNewline', mtVoid, [B.Imm(Fd, mtI64)]);
 end;
 
 function TLowering.IsGlobalPlace(AExpr: TASTExpr): Boolean;
@@ -3138,6 +3247,10 @@ begin
     else if (Call.ResolvedDecl = nil) and (not Call.ResolvesToUserRoutine) and
             SameText(Call.Name, 'SetLength') then
       LowerSetLength(Call)
+    else if IsBuiltinCall(Call, 'WriteLn') then
+      LowerWrite(Call, True)
+    else if IsBuiltinCall(Call, 'Write') then
+      LowerWrite(Call, False)
     else if Call.IsImplicitSelfMethod and (Call.ResolvedDecl <> nil) then
       DiscardResult(LowerCall(TMethodDecl(Call.ResolvedDecl), Call.Args, Call.Name,
         SelfValue(), TMethodDecl(Call.ResolvedDecl).VTableSlot >= 0),
@@ -3155,11 +3268,17 @@ begin
     MS := TMethodCallStmt(AStmt);
     if MS.IsConstructorCall then Unsupported('constructor call');
     if MS.IsGlobal then Unsupported('member of a global variable');
-    if MS.IsStaticCall then Unsupported('class-level member');
     if (MS.LoweredCall <> nil) or MS.IsBuiltinToString or MS.IsMetaclassDispatch or
        MS.IsProcFieldCall then
       Unsupported('method call ' + MS.Name + ' of a kind not covered');
-    if (MS.ResolvedMethod = nil) and SameText(MS.Name, 'Free') then
+    if MS.IsStaticCall then
+    begin
+      if (MS.ResolvedMethod = nil) or (not TMethodDecl(MS.ResolvedMethod).IsStatic) then
+        Unsupported('class-level member');
+      DiscardResult(LowerCall(TMethodDecl(MS.ResolvedMethod), MS.Args, MS.Name),
+        TMethodDecl(MS.ResolvedMethod));
+    end
+    else if (MS.ResolvedMethod = nil) and SameText(MS.Name, 'Free') then
       LowerFree(MS)
     else
     begin
@@ -3237,7 +3356,8 @@ begin
   FFunc := TMirFunction.Create(MirRoutineSymbol(FDecl), Ret);
   try
     B := TMirBuilder.Create(FFunc);
-    if FDecl.OwnerTypeName <> '' then
+    { a static method has no receiver }
+    if (FDecl.OwnerTypeName <> '') and (not FDecl.IsStatic) then
       FSelfReg := B.AddParam(mtPtr);    { borrowed: the caller keeps it alive }
     for I := 0 to FDecl.Params.Count - 1 do
     begin
