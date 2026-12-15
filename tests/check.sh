@@ -99,6 +99,12 @@ cmp tries.up.out tries.mir.out
 ./formats.mir > formats.mir.out
 cmp formats.up.out formats.mir.out
 echo "ok  ir: Format gives the same output"
+"$UP" --source records.pas --no-incremental --output records.up
+"$MIR" --source records.pas --output records.mir --mir
+./records.up > records.up.out
+./records.mir > records.mir.out
+cmp records.up.out records.mir.out
+echo "ok  ir: plain records (locals, parameters, fields, copies) give the same output"
 "$UP" --source places.pas --no-incremental --output places.up
 "$MIR" --source places.pas --output places.mir --mir
 ./places.up > places.up.out

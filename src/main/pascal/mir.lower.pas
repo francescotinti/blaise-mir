@@ -30,6 +30,9 @@ unit mir.lower;
       the runtime's string routines, Format over integers, Booleans and
       strings, S[I], casts between class references and pointers, is;
     * X in [a set literal];
+    * records with nothing reference-counted in them, as locals, parameters
+      (by value, const, var, out) and fields, with their fields read and
+      written and whole records copied (not as results);
     * constructor calls, Free on a local or a field of Self, raise;
     * arguments passed by reference from locals and parameters;
     * direct calls passing arguments by value; method calls, dispatched
@@ -216,6 +219,7 @@ type
     function LowerFuncCall(ACall: TFuncCallExpr): TMirOperand;
     function LowerBuiltin(ACall: TFuncCallExpr; out AFresh: Boolean): TMirOperand;
     function LowerFormat(ACall: TFuncCallExpr): TMirOperand;
+    function PlaceHolds(AType: TTypeDesc; AIsClassAccess: Boolean): Boolean;
     function IsFieldPlace(AExpr: TASTExpr): Boolean;
     function FieldPlace(AExpr: TASTExpr; const AWhat: string; out AField: TFieldInfo): TMirOperand;
     function LowerSubscript(AExpr: TStringSubscriptExpr): TMirOperand;
@@ -261,6 +265,14 @@ begin
     tyPointer, tyNil, tyClass, tyString:
       Result := vkPtr;
   end;
+end;
+
+{ A record with nothing in it the runtime counts references to: copying it
+  is copying its bytes. }
+function IsPlainRecord(AType: TTypeDesc): Boolean;
+begin
+  Result := (AType <> nil) and (AType.Kind = tyRecord) and
+    not ArcTypeHasManagedContent(AType);
 end;
 
 { A value the frame owns a reference to once it is stored. }
@@ -393,6 +405,9 @@ end;
 function TLowering.ValueType(AType: TTypeDesc; const AWhat: string): TMirType;
 begin
   Result := mtVoid;
+  { a record is handled through its address }
+  if IsPlainRecord(AType) then
+    Exit(mtPtr);
   case KindOf(AType) of
     vkInt:  Result := mtI64;
     vkBool: Result := mtI8;
@@ -441,7 +456,11 @@ begin
       OwnedType(P.ResolvedType, 'parameter ' + P.ParamName);
   end;
   if ADecl.ResolvedReturnType <> nil then
+  begin
+    if ADecl.ResolvedReturnType.Kind = tyRecord then
+      Unsupported('result of record type ' + ADecl.ResolvedReturnType.Name);
     OwnedType(ADecl.ResolvedReturnType, 'result');
+  end;
 end;
 
 function TLowering.NewLabel(const ABase: string): string;
@@ -565,6 +584,8 @@ var
   V: Int;
 begin
   ValueType(AType, AWhat);
+  if IsPlainRecord(AType) then
+    Exit(AAddr);      { the record's value is where it is }
   Stored := StorageType(AType);
   V := B.Load(Stored, AAddr);
   if (KindOf(AType) <> vkInt) or (Stored = mtI64) then
@@ -585,6 +606,12 @@ begin
   if AValue.Typ <> Want then
     Unsupported(AWhat + ' with a conversion from ' + MirTypeName(AValue.Typ) +
       ' to ' + MirTypeName(Want));
+  if IsPlainRecord(AType) then
+  begin
+    { AValue is the address of the record to copy }
+    B.Call('memcpy', mtVoid, [AAddr, AValue, B.Imm(AType.RawSize(), mtI64)]);
+    Exit;
+  end;
   if IsManaged(AType) and (not AUnretained) then
   begin
     StoreManaged(AAddr, ArcKindOf(AType), AValue, AOwned);
@@ -717,6 +744,17 @@ end;
 { The object a member is reached through: an expression, a field of Self, or
   a variable by name.  AType is nil for Self, which is a class instance.
   FOwned tells whether the routine owns the reference. }
+{ Whether a receiver of type AType (nil for Self) is something a field can
+  be offset from: an object when the access is a class access, else a plain
+  record. }
+function TLowering.PlaceHolds(AType: TTypeDesc; AIsClassAccess: Boolean): Boolean;
+begin
+  if (AType = nil) or (AType.Kind = tyClass) then
+    Result := AIsClassAccess
+  else
+    Result := (not AIsClassAccess) and IsPlainRecord(AType);
+end;
+
 function TLowering.LowerReceiver(const AName: string; AExpr: TASTExpr;
   AImplicitBase: TFieldInfo; out AType: TTypeDesc): TMirOperand;
 var
@@ -783,7 +821,6 @@ begin
     Exit(LowerConstruct(AExpr.ResolvedType, TMethodDecl(AExpr.ResolvedMethod), FNoArgs,
       AExpr.FieldName));
   if AExpr.IsGlobal then Unsupported('member of a global variable');
-  if AExpr.IsVarParam then Unsupported('member of a var parameter');
   if (AExpr.PropIndexExpr <> nil) and
      ((AExpr.PropRead = nil) or (AExpr.PropReadDecl = nil) or AExpr.IsCharAccess or
       AExpr.IsArrayAccess or (AExpr.LoweredSubscript <> nil)) then
@@ -825,13 +862,17 @@ begin
   if AExpr.PropRead <> nil then
     Exit(LowerMemberCall(AExpr.RecordName, AExpr.Base, Base,
       TMethodDecl(AExpr.PropReadDecl), FNoArgs, AExpr.FieldName));
-  if (AExpr.FieldInfo = nil) or (not AExpr.IsClassAccess) then
-    Unsupported('field ' + AExpr.FieldName + ' of a value that is not a class instance');
+  if AExpr.FieldInfo = nil then
+    Unsupported('member ' + AExpr.FieldName + ' that is not a field');
+  if AExpr.IsGlobal or AExpr.IsCharAccess or AExpr.IsArrayAccess or
+     (AExpr.PropIndexExpr <> nil) or (AExpr.LoweredSubscript <> nil) then
+    Unsupported('field ' + AExpr.FieldName + ' reached in a way not covered');
   if AExpr.FieldInfo.IsWeak then
     Unsupported('weak field ' + AExpr.FieldName);
   Recv := LowerReceiver(AExpr.RecordName, AExpr.Base, Base, RecvType);
-  if (RecvType <> nil) and (RecvType.Kind <> tyClass) then
-    Unsupported('field of a value of type ' + RecvType.Name);
+  { an object and a record are both an address the field is offset from }
+  if not PlaceHolds(RecvType, AExpr.IsClassAccess) then
+    Unsupported('field ' + AExpr.FieldName + ' of a value that is not a class instance or a plain record');
   if FOwned then
     HoldForStatement(Recv, RecvType);
   Result := LoadAt(FieldAddr(Recv, AExpr.FieldInfo), AExpr.FieldInfo.TypeDesc, 'field');
@@ -853,8 +894,7 @@ begin
     Exit;
   end;
   if (AStmt.PropIndexExpr <> nil) or AStmt.IsElemWrite or AStmt.IsClassVarWrite or
-     AStmt.IsGlobal or AStmt.IsVarParam or (not AStmt.IsClassAccess) or
-     (AStmt.FieldInfo = nil) then
+     AStmt.IsGlobal or (AStmt.FieldInfo = nil) then
     Unsupported('assignment to member ' + AStmt.FieldName + ' of a kind not covered');
   if AStmt.FieldInfo.IsWeak then
     Unsupported('weak field ' + AStmt.FieldName);
@@ -864,8 +904,8 @@ begin
   if AStmt.IsImplicitSelf then
     Base := AStmt.ImplicitBaseInfo;
   Recv := LowerReceiver(AStmt.RecordName, AStmt.ObjExpr, Base, RecvType);
-  if (RecvType <> nil) and (RecvType.Kind <> tyClass) then
-    Unsupported('field of a value of type ' + RecvType.Name);
+  if not PlaceHolds(RecvType, AStmt.IsClassAccess) then
+    Unsupported('assignment to member ' + AStmt.FieldName + ' of a value that is not a class instance or a plain record');
   if FOwned then
     HoldForStatement(Recv, RecvType);
   StoreAt(FieldAddr(Recv, AStmt.FieldInfo), AStmt.FieldInfo.TypeDesc, Value, Owned,
@@ -893,8 +933,16 @@ begin
   begin
     Result := FieldPlace(AExpr, 'argument passed by reference to ' + AName, Field);
     if (Field.TypeDesc = nil) or (AParam.ResolvedType = nil) or
-       (Field.TypeDesc.Kind <> AParam.ResolvedType.Kind) or (KindOf(Field.TypeDesc) = vkNone) or
-       (ByteSizeOf(Field.TypeDesc) <> ByteSizeOf(AParam.ResolvedType)) then
+       (Field.TypeDesc.Kind <> AParam.ResolvedType.Kind) then
+      Unsupported('argument passed by reference to ' + AName + ' as another type');
+    if Field.TypeDesc.Kind = tyRecord then
+    begin
+      { a record goes by its address whatever the mode }
+      if (Field.TypeDesc <> AParam.ResolvedType) or not IsPlainRecord(Field.TypeDesc) then
+        Unsupported('argument passed by reference to ' + AName + ' as another type');
+    end
+    else if (KindOf(Field.TypeDesc) = vkNone) or
+            (ByteSizeOf(Field.TypeDesc) <> ByteSizeOf(AParam.ResolvedType)) then
       Unsupported('argument passed by reference to ' + AName + ' as another type');
     Exit;
   end;
@@ -907,7 +955,8 @@ begin
     Unsupported('argument passed by reference to ' + AName + ' that is not a local');
   if (V.Desc = nil) or (AParam.ResolvedType = nil) or
      (V.Desc.Kind <> AParam.ResolvedType.Kind) or
-     (ByteSizeOf(V.Desc) <> ByteSizeOf(AParam.ResolvedType)) then
+     (ByteSizeOf(V.Desc) <> ByteSizeOf(AParam.ResolvedType)) or
+     ((V.Desc.Kind = tyRecord) and (V.Desc <> AParam.ResolvedType)) then
     Unsupported('argument passed by reference to ' + AName + ' as another type');
   if V.ByRef then
     Result := B.R(V.Reg, mtPtr)
@@ -1094,6 +1143,8 @@ begin
   end;
   if L.Typ <> R.Typ then
     Unsupported('comparison of operands of different kinds');
+  if ((LT <> nil) and (LT.Kind = tyRecord)) or ((RT <> nil) and (RT.Kind = tyRecord)) then
+    Unsupported('comparison of records');
   if (LT = nil) or (RT = nil) then
     Unsupported('comparison of untyped operands');
   if (LT.Kind = tyString) or (RT.Kind = tyString) then
@@ -1945,7 +1996,7 @@ begin
   end;
   FA := TFieldAccessExpr(AExpr);
   if FA.IsConstant or FA.IsMethodCall or (FA.PropRead <> nil) or (FA.PropIndexExpr <> nil) or
-     (FA.FieldInfo = nil) or (not FA.IsClassAccess) then
+     (FA.FieldInfo = nil) or FA.IsGlobal or (FA.LoweredSubscript <> nil) then
     Unsupported(AWhat + ' of a member that is not a field of a class instance');
   AField := FA.FieldInfo;
   if AField.IsWeak or AField.IsUnretained then
@@ -1954,7 +2005,7 @@ begin
   if FA.IsImplicitSelf then
     Base := FA.ImplicitBaseInfo;
   Recv := LowerReceiver(FA.RecordName, FA.Base, Base, RecvType);
-  if (RecvType <> nil) and (RecvType.Kind <> tyClass) then
+  if not PlaceHolds(RecvType, FA.IsClassAccess) then
     Unsupported('field of a value of type ' + RecvType.Name);
   if FOwned then
     Unsupported(AWhat + ' of a field of a call''s result');
@@ -2673,7 +2724,22 @@ begin
     for I := 0 to Params - 1 do
     begin
       V := TLocal(FVars.Items[I]);
-      if V.Slot <> '' then
+      if IsPlainRecord(V.Desc) then
+      begin
+        { a record arrives as an address.  By value or const, the routine
+          works on a copy of its own, as upstream's does; var and out work
+          on the caller's. }
+        if not V.ByRef then
+        begin
+          B.AddSlot('r.' + FVarNames.Strings[I], ((V.Desc.RawSize() + 7) div 8) * 8, 8);
+          J := B.SlotAddr('r.' + FVarNames.Strings[I]);
+          B.Call('memcpy', mtVoid, [B.R(J, mtPtr), B.R(V.Reg, mtPtr),
+            B.Imm(V.Desc.RawSize(), mtI64)]);
+          V.Reg := J;
+          V.ByRef := True;
+        end;
+      end
+      else if V.Slot <> '' then
       begin
         { a by-value reference is the routine's own from here on }
         B.Retain(ArcKindOf(V.Desc), B.R(V.Reg, mtPtr));
@@ -2686,7 +2752,17 @@ begin
     for I := Params to FVars.Count - 1 do
     begin
       V := TLocal(FVars.Items[I]);
-      if V.Slot = '' then
+      if IsPlainRecord(V.Desc) then
+      begin
+        { a record local is a block of the frame, zero when the routine
+          starts, reached through its address }
+        B.AddSlot('r.' + FVarNames.Strings[I], ((V.Desc.RawSize() + 7) div 8) * 8, 8);
+        V.Reg := B.SlotAddr('r.' + FVarNames.Strings[I]);
+        V.ByRef := True;
+        B.Call('memset', mtVoid, [B.R(V.Reg, mtPtr), B.Imm(0, mtI64),
+          B.Imm(V.Desc.RawSize(), mtI64)]);
+      end
+      else if V.Slot = '' then
       begin
         T := ValueType(V.Desc, 'local');
         V.Reg := B.Copy(T, B.Imm(0, T));
