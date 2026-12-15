@@ -137,7 +137,7 @@ begin
 end;
 
 var
-  MirEnabled, EmitMir, MirReport: Boolean;
+  MirEnabled, EmitMir, MirReport, MirSymbols: Boolean;
   MirOnly: string;
   MirFrom, MirUpTo, MirSeen: Int;   { --mir-range: the routines, counted in
                                       the order met, the IR may take }
@@ -294,6 +294,8 @@ begin
     Inc(MirDone);
     if MirReport then
       WriteLn(StdErr, 'mir   ', Shown);
+    if MirSymbols then
+      WriteLn(StdErr, 'sym   ', MirRoutineSymbol(ADecl));
   end
   else
   begin
@@ -350,6 +352,7 @@ begin
   MirEnabled := False;
   EmitMir := False;
   MirReport := False;
+  MirSymbols := False;
   MirOnly := '';
   MirDebugLines := nil;
   MirFrom := 0;
@@ -415,6 +418,12 @@ begin
     begin
       MirEnabled := True;
       MirReport := True;
+    end
+    else if Arg = '--mir-symbols' then
+    begin
+      { the label of every routine the IR wrote, for tools that watch them }
+      MirEnabled := True;
+      MirSymbols := True;
     end
     else if Arg = '--debug-opdf' then
     begin
