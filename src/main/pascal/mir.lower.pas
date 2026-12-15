@@ -14,7 +14,7 @@ unit mir.lower;
 
     * standalone routines and the methods of classes, constructors and
       destructors included (not nested, generic, static or record methods),
-      with up to six parameters, Self counted;
+      with any number of parameters;
     * values of the integer types of every width, enumerations, Boolean,
       unmanaged pointers, class references and strings, as parameters (by
       value, const, var or out), locals and results;
@@ -209,6 +209,8 @@ type
     function LowerFuncCall(ACall: TFuncCallExpr): TMirOperand;
     function LowerBuiltin(ACall: TFuncCallExpr; out AFresh: Boolean): TMirOperand;
     function LowerFormat(ACall: TFuncCallExpr): TMirOperand;
+    function LowerSubscript(AExpr: TStringSubscriptExpr): TMirOperand;
+    function LowerIn(AExpr: TBinaryExpr): TMirOperand;
     function StringOperand(AExpr: TASTExpr): TMirOperand;
     function FreshString(AReg: Int): TMirOperand;
     function LowerConcat(AExpr: TBinaryExpr): TMirOperand;
@@ -411,9 +413,6 @@ begin
   if (ADecl.EnclosingDecl <> nil) or ADecl.IsAnonThunk or
      ((ADecl.CapturedVars <> nil) and (ADecl.CapturedVars.Count > 0)) then
     Unsupported('nested routine or closure ' + ADecl.Name);
-  if (ADecl.Params.Count > 6) or
-     ((ADecl.Params.Count = 6) and (ADecl.OwnerTypeName <> '')) then
-    Unsupported('more than six parameters in ' + ADecl.Name);
   for I := 0 to ADecl.Params.Count - 1 do
   begin
     P := TMethodParam(ADecl.Params.Items[I]);
@@ -1305,6 +1304,130 @@ begin
   Result := FreshString(Result.Reg);
 end;
 
+{ S[I]: the byte at I, as an integer.  The index is checked against the
+  length the string keeps before its bytes; nil is the empty string, so
+  every index fails on it.  Left to right, except that a string free of
+  calls is read after an index that may run code and could reassign it.  A
+  string the expression owns lives to the end of the statement, and so does
+  a borrowed one while the index runs code. }
+function TLowering.LowerSubscript(AExpr: TStringSubscriptExpr): TMirOperand;
+var
+  S, Idx: TMirOperand;
+  Len, Ch: Int;
+  Fail, Check, Ok: string;
+begin
+  if (AExpr.StrExpr.ResolvedType = nil) or (AExpr.StrExpr.ResolvedType.Kind <> tyString) or
+     (AExpr.IndexExpr = nil) then
+    Unsupported('subscript of something that is not a string');
+  if ExprMayCall(AExpr.IndexExpr) and not ExprMayCall(AExpr.StrExpr) then
+  begin
+    Idx := LowerInt(AExpr.IndexExpr, 'string index');
+    S := LowerExpr(AExpr.StrExpr);
+    if FOwned or (S.Typ <> mtPtr) then
+      Unsupported('subscript of an owned string free of calls');
+  end
+  else
+  begin
+    S := LowerExpr(AExpr.StrExpr);
+    if S.Typ <> mtPtr then
+      Unsupported('subscript of something that is not a string');
+    if FOwned then
+      HoldForStatement(S, AExpr.StrExpr.ResolvedType)
+    else if ExprMayCall(AExpr.IndexExpr) then
+    begin
+      B.Retain(akString, Dup(S));
+      HoldForStatement(S, AExpr.StrExpr.ResolvedType);
+    end;
+    Idx := LowerInt(AExpr.IndexExpr, 'string index');
+  end;
+  Fail := NewLabel('rngfail');
+  Check := NewLabel('rngcheck');
+  Ok := NewLabel('rngok');
+  Branch(B.R(B.Compare(moICmp, mcNe, Dup(S), B.Imm(0, mtPtr)), mtI8), Check, Fail);
+  StartBlock(Check);
+  Len := B.Load(mtI64, B.R(B.Binary(moSub, mtPtr, Dup(S), B.Imm(8, mtPtr)), mtPtr));
+  Branch(B.R(B.Compare(moICmp, mcULt, Dup(Idx), B.R(Len, mtI64)), mtI8), Ok, Fail);
+  StartBlock(Fail);
+  B.CallList('_Raise_RangeError', mtVoid, FNoArgs);
+  Jump(Ok);
+  StartBlock(Ok);
+  Ch := B.Load(mtI8, B.R(B.Binary(moAdd, mtPtr, Dup(S),
+    B.R(B.Convert(moBitcast, mtPtr, Dup(Idx)), mtPtr)), mtPtr));
+  Result := B.R(B.Convert(moZExt, mtI64, B.R(Ch, mtI8)), mtI64);
+end;
+
+{ X in [A, B, C] with members known when compiling: the set is a mask and
+  the test one of its bits.  An ordinal past the set's width, or negative,
+  is not a member. }
+function TLowering.LowerIn(AExpr: TBinaryExpr): TMirOperand;
+var
+  Lit: TArrayLiteralExpr;
+  SetType: TSetTypeDesc;
+  Mask: Int64;
+  I, Res, Bit: Int;
+  E: TASTExpr;
+  L, M: TMirOperand;
+  Inside, Done, Slot: string;
+begin
+  if (AExpr.Right.ResolvedType = nil) or (AExpr.Right.ResolvedType.Kind <> tySet) then
+    Unsupported('in over something that is not a set');
+  SetType := TSetTypeDesc(AExpr.Right.ResolvedType);
+  if not (AExpr.Right is TArrayLiteralExpr) then
+    Unsupported('in over a set that is not a literal');
+  Lit := TArrayLiteralExpr(AExpr.Right);
+  if SetType.IsJumbo() then
+  begin
+    { more than 64 members: a bitmap in the frame, filled member by member
+      and asked through the runtime }
+    L := LowerInt(AExpr.Left, 'in');
+    Inc(FFormats);
+    Slot := 'set' + IntToStr(FFormats);
+    B.AddSlot(Slot, ((SetType.RawSize() + 7) div 8) * 8, 8);
+    B.Call('memset', mtVoid, [B.R(B.SlotAddr(Slot), mtPtr), B.Imm(0, mtI64),
+      B.Imm(SetType.RawSize(), mtI64)]);
+    for I := 0 to Lit.Elements.Count - 1 do
+    begin
+      M := LowerInt(TASTExpr(Lit.Elements.Items[I]), 'set member');
+      B.Call('_SetInclude', mtVoid, [B.R(B.SlotAddr(Slot), mtPtr), M]);
+    end;
+    Inside := NewLabel('inset');
+    Done := NewLabel('insetdone');
+    Res := B.Copy(mtI8, B.Imm(0, mtI8));
+    Branch(B.R(B.Compare(moICmp, mcULt, Dup(L), B.Imm(SetType.BitCount, mtI64)), mtI8),
+      Inside, Done);
+    StartBlock(Inside);
+    B.CopyTo(Res, mtI8, B.R(B.Call('_SetIn', mtI8,
+      [B.R(B.SlotAddr(Slot), mtPtr), Dup(L)]), mtI8));
+    Jump(Done);
+    StartBlock(Done);
+    Result := B.R(Res, mtI8);
+    Exit;
+  end;
+  Mask := 0;
+  for I := 0 to Lit.Elements.Count - 1 do
+  begin
+    E := TASTExpr(Lit.Elements.Items[I]);
+    if E is TIntLiteral then
+      Mask := Mask or (Int64(1) shl TIntLiteral(E).Value)
+    else if (E is TIdentExpr) and TIdentExpr(E).IsConstant then
+      Mask := Mask or (Int64(1) shl TIdentExpr(E).ConstValue)
+    else
+      Unsupported('set literal with a member computed at run time');
+  end;
+  L := LowerInt(AExpr.Left, 'in');
+  Inside := NewLabel('inset');
+  Done := NewLabel('insetdone');
+  Res := B.Copy(mtI8, B.Imm(0, mtI8));
+  Branch(B.R(B.Compare(moICmp, mcULt, L, B.Imm(SetType.BitCount, mtI64)), mtI8), Inside, Done);
+  StartBlock(Inside);
+  Bit := B.Binary(moAnd, mtI64,
+    B.R(B.Binary(moLShr, mtI64, B.Imm(Mask, mtI64), Dup(L)), mtI64), B.Imm(1, mtI64));
+  B.CopyTo(Res, mtI8, B.R(B.Compare(moICmp, mcNe, B.R(Bit, mtI64), B.Imm(0, mtI64)), mtI8));
+  Jump(Done);
+  StartBlock(Done);
+  Result := B.R(Res, mtI8);
+end;
+
 { Format(F, [A, B]): the runtime reads a block of (tag, value) pairs, tag 0
   for an integer and 1 for a string.  The block is a slot of the frame; a
   string element or a format string the expression owns is held until the
@@ -1657,6 +1780,10 @@ begin
     Owned := True;
     Fresh := True;
   end
+  else if (AExpr is TBinaryExpr) and (TBinaryExpr(AExpr).Op = boIn) then
+    Result := LowerIn(TBinaryExpr(AExpr))
+  else if AExpr is TStringSubscriptExpr then
+    Result := LowerSubscript(TStringSubscriptExpr(AExpr))
   else if AExpr is TBinaryExpr then
     Result := LowerBinary(TBinaryExpr(AExpr))
   else if AExpr is TNotExpr then
