@@ -60,6 +60,7 @@ type
     procedure Release(AKind: TMirArcKind; AValue: TMirOperand);
     procedure BoundsCheck(AIndex, ALength: TMirOperand);
     procedure Br(const ATarget: string);
+    procedure TryBegin(const ASlot, ABody, AHandler: string);
     procedure CondBr(ACond: TMirOperand; const ATarget, AElse: string);
     procedure Ret(ATyp: TMirType; AValue: TMirOperand);
     procedure RetVoid;
@@ -322,6 +323,16 @@ var
 begin
   I := Emit(moBr, mtVoid, False);
   I.Target := ATarget;
+end;
+
+procedure TMirBuilder.TryBegin(const ASlot, ABody, AHandler: string);
+var
+  I: TMirInstr;
+begin
+  I := Emit(moTry, mtVoid, False);
+  I.Sym := ASlot;
+  I.Target := ABody;
+  I.ElseTarget := AHandler;
 end;
 
 procedure TMirBuilder.CondBr(ACond: TMirOperand; const ATarget, AElse: string);

@@ -45,6 +45,9 @@ type
     procedure TestManagedSlotRoundTrips;
     procedure TestManagedSlotMustHoldOneReference;
     procedure TestFunctionWithManagedSlotsReturnsFromItsLastBlock;
+    procedure TestTryRoundTrips;
+    procedure TestTryNeedsAnExceptionFrameSlot;
+    procedure TestRegisterAssignedInATryBodyIsNotAssignedInItsHandler;
   end;
 
 implementation
@@ -489,6 +492,75 @@ begin
   AssertFalse('a plain slot is not', M.Func(0).FindSlot('buf').Managed);
   AssertEquals('', Errors(SRC));
   M.Free();
+end;
+
+procedure TMirIrTests.TestTryRoundTrips;
+const
+  SRC = '''
+    func @Guard(%0: i64): i64 {
+      slot $exc1 512 16
+    entry:
+      %1 = copy i64 0
+      try $exc1, try2, caught3
+    try2:
+      call void @Work(i64 %0)
+      call void @_PopExcFrame()
+      %1 = copy i64 3
+      br endtry1
+    caught3:
+      %2 = call ptr @_CurrentException()
+      call void @_PopExcFrame()
+      %1 = copy i64 3
+      call void @_Reraise(ptr %2)
+      br endtry1
+    endtry1:
+      br exit
+    exit:
+      ret i64 %1
+    }
+    ''';
+var
+  M: TMirModule;
+begin
+  M := ParseMirModule(SRC);
+  AssertEquals(Norm(SRC), Norm(MirModuleText(M)));
+  AssertEquals('', Errors(SRC));
+  M.Free();
+end;
+
+procedure TMirIrTests.TestTryNeedsAnExceptionFrameSlot;
+begin
+  AssertRejects('func @F, block entry: try needs an unmanaged slot of 512 bytes aligned to 16, not $b', '''
+    func @F(): void {
+      slot $b 64 8
+    entry:
+      try $b, body, caught
+    body:
+      call void @_PopExcFrame()
+      br done
+    caught:
+      br done
+    done:
+      ret void
+    }
+    ''');
+end;
+
+procedure TMirIrTests.TestRegisterAssignedInATryBodyIsNotAssignedInItsHandler;
+begin
+  AssertRejects('func @F, block caught: register %0 may be used before it is assigned', '''
+    func @F(): i64 {
+      slot $b 512 16
+    entry:
+      try $b, body, caught
+    body:
+      %0 = copy i64 1
+      call void @_PopExcFrame()
+      ret i64 %0
+    caught:
+      ret i64 %0
+    }
+    ''');
 end;
 
 procedure TMirIrTests.TestManagedSlotMustHoldOneReference;

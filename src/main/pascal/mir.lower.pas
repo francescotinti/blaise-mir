@@ -90,6 +90,13 @@ implementation
 type
   TValKind = (vkNone, vkInt, vkBool, vkPtr);
 
+  { A try statement being lowered: the finally block a jump out of it has to
+    run, nil for a try/except. }
+  TTryCtx = class
+  public
+    FinallyBody: TCompoundStmt;   { not owned }
+  end;
+
   TLocal = class
   public
     Reg: Int;            { the value, or its address when ByRef }
@@ -125,6 +132,16 @@ type
                                     the statement, or its condition, is done }
     FStmtKinds: array of TMirArcKind;
     FSelfReg: Int;                { -1 outside a method }
+    FTries: TObjectList;          { the try statements open here, outermost
+                                    first; not owning }
+    FTryPool: TObjectList;        { owns every TTryCtx }
+    FLoopTry: array of Int;       { per open loop, FTries.Count when entered }
+    FInFinally: Int;              { depth of finally blocks being lowered }
+    FFinallyLoops: Int;           { FBreakTo.Count when the innermost began }
+    FHandlerVars: TStringList;    { the variable of each handler being
+                                    lowered, '' for none }
+    FTempKinds: array of TMirArcKind;
+    FExcSlots: Int;
     FEnv: TMirEnv;                { not owned; may be nil }
     FAddrTaken: TStringList;      { not owned: the variables, in lower case,
                                     whose address a call takes }
@@ -174,6 +191,14 @@ type
     function TypeInfoOf(AType: TTypeDesc): TMirOperand;
     function LowerConstruct(AType: TTypeDesc; ADecl: TMethodDecl; AArgs: TObjectList;
       const AName: string): TMirOperand;
+    procedure NoteLoop;
+    procedure PopExcFrame;
+    procedure LeaveTries(ADepth: Int);
+    procedure LowerFinally(ABody: TCompoundStmt);
+    procedure ReleaseTempsSince(AFirst, ALast: Int);
+    function BeginTry(AFinally: TCompoundStmt; out AHandler: string): Int;
+    procedure LowerTryFinally(AStmt: TTryFinallyStmt);
+    procedure LowerTryExcept(AStmt: TTryExceptStmt);
     procedure LowerFree(AStmt: TMethodCallStmt);
     procedure LowerRaise(AStmt: TRaiseStmt);
     function LowerCompare(AExpr: TBinaryExpr): TMirOperand;
@@ -318,6 +343,9 @@ begin
   FContinueTo := TStringList.Create();
   FHeld := TStringList.Create();
   FStmtHeld := TStringList.Create();
+  FTries := TObjectList.Create(False);
+  FTryPool := TObjectList.Create(True);
+  FHandlerVars := TStringList.Create();
   FNoArgs := TObjectList.Create(False);
   FSelfReg := -1;
   FLabels := 0;
@@ -327,6 +355,9 @@ end;
 destructor TLowering.Destroy;
 begin
   FNoArgs.Free();
+  FHandlerVars.Free();
+  FTryPool.Free();
+  FTries.Free();
   FStmtHeld.Free();
   FHeld.Free();
   FContinueTo.Free();
@@ -595,6 +626,8 @@ begin
     Unsupported('owned value that is not a class reference or a string');
   Result := 'tmp' + IntToStr(FTemps + 1);
   B.AddManagedSlot(Result, ArcKindOf(AType), FTemps);
+  SetLength(FTempKinds, FTemps + 1);
+  FTempKinds[FTemps] := ArcKindOf(AType);
   Inc(FTemps);
   B.Store(mtPtr, Dup(AValue), B.R(B.SlotAddr(Result), mtPtr));
 end;
@@ -1699,6 +1732,7 @@ begin
   StartBlock(Body);
   FBreakTo.Add(Done);
   FContinueTo.Add(Next);
+  NoteLoop();
   LowerStmt(AStmt.Body);
   FBreakTo.Delete(FBreakTo.Count - 1);
   FContinueTo.Delete(FContinueTo.Count - 1);
@@ -1783,6 +1817,200 @@ begin
   end;
 end;
 
+procedure TLowering.NoteLoop;
+begin
+  SetLength(FLoopTry, FBreakTo.Count);
+  FLoopTry[FBreakTo.Count - 1] := FTries.Count;
+end;
+
+procedure TLowering.PopExcFrame;
+begin
+  B.CallList('_PopExcFrame', mtVoid, FNoArgs);
+end;
+
+{ A jump out of the try statements deeper than ADepth: each frame comes
+  off, the innermost first, and a finally block runs as it does at its own
+  try statement, with only the statements around that one open. }
+procedure TLowering.LeaveTries(ADepth: Int);
+var
+  Saved: TObjectList;
+  Ctx: TTryCtx;
+  I: Int;
+begin
+  if FTries.Count <= ADepth then
+    Exit;
+  Saved := TObjectList.Create(False);
+  try
+    while FTries.Count > ADepth do
+    begin
+      Ctx := TTryCtx(FTries.Items[FTries.Count - 1]);
+      Saved.Add(Ctx);
+      FTries.Delete(FTries.Count - 1);
+      PopExcFrame();
+      if Ctx.FinallyBody <> nil then
+        LowerFinally(Ctx.FinallyBody);
+    end;
+    for I := Saved.Count - 1 downto 0 do
+      FTries.Add(Saved.Items[I]);
+  finally
+    Saved.Free();
+  end;
+end;
+
+{ One copy of a finally block.  A jump that would leave it is refused: on
+  the exception path it drops the exception in flight. }
+procedure TLowering.LowerFinally(ABody: TCompoundStmt);
+var
+  SavedLoops: Int;
+begin
+  SavedLoops := FFinallyLoops;
+  FFinallyLoops := FBreakTo.Count;
+  Inc(FInFinally);
+  LowerStmts(ABody.Stmts);
+  Dec(FInFinally);
+  FFinallyLoops := SavedLoops;
+  if not FOpen then
+    StartBlock(NewLabel('dead'));
+end;
+
+{ The temporaries numbered AFirst + 1 to ALast were made inside a try body.
+  Where an exception comes back to this frame, one of them may still hold
+  the reference of the evaluation the exception cut short. }
+procedure TLowering.ReleaseTempsSince(AFirst, ALast: Int);
+var
+  N: Int;
+begin
+  for N := ALast downto AFirst + 1 do
+    ReleaseTemp('tmp' + IntToStr(N), FTempKinds[N - 1]);
+end;
+
+{ Opens a try and its body's block.  Returns the count of temporaries so
+  far; AHandler is the label an exception enters. }
+function TLowering.BeginTry(AFinally: TCompoundStmt; out AHandler: string): Int;
+var
+  Slot, Body: string;
+  Ctx: TTryCtx;
+begin
+  Inc(FExcSlots);
+  Slot := 'exc' + IntToStr(FExcSlots);
+  B.AddSlot(Slot, 512, 16);
+  Body := NewLabel('try');
+  AHandler := NewLabel('caught');
+  if not FOpen then
+    StartBlock(NewLabel('dead'));
+  B.TryBegin(Slot, Body, AHandler);
+  FOpen := False;
+  StartBlock(Body);
+  Ctx := TTryCtx.Create();
+  Ctx.FinallyBody := AFinally;
+  FTryPool.Add(Ctx);
+  FTries.Add(Ctx);
+  Result := FTemps;
+end;
+
+procedure TLowering.LowerTryFinally(AStmt: TTryFinallyStmt);
+var
+  Caught, Done: string;
+  First, Last, E: Int;
+begin
+  Done := NewLabel('endtry');
+  First := BeginTry(AStmt.FinallyBody, Caught);
+  LowerStmts(AStmt.TryBody.Stmts);
+  FTries.Delete(FTries.Count - 1);
+  Last := FTemps;
+  if not FOpen then
+    StartBlock(NewLabel('dead'));
+  PopExcFrame();
+  LowerFinally(AStmt.FinallyBody);
+  Jump(Done);
+  { the exception path: the block runs, then the exception goes on }
+  StartBlock(Caught);
+  ReleaseTempsSince(First, Last);
+  E := B.CallList('_CurrentException', mtPtr, FNoArgs);
+  PopExcFrame();
+  LowerFinally(AStmt.FinallyBody);
+  B.Call('_Reraise', mtVoid, [B.R(E, mtPtr)]);
+  Jump(Done);
+  StartBlock(Done);
+end;
+
+procedure TLowering.LowerTryExcept(AStmt: TTryExceptStmt);
+var
+  Caught, Done, Match, Next: string;
+  First, Last, E, I, T: Int;
+  H: TExceptHandlerClause;
+  V: TLocal;
+  Addr: TMirOperand;
+begin
+  Done := NewLabel('endtry');
+  First := BeginTry(nil, Caught);
+  LowerStmts(AStmt.TryBody.Stmts);
+  FTries.Delete(FTries.Count - 1);
+  Last := FTemps;
+  if not FOpen then
+    StartBlock(NewLabel('dead'));
+  PopExcFrame();
+  Jump(Done);
+  StartBlock(Caught);
+  ReleaseTempsSince(First, Last);
+  E := B.CallList('_CurrentException', mtPtr, FNoArgs);
+  PopExcFrame();
+  if AStmt.Handlers.Count = 0 then
+  begin
+    { a plain catch-all: the body runs, then the exception is dropped }
+    if AStmt.ExceptBody = nil then
+      Unsupported('try/except with no handler');
+    FHandlerVars.Add('');
+    LowerStmts(AStmt.ExceptBody.Stmts);
+    FHandlerVars.Delete(FHandlerVars.Count - 1);
+    B.Release(akClass, B.R(E, mtPtr));
+    Jump(Done);
+    StartBlock(Done);
+    Exit;
+  end;
+  for I := 0 to AStmt.Handlers.Count - 1 do
+  begin
+    H := TExceptHandlerClause(AStmt.Handlers.Items[I]);
+    if H.ResolvedType = nil then
+      Unsupported('handler for an unresolved type ' + H.TypeName);
+    Match := NewLabel('on');
+    Next := NewLabel('noton');
+    Branch(B.R(B.Call('_IsInstance', mtI8,
+      [B.R(E, mtPtr), TypeInfoOf(H.ResolvedType)]), mtI8), Match, Next);
+    StartBlock(Match);
+    if H.VarName <> '' then
+    begin
+      { the reference in flight moves into the handler's variable, a local
+        of the routine; what an earlier handler left there goes first }
+      V := FindVar(H.VarName);
+      if (V = nil) or (V.Slot = '') or V.ByRef or (V.Desc = nil) or (V.Desc.Kind <> tyClass) then
+        Unsupported('handler variable ' + H.VarName + ' that is not a class local');
+      Addr := B.R(B.SlotAddr(V.Slot), mtPtr);
+      T := B.Load(mtPtr, Addr);
+      B.Release(akClass, B.R(T, mtPtr));
+      B.Store(mtPtr, B.R(E, mtPtr), Dup(Addr));
+    end;
+    FHandlerVars.Add(H.VarName);
+    LowerStmts(H.Body.Stmts);
+    FHandlerVars.Delete(FHandlerVars.Count - 1);
+    if H.VarName = '' then
+      B.Release(akClass, B.R(E, mtPtr));
+    Jump(Done);
+    StartBlock(Next);
+  end;
+  if AStmt.ElseBody <> nil then
+  begin
+    FHandlerVars.Add('');
+    LowerStmts(AStmt.ElseBody.Stmts);
+    FHandlerVars.Delete(FHandlerVars.Count - 1);
+    B.Release(akClass, B.R(E, mtPtr));
+  end
+  else
+    B.Call('_Reraise', mtVoid, [B.R(E, mtPtr)]);
+  Jump(Done);
+  StartBlock(Done);
+end;
+
 { Obj.Free() releases the reference a variable or a field of Self holds,
   then clears it. }
 procedure TLowering.LowerFree(AStmt: TMethodCallStmt);
@@ -1821,9 +2049,39 @@ end;
 procedure TLowering.LowerRaise(AStmt: TRaiseStmt);
 var
   E: TMirOperand;
+  V: TLocal;
+  Cur: Int;
+  Fetch, Send: string;
 begin
   if AStmt.Expr = nil then
-    Unsupported('raise with no operand');
+  begin
+    { raise; sends on the exception being handled.  The handler's variable
+      owns it, so the reference moves back out of the variable; one the
+      body set to nil falls back to the runtime's current exception. }
+    V := nil;
+    if (FHandlerVars.Count > 0) and (FHandlerVars.Strings[FHandlerVars.Count - 1] <> '') then
+    begin
+      V := FindVar(FHandlerVars.Strings[FHandlerVars.Count - 1]);
+      if (V = nil) or (V.Slot = '') then
+        Unsupported('raise in a handler whose variable is not a local');
+    end;
+    if V = nil then
+      Cur := B.CallList('_CurrentException', mtPtr, FNoArgs)
+    else
+    begin
+      Cur := B.Copy(mtPtr, SlotValue(V.Slot));
+      Fetch := NewLabel('rrcur');
+      Send := NewLabel('rrsend');
+      Branch(B.R(B.Compare(moICmp, mcNe, B.R(Cur, mtPtr), B.Imm(0, mtPtr)), mtI8), Send, Fetch);
+      StartBlock(Fetch);
+      B.CopyTo(Cur, mtPtr, B.R(B.CallList('_CurrentException', mtPtr, FNoArgs), mtPtr));
+      Jump(Send);
+      StartBlock(Send);
+      B.Store(mtPtr, B.Imm(0, mtPtr), B.R(B.SlotAddr(V.Slot), mtPtr));
+    end;
+    B.Call('_Reraise', mtVoid, [B.R(Cur, mtPtr)]);
+    Exit;
+  end;
   if (AStmt.Expr.ResolvedType = nil) or (AStmt.Expr.ResolvedType.Kind <> tyClass) then
     Unsupported('raise of something that is not a class instance');
   E := LowerExpr(AStmt.Expr);
@@ -1892,6 +2150,7 @@ begin
     StartBlock(Body);
     FBreakTo.Add(Done);
     FContinueTo.Add(Head);
+    NoteLoop();
     LowerStmt(TWhileStmt(AStmt).Body);
     FBreakTo.Delete(FBreakTo.Count - 1);
     FContinueTo.Delete(FContinueTo.Count - 1);
@@ -1907,6 +2166,7 @@ begin
     StartBlock(Body);
     FBreakTo.Add(Done);
     FContinueTo.Add(Head);
+    NoteLoop();
     LowerStmt(TRepeatStmt(AStmt).Body);
     FBreakTo.Delete(FBreakTo.Count - 1);
     FContinueTo.Delete(FContinueTo.Count - 1);
@@ -1927,18 +2187,27 @@ begin
       LowerStmt(TExitStmt(AStmt).ResultAssign)
     else if TExitStmt(AStmt).Value <> nil then
       Unsupported('Exit with a value the analyser did not lower');
+    if FInFinally > 0 then
+      Unsupported('Exit inside a finally block');
+    LeaveTries(0);
     Jump('exit');
   end
   else if AStmt is TBreakStmt then
   begin
     if FBreakTo.Count = 0 then
       Unsupported('Break outside a loop');
+    if (FInFinally > 0) and (FBreakTo.Count <= FFinallyLoops) then
+      Unsupported('Break out of a finally block');
+    LeaveTries(FLoopTry[FBreakTo.Count - 1]);
     Jump(FBreakTo.Strings[FBreakTo.Count - 1]);
   end
   else if AStmt is TContinueStmt then
   begin
     if FContinueTo.Count = 0 then
       Unsupported('Continue outside a loop');
+    if (FInFinally > 0) and (FBreakTo.Count <= FFinallyLoops) then
+      Unsupported('Continue out of a finally block');
+    LeaveTries(FLoopTry[FBreakTo.Count - 1]);
     Jump(FContinueTo.Strings[FContinueTo.Count - 1]);
   end
   else if AStmt is TProcCall then
@@ -1988,6 +2257,10 @@ begin
   end
   else if AStmt is TRaiseStmt then
     LowerRaise(TRaiseStmt(AStmt))
+  else if AStmt is TTryFinallyStmt then
+    LowerTryFinally(TTryFinallyStmt(AStmt))
+  else if AStmt is TTryExceptStmt then
+    LowerTryExcept(TTryExceptStmt(AStmt))
   else if (AStmt is TInheritedCallStmt) and (TInheritedCallStmt(AStmt).ResolvedMethod = nil) then
   begin
     { inherited on a method TObject has no body for does nothing }

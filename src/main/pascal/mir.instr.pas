@@ -35,7 +35,16 @@ unit mir.instr;
   the frame owns.  It is nil when the function is entered, and when an
   exception unwinds past the frame the runtime releases what it holds.  That
   stops where control reaches the function's last block, which is its
-  epilogue: the one block with a ret, releasing the slots itself. *)
+  epilogue: the one block with a ret, releasing the slots itself.
+
+  'try $buf, body, handler' is a terminator.  It pushes the exception frame
+  that lives in the slot $buf (512 bytes, aligned to 16) and goes on in
+  body.  While that frame is pushed, an exception raised here or in a callee
+  enters handler; a call to _PopExcFrame takes the frame off.  On entry to
+  handler every register holds the value it had when the exception was
+  raised, which may be any value it took since the try: whatever keeps
+  registers out of memory has to keep in memory, inside the region, the ones
+  live into a handler. *)
 
 interface
 
@@ -53,7 +62,7 @@ type
     moLoad, moStore, moSlotAddr, moSymAddr,
     moCall, moCallInd,
     moRetain, moRelease, moBoundsCheck,
-    moBr, moCondBr, moRet, moUnreachable);
+    moBr, moCondBr, moTry, moRet, moUnreachable);
 
   TMirCond = (mcEq, mcNe, mcSLt, mcSLe, mcSGt, mcSGe, mcULt, mcULe, mcUGt, mcUGe);
 
@@ -78,9 +87,9 @@ type
     Args: TObjectList;      { owned TMirOperand }
     Cond: TMirCond;         { icmp, fcmp }
     ArcKind: TMirArcKind;   { retain, release }
-    Sym: string;            { call: routine; symaddr: symbol; slotaddr: slot }
-    Target: string;         { br; condbr when true }
-    ElseTarget: string;     { condbr when false }
+    Sym: string;            { call: routine; symaddr: symbol; slotaddr and try: slot }
+    Target: string;         { br; condbr when true; try: the protected body }
+    ElseTarget: string;     { condbr when false; try: the handler }
     constructor Create(AOp: TMirOp);
     destructor Destroy; override;
     function Arg(AIndex: Int): TMirOperand;
@@ -190,6 +199,7 @@ begin
     moBoundsCheck: Result := 'boundscheck';
     moBr: Result := 'br';
     moCondBr: Result := 'condbr';
+    moTry: Result := 'try';
     moRet: Result := 'ret';
   else
     Result := 'unreachable';
@@ -265,7 +275,8 @@ end;
 
 function MirIsTerminator(AOp: TMirOp): Boolean;
 begin
-  Result := (AOp = moBr) or (AOp = moCondBr) or (AOp = moRet) or (AOp = moUnreachable);
+  Result := (AOp = moBr) or (AOp = moCondBr) or (AOp = moTry) or (AOp = moRet) or
+    (AOp = moUnreachable);
 end;
 
 function MirIsIntBinary(AOp: TMirOp): Boolean;

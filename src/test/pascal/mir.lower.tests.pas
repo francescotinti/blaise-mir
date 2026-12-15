@@ -50,6 +50,7 @@ type
     procedure TestRaiseOfABorrowedObjectRetainsIt;
     procedure TestConcatenationTakesTheFirstReferenceOnItsResult;
     procedure TestAVariablePassedByReferenceLivesInTheFrame;
+    procedure TestFinallyBlockIsCopiedOnBothPaths;
     procedure TestEmitterFramesEveryRegister;
   end;
 
@@ -1063,6 +1064,48 @@ begin
     begin
     end.
     ''', 'Use'));
+end;
+
+procedure TMirLowerTests.TestFinallyBlockIsCopiedOnBothPaths;
+begin
+  AssertEquals(Trim('''
+    func @Guard(%0: i64): i64 {
+      slot $exc1 512 16
+    entry:
+      %1 = copy i64 0
+      try $exc1, try2, caught3
+    try2:
+      call void @Work(i64 %0)
+      call void @_PopExcFrame()
+      %1 = copy i64 3
+      br endtry1
+    caught3:
+      %2 = call ptr @_CurrentException()
+      call void @_PopExcFrame()
+      %1 = copy i64 3
+      call void @_Reraise(ptr %2)
+      br endtry1
+    endtry1:
+      br exit
+    exit:
+      ret i64 %1
+    }
+    '''), Lower('''
+    program P;
+    procedure Work(N: Int);
+    begin
+    end;
+    function Guard(N: Int): Int;
+    begin
+      try
+        Work(N);
+      finally
+        Result := 3;
+      end;
+    end;
+    begin
+    end.
+    ''', 'Guard'));
 end;
 
 procedure TMirLowerTests.TestEmitterFramesEveryRegister;
