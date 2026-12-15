@@ -97,6 +97,9 @@ type
     FHeld: TStringList;           { slots of the temporaries held for the
                                     calls being lowered, innermost last }
     FHeldKinds: array of TMirArcKind;
+    FStmtHeld: TStringList;       { slots of the temporaries that live until
+                                    the statement, or its condition, is done }
+    FStmtKinds: array of TMirArcKind;
     FSelfReg: Int;                { -1 outside a method }
     FNoArgs: TObjectList;
     procedure Unsupported(const AWhat: string);
@@ -122,8 +125,12 @@ type
     function ReadVar(AVar: TLocal): TMirOperand;
     procedure WriteVar(AVar: TLocal; AValue: TMirOperand; AOwned: Boolean;
       const AWhat: string);
+    function NewTemp(AValue: TMirOperand; AType: TTypeDesc): string;
+    procedure ReleaseTemp(const ASlot: string; AKind: TMirArcKind);
     procedure HoldTemp(AValue: TMirOperand; AType: TTypeDesc);
     procedure DropTemps(AMark: Int);
+    procedure HoldForStatement(AValue: TMirOperand; AType: TTypeDesc);
+    procedure EndFullExpression;
     function SelfValue: TMirOperand;
     function FieldAddr(ABase: TMirOperand; AField: TFieldInfo): TMirOperand;
     function LowerReceiver(const AName: string; AExpr: TASTExpr; AImplicitBase: TFieldInfo;
@@ -134,8 +141,7 @@ type
     procedure LowerFieldAssignment(AStmt: TFieldAssignment);
     procedure DiscardResult(AValue: TMirOperand; ADecl: TMethodDecl);
     function LowerCall(ADecl: TMethodDecl; AArgs: TObjectList; const AName: string;
-      ASelf: TMirOperand = nil; ASelfOwnedType: TTypeDesc = nil;
-      AVirtual: Boolean = False): TMirOperand;
+      ASelf: TMirOperand = nil; AVirtual: Boolean = False): TMirOperand;
     function LowerCompare(AExpr: TBinaryExpr): TMirOperand;
     function LowerShortCircuit(AExpr: TBinaryExpr): TMirOperand;
     function LowerDivision(AExpr: TBinaryExpr; L, R: TMirOperand): TMirOperand;
@@ -273,6 +279,7 @@ begin
   FBreakTo := TStringList.Create();
   FContinueTo := TStringList.Create();
   FHeld := TStringList.Create();
+  FStmtHeld := TStringList.Create();
   FNoArgs := TObjectList.Create(False);
   FSelfReg := -1;
   FLabels := 0;
@@ -282,6 +289,7 @@ end;
 destructor TLowering.Destroy;
 begin
   FNoArgs.Free();
+  FStmtHeld.Free();
   FHeld.Free();
   FContinueTo.Free();
   FBreakTo.Free();
@@ -543,43 +551,71 @@ begin
   B.CopyTo(AVar.Reg, Want, Narrow(AValue, AVar.Desc));
 end;
 
-{ Keeps a reference this routine owns only until the call being lowered
-  returns, in a managed slot of its own, so that an exception in that call
-  does not leak it.  The slot goes ahead of the variables' slots: an
-  unwinding exception releases the temporaries of the abandoned call first,
-  as upstream does. }
-procedure TLowering.HoldTemp(AValue: TMirOperand; AType: TTypeDesc);
-var
-  Slot: string;
+{ A managed slot of its own for a reference this routine owns only for a
+  while, so that an exception meanwhile does not leak it.  The slot goes
+  ahead of the variables' slots: an unwinding exception releases the
+  temporaries first, as upstream does. }
+function TLowering.NewTemp(AValue: TMirOperand; AType: TTypeDesc): string;
 begin
   if not IsManaged(AType) then
     Unsupported('owned value that is not a class reference or a string');
-  Slot := 'tmp' + IntToStr(FTemps + 1);
-  B.AddManagedSlot(Slot, ArcKindOf(AType), FTemps);
+  Result := 'tmp' + IntToStr(FTemps + 1);
+  B.AddManagedSlot(Result, ArcKindOf(AType), FTemps);
   Inc(FTemps);
-  B.Store(mtPtr, Dup(AValue), B.R(B.SlotAddr(Slot), mtPtr));
-  FHeld.Add(Slot);
+  B.Store(mtPtr, Dup(AValue), B.R(B.SlotAddr(Result), mtPtr));
+end;
+
+{ The slot is emptied before the release, so that a destructor that raises
+  does not have the unwinder release the value again.  A slot never filled
+  on this path holds nil, whose release does nothing. }
+procedure TLowering.ReleaseTemp(const ASlot: string; AKind: TMirArcKind);
+var
+  T: Int;
+  Addr: TMirOperand;
+begin
+  Addr := B.R(B.SlotAddr(ASlot), mtPtr);
+  T := B.Load(mtPtr, Addr);
+  B.Store(mtPtr, B.Imm(0, mtPtr), Dup(Addr));
+  B.Release(AKind, B.R(T, mtPtr));
+end;
+
+{ An owned argument lives until the call it is passed to returns. }
+procedure TLowering.HoldTemp(AValue: TMirOperand; AType: TTypeDesc);
+begin
+  FHeld.Add(NewTemp(AValue, AType));
   SetLength(FHeldKinds, FHeld.Count);
   FHeldKinds[FHeld.Count - 1] := ArcKindOf(AType);
 end;
 
-{ Releases the temporaries held since AMark.  Each slot is emptied before
-  the release, so that a destructor that raises does not have the unwinder
-  release the value again. }
 procedure TLowering.DropTemps(AMark: Int);
 var
-  I, T: Int;
-  Addr: TMirOperand;
+  I: Int;
 begin
   for I := AMark to FHeld.Count - 1 do
-  begin
-    Addr := B.R(B.SlotAddr(FHeld.Strings[I]), mtPtr);
-    T := B.Load(mtPtr, Addr);
-    B.Store(mtPtr, B.Imm(0, mtPtr), Dup(Addr));
-    B.Release(FHeldKinds[I], B.R(T, mtPtr));
-  end;
+    ReleaseTemp(FHeld.Strings[I], FHeldKinds[I]);
   while FHeld.Count > AMark do
     FHeld.Delete(FHeld.Count - 1);
+end;
+
+{ An owned object used as a receiver - of a method call or of a field
+  access - lives until the whole expression it is part of has been
+  evaluated and its value stored: the end of a simple statement, or of the
+  condition, bounds or selector of a compound one. }
+procedure TLowering.HoldForStatement(AValue: TMirOperand; AType: TTypeDesc);
+begin
+  FStmtHeld.Add(NewTemp(AValue, AType));
+  SetLength(FStmtKinds, FStmtHeld.Count);
+  FStmtKinds[FStmtHeld.Count - 1] := ArcKindOf(AType);
+end;
+
+{ Releases the receivers held, the latest first. }
+procedure TLowering.EndFullExpression;
+var
+  I: Int;
+begin
+  for I := FStmtHeld.Count - 1 downto 0 do
+    ReleaseTemp(FStmtHeld.Strings[I], FStmtKinds[I]);
+  FStmtHeld.Clear();
 end;
 
 function TLowering.SelfValue: TMirOperand;
@@ -641,17 +677,16 @@ function TLowering.LowerMemberCall(const AName: string; AExpr: TASTExpr;
   const AMember: string): TMirOperand;
 var
   Recv: TMirOperand;
-  RecvType, OwnedType: TTypeDesc;
+  RecvType: TTypeDesc;
 begin
   if ADecl = nil then
     Unsupported('call to unresolved method ' + AMember);
   Recv := LowerReceiver(AName, AExpr, AImplicitBase, RecvType);
   if (RecvType <> nil) and (RecvType.Kind <> tyClass) then
     Unsupported('method call on a value of type ' + RecvType.Name);
-  OwnedType := nil;
   if FOwned then
-    OwnedType := RecvType;
-  Result := LowerCall(ADecl, AArgs, AMember, Recv, OwnedType, ADecl.VTableSlot >= 0);
+    HoldForStatement(Recv, RecvType);
+  Result := LowerCall(ADecl, AArgs, AMember, Recv, ADecl.VTableSlot >= 0);
 end;
 
 function TLowering.LowerFieldAccess(AExpr: TFieldAccessExpr): TMirOperand;
@@ -690,10 +725,10 @@ begin
   if AExpr.FieldInfo.IsWeak then
     Unsupported('weak field ' + AExpr.FieldName);
   Recv := LowerReceiver(AExpr.RecordName, AExpr.Base, Base, RecvType);
-  if FOwned then
-    Unsupported('field of a call''s result');
   if (RecvType <> nil) and (RecvType.Kind <> tyClass) then
     Unsupported('field of a value of type ' + RecvType.Name);
+  if FOwned then
+    HoldForStatement(Recv, RecvType);
   Result := LoadAt(FieldAddr(Recv, AExpr.FieldInfo), AExpr.FieldInfo.TypeDesc, 'field');
 end;
 
@@ -722,10 +757,10 @@ begin
   if AStmt.IsImplicitSelf then
     Base := AStmt.ImplicitBaseInfo;
   Recv := LowerReceiver(AStmt.RecordName, AStmt.ObjExpr, Base, RecvType);
-  if FOwned then
-    Unsupported('field of a call''s result');
   if (RecvType <> nil) and (RecvType.Kind <> tyClass) then
     Unsupported('field of a value of type ' + RecvType.Name);
+  if FOwned then
+    HoldForStatement(Recv, RecvType);
   StoreAt(FieldAddr(Recv, AStmt.FieldInfo), AStmt.FieldInfo.TypeDesc, Value, Owned,
     AStmt.FieldInfo.IsUnretained, 'field assignment');
 end;
@@ -737,12 +772,11 @@ begin
     B.Release(ArcKindOf(ADecl.ResolvedReturnType), AValue);
 end;
 
-{ Returns nil for a procedure.  ASelf is the receiver of a method call;
-  ASelfOwnedType is its type when the routine owns that reference, which is
-  then held across the call.  AVirtual dispatches through the receiver's
-  vtable, whose slot k is at offset (k + 1) * 8. }
+{ Returns nil for a procedure.  ASelf is the receiver of a method call.
+  AVirtual dispatches through the receiver's vtable, whose slot k is at
+  offset (k + 1) * 8. }
 function TLowering.LowerCall(ADecl: TMethodDecl; AArgs: TObjectList; const AName: string;
-  ASelf: TMirOperand; ASelfOwnedType: TTypeDesc; AVirtual: Boolean): TMirOperand;
+  ASelf: TMirOperand; AVirtual: Boolean): TMirOperand;
 var
   Ops: TObjectList;
   I, Reg, Mark, VT, Fn: Int;
@@ -761,11 +795,7 @@ begin
   Mark := FHeld.Count;
   try
     if ASelf <> nil then
-    begin
-      if ASelfOwnedType <> nil then
-        HoldTemp(ASelf, ASelfOwnedType);
       Ops.Add(ASelf);
-    end;
     for I := 0 to AArgs.Count - 1 do
     begin
       Op := LowerExpr(TASTExpr(AArgs.Items[I]));
@@ -987,7 +1017,7 @@ begin
   begin
     if ACall.IsImplicitSelfMethod then
       Result := LowerCall(TMethodDecl(ACall.ResolvedDecl), ACall.Args, ACall.Name,
-        SelfValue(), nil, TMethodDecl(ACall.ResolvedDecl).VTableSlot >= 0)
+        SelfValue(), TMethodDecl(ACall.ResolvedDecl).VTableSlot >= 0)
     else
       Result := LowerCall(TMethodDecl(ACall.ResolvedDecl), ACall.Args, ACall.Name);
     if Result = nil then
@@ -1070,7 +1100,7 @@ begin
       if Id.ImplicitMethodDecl = nil then
         Unsupported('call to unresolved method ' + Id.Name);
       Result := LowerCall(TMethodDecl(Id.ImplicitMethodDecl), FNoArgs, Id.Name,
-        SelfValue(), nil, TMethodDecl(Id.ImplicitMethodDecl).VTableSlot >= 0);
+        SelfValue(), TMethodDecl(Id.ImplicitMethodDecl).VTableSlot >= 0);
       if Result = nil then
         Unsupported('procedure ' + Id.Name + ' used as a value');
       Owned := FCallOwned;
@@ -1233,6 +1263,7 @@ begin
     Unsupported('for loop over ' + AStmt.VarName);
   WriteVar(V, LowerInt(AStmt.StartExpr, 'for loop bound'), False, 'for loop');
   Limit := B.Copy(mtI64, Narrow(LowerInt(AStmt.EndExpr, 'for loop bound'), V.Desc));
+  EndFullExpression();
   Body := NewLabel('body');
   Next := NewLabel('next');
   Advance := NewLabel('step');
@@ -1283,6 +1314,7 @@ begin
   if AStmt.IsStringCase then
     Unsupported('case over a string');
   Sel := LowerInt(AStmt.Selector, 'case selector');
+  EndFullExpression();
   if Sel.IsReg then
     Sel32 := B.Convert(moTrunc, mtI32, Sel)
   else
@@ -1363,6 +1395,7 @@ begin
   else if AStmt is TIfStmt then
   begin
     Cond := LowerCondition(TIfStmt(AStmt).Condition);
+    EndFullExpression();
     ThenL := NewLabel('then');
     Join := NewLabel('endif');
     ElseL := Join;
@@ -1388,6 +1421,7 @@ begin
     Jump(Head);
     StartBlock(Head);
     Cond := LowerCondition(TWhileStmt(AStmt).Condition);
+    EndFullExpression();
     Branch(Cond, Body, Done);
     StartBlock(Body);
     FBreakTo.Add(Done);
@@ -1413,6 +1447,7 @@ begin
     Jump(Head);
     StartBlock(Head);
     Cond := LowerCondition(TRepeatStmt(AStmt).Condition);
+    EndFullExpression();
     Branch(Cond, Done, Body);
     StartBlock(Done);
   end
@@ -1453,7 +1488,7 @@ begin
       LowerIncDec(Call, False)
     else if Call.IsImplicitSelfMethod and (Call.ResolvedDecl <> nil) then
       DiscardResult(LowerCall(TMethodDecl(Call.ResolvedDecl), Call.Args, Call.Name,
-        SelfValue(), nil, TMethodDecl(Call.ResolvedDecl).VTableSlot >= 0),
+        SelfValue(), TMethodDecl(Call.ResolvedDecl).VTableSlot >= 0),
         TMethodDecl(Call.ResolvedDecl))
     else
     begin
@@ -1485,6 +1520,9 @@ begin
   end
   else
     Unsupported('statement ' + AStmt.ClassName);
+  { a simple statement is done: a compound one has let go already }
+  if FStmtHeld.Count > 0 then
+    EndFullExpression();
 end;
 
 function TLowering.Run: TMirFunction;
