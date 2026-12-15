@@ -1907,6 +1907,30 @@ begin
         Unsupported('cast of a call''s result to ' + ACall.Name);
       Exit;
     end;
+    if (ArgType <> nil) and (ACall.ResolvedType <> nil) and
+       (ArgType.Kind in [tyClass, tyPointer, tyPChar]) and
+       (ACall.ResolvedType.Kind in [tyInt64, tyUInt64]) then
+    begin
+      { an address taken as a 64-bit integer }
+      Result := LowerExpr(TASTExpr(ACall.Args.Items[0]));
+      if FOwned or (Result.Typ <> mtPtr) then
+        Unsupported('cast of a call''s result to ' + ACall.Name);
+      if Result.IsReg then
+        Result := B.R(B.Convert(moBitcast, mtI64, Result), mtI64)
+      else
+        Result := B.Imm(Result.Value, mtI64);
+      Exit;
+    end;
+    if (ArgType <> nil) and (ACall.ResolvedType <> nil) and (KindOf(ArgType) = vkInt) and
+       (ArgType.ByteSize() = 8) and (ACall.ResolvedType.Kind in [tyPointer, tyPChar]) then
+    begin
+      Result := LowerInt(TASTExpr(ACall.Args.Items[0]), 'cast');
+      if Result.IsReg then
+        Result := B.R(B.Convert(moBitcast, mtPtr, Result), mtPtr)
+      else
+        Result := B.Imm(Result.Value, mtPtr);
+      Exit;
+    end;
     if (KindOf(ArgType) <> vkInt) or (KindOf(ACall.ResolvedType) <> vkInt) then
       Unsupported('cast to ' + ACall.Name);
     Result := Narrow(LowerExpr(TASTExpr(ACall.Args.Items[0])), ACall.ResolvedType);
@@ -1921,9 +1945,24 @@ begin
     DropTemps(Mark);
   end
   else if SameText(ACall.Name, 'PChar') and (ArgType <> nil) and
-          (ArgType.Kind in [tyPointer, tyPChar, tyNil]) then
-    { of a pointer, the same address }
-    Result := LowerExpr(TASTExpr(ACall.Args.Items[0]))
+          (ArgType.Kind in [tyPointer, tyPChar, tyNil, tyString]) then
+  begin
+    { the same address: of a string, where its bytes start.  No reference
+      is taken, so a string made on the way is not accepted. }
+    Result := LowerExpr(TASTExpr(ACall.Args.Items[0]));
+    if FOwned then
+      Unsupported('PChar of a call''s result');
+  end
+  else if SameText(ACall.Name, 'Pointer') and (ArgType <> nil) and
+          (KindOf(ArgType) = vkInt) and (ArgType.ByteSize() = 8) then
+  begin
+    { a 64-bit integer taken as an address }
+    Result := LowerInt(TASTExpr(ACall.Args.Items[0]), 'Pointer');
+    if Result.IsReg then
+      Result := B.R(B.Convert(moBitcast, mtPtr, Result), mtPtr)
+    else
+      Result := B.Imm(Result.Value, mtPtr);
+  end
   else if SameText(ACall.Name, 'Pointer') and (ArgType <> nil) and
           (ArgType.Kind in [tyClass, tyPointer, tyPChar, tyNil, tyString]) then
   begin
@@ -2015,6 +2054,14 @@ begin
         Result := B.Imm(Id.ConstValue, mtI8)
       else if KindOf(Id.ResolvedType) = vkInt then
         Result := B.Imm(Id.ConstValue, mtI64)
+      else if (Id.ResolvedType <> nil) and (Id.ResolvedType.Kind = tyString) and (FEnv <> nil) then
+      begin
+        { a string constant is the pooled literal of its value }
+        Lbl := FEnv.StringLabel(Id.ConstString);
+        if Lbl = '' then
+          Unsupported('string constant ' + Id.Name + ' upstream did not pool');
+        Result := B.R(B.Binary(moAdd, mtPtr, B.R(B.SymAddr(Lbl), mtPtr), B.Imm(24, mtPtr)), mtPtr);
+      end
       else
         Unsupported('constant ' + Id.Name);
     end
