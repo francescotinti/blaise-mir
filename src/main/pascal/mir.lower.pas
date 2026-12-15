@@ -157,7 +157,12 @@ type
     procedure DiscardResult(AValue: TMirOperand; ADecl: TMethodDecl);
     function LowerCall(ADecl: TMethodDecl; AArgs: TObjectList; const AName: string;
       ASelf: TMirOperand = nil; AVirtual: Boolean = False): TMirOperand;
+    function ClassStem(AType: TTypeDesc): string;
     function TypeInfoOf(AType: TTypeDesc): TMirOperand;
+    function LowerConstruct(AType: TTypeDesc; ADecl: TMethodDecl; AArgs: TObjectList;
+      const AName: string): TMirOperand;
+    procedure LowerFree(AStmt: TMethodCallStmt);
+    procedure LowerRaise(AStmt: TRaiseStmt);
     function LowerCompare(AExpr: TBinaryExpr): TMirOperand;
     function LowerShortCircuit(AExpr: TBinaryExpr): TMirOperand;
     function LowerDivision(AExpr: TBinaryExpr; L, R: TMirOperand): TMirOperand;
@@ -715,7 +720,9 @@ var
 begin
   Result := nil;
   FCallOwned := False;
-  if AExpr.IsConstructorCall then Unsupported('constructor call');
+  if AExpr.IsConstructorCall then
+    Exit(LowerConstruct(AExpr.ResolvedType, TMethodDecl(AExpr.ResolvedMethod), FNoArgs,
+      AExpr.FieldName));
   if AExpr.IsGlobal then Unsupported('member of a global variable');
   if AExpr.IsVarParam then Unsupported('member of a var parameter');
   if (AExpr.PropIndexExpr <> nil) and
@@ -868,23 +875,72 @@ begin
   end;
 end;
 
-{ The address of a class's type information, under the name upstream gives
-  it: the class's name, behind its unit's when the unit declares it. }
-function TLowering.TypeInfoOf(AType: TTypeDesc): TMirOperand;
-var
-  Sym: string;
+{ The stem of the symbols upstream gives a class (typeinfo_, vtable_,
+  _FieldCleanup_): the class's name, behind its unit's when the unit
+  declares it.  Found by asking which one upstream emitted. }
+function TLowering.ClassStem(AType: TTypeDesc): string;
 begin
   if (AType = nil) or (AType.Kind <> tyClass) or (AType.Name = '') or
      (Pos('<', AType.Name) >= 0) or (FEnv = nil) then
-    Unsupported('type information of something that is not a plain class');
-  Sym := '';
+    Unsupported('symbols of something that is not a plain class');
+  Result := '';
   if AType.OwningUnit <> '' then
-    Sym := 'typeinfo_' + CodegenMangle(AType.OwningUnit) + '_' + CodegenMangle(AType.Name);
-  if (Sym = '') or (not FEnv.HasSymbol(Sym)) then
-    Sym := 'typeinfo_' + CodegenMangle(AType.Name);
-  if not FEnv.HasSymbol(Sym) then
+    Result := CodegenMangle(AType.OwningUnit) + '_' + CodegenMangle(AType.Name);
+  if (Result = '') or (not FEnv.HasSymbol('typeinfo_' + Result)) then
+    Result := CodegenMangle(AType.Name);
+  if not FEnv.HasSymbol('typeinfo_' + Result) then
     Unsupported('type information of ' + AType.Name + ', which upstream did not emit');
-  Result := B.R(B.SymAddr(Sym), mtPtr);
+end;
+
+function TLowering.TypeInfoOf(AType: TTypeDesc): TMirOperand;
+begin
+  Result := B.R(B.SymAddr('typeinfo_' + ClassStem(AType)), mtPtr);
+end;
+
+{ TypeName.Create(Args): a zeroed instance with its vtable, one reference
+  taken before the constructor's body runs, then the body.  While the
+  arguments are evaluated and the body runs the instance is the frame's, so
+  a constructor that raises has it released; afterwards the reference is
+  the result's. }
+function TLowering.LowerConstruct(AType: TTypeDesc; ADecl: TMethodDecl; AArgs: TObjectList;
+  const AName: string): TMirOperand;
+var
+  RT: TRecordTypeDesc;
+  Stem, Impl: string;
+  Obj, Mark, Slot: Int;
+begin
+  if not (AType is TRecordTypeDesc) then
+    Unsupported('constructor call on something that is not a class');
+  RT := TRecordTypeDesc(AType);
+  Stem := ClassStem(AType);
+  if (not FEnv.HasSymbol('_FieldCleanup_' + Stem)) or
+     (RT.HasVTable() and not FEnv.HasSymbol('vtable_' + Stem)) then
+    Unsupported('constructor call of ' + AType.Name + ', whose symbols upstream did not emit');
+  Slot := RT.FindVTableSlot('AfterConstruction');
+  if Slot >= 0 then
+  begin
+    Impl := RT.VTableEntryAt(Slot).ImplName;
+    if (Impl <> '') and (Impl <> 'TObject_AfterConstruction') and
+       (Impl <> '$TObject_AfterConstruction') then
+      Unsupported('constructor call of a class with AfterConstruction');
+  end;
+  if (ADecl <> nil) and (ADecl.ResolvedEmitName = '') then
+    Unsupported('constructor ' + AName + ' with no resolved symbol');
+  Obj := B.Call('_ClassAlloc', mtPtr,
+    [B.Imm(RT.TotalSize(), mtI64), B.R(B.SymAddr('_FieldCleanup_' + Stem), mtPtr)]);
+  if RT.HasVTable() then
+    B.Store(mtPtr, B.R(B.SymAddr('vtable_' + Stem), mtPtr), B.R(Obj, mtPtr));
+  B.Retain(ArcKindOf(AType), B.R(Obj, mtPtr));
+  if ADecl <> nil then
+  begin
+    Mark := FHeld.Count;
+    HoldTemp(B.R(Obj, mtPtr), AType);
+    LowerCall(ADecl, AArgs, AName, B.R(Obj, mtPtr), False);
+    B.Store(mtPtr, B.Imm(0, mtPtr), B.R(B.SlotAddr(FHeld.Strings[Mark]), mtPtr));
+    FHeld.Delete(Mark);
+  end;
+  Result := B.R(Obj, mtPtr);
+  FCallOwned := True;
 end;
 
 { A comparison is made at 64 bits when either operand is 64 bits wide, with
@@ -1274,15 +1330,19 @@ begin
   else if AExpr is TMethodCallExpr then
   begin
     MC := TMethodCallExpr(AExpr);
-    if MC.IsConstructorCall then Unsupported('constructor call');
+    if MC.IsMetaclassDispatch then Unsupported('call through a metaclass');
     if MC.IsGlobal then Unsupported('member of a global variable');
     if MC.IsVarParam then Unsupported('member of a var parameter');
     if MC.IsStaticCall then Unsupported('class-level member');
-    if (MC.LoweredCall <> nil) or MC.IsMetaclassDispatch or MC.IsBuiltinToString or
+    if (MC.LoweredCall <> nil) or MC.IsBuiltinToString or
        MC.IsBuiltinInheritsFrom or MC.IsProcFieldCall then
       Unsupported('method call ' + MC.Name + ' of a kind not covered');
-    Result := LowerMemberCall(MC.ObjectName, MC.ObjExpr, nil, TMethodDecl(MC.ResolvedMethod),
-      MC.Args, MC.Name);
+    if MC.IsConstructorCall then
+      Result := LowerConstruct(MC.ResolvedClassType, TMethodDecl(MC.ResolvedMethod), MC.Args,
+        MC.Name)
+    else
+      Result := LowerMemberCall(MC.ObjectName, MC.ObjExpr, nil, TMethodDecl(MC.ResolvedMethod),
+        MC.Args, MC.Name);
     if Result = nil then
       Unsupported('procedure ' + MC.Name + ' used as a value');
     Owned := FCallOwned;
@@ -1520,6 +1580,57 @@ begin
   end;
 end;
 
+{ Obj.Free() releases the reference a variable or a field of Self holds,
+  then clears it. }
+procedure TLowering.LowerFree(AStmt: TMethodCallStmt);
+var
+  V: TLocal;
+  Addr: TMirOperand;
+  T: Int;
+begin
+  if AStmt.IsGlobal or AStmt.IsVarParam or (AStmt.Args.Count <> 0) then
+    Unsupported('Free of something that is not a local or a field of Self');
+  if AStmt.IsImplicitSelf then
+  begin
+    if (AStmt.ImplicitBaseInfo = nil) or AStmt.ImplicitBaseInfo.IsWeak or
+       AStmt.ImplicitBaseInfo.IsUnretained or (AStmt.ImplicitBaseInfo.TypeDesc = nil) or
+       (AStmt.ImplicitBaseInfo.TypeDesc.Kind <> tyClass) then
+      Unsupported('Free of a field that does not own a class instance');
+    Addr := FieldAddr(SelfValue(), AStmt.ImplicitBaseInfo);
+  end
+  else
+  begin
+    V := nil;
+    if AStmt.ObjExpr = nil then
+      V := FindVar(AStmt.ObjectName);
+    if (V = nil) or (V.Slot = '') or V.ByRef or (V.Desc = nil) or (V.Desc.Kind <> tyClass) then
+      Unsupported('Free of something that is not a local or a field of Self');
+    Addr := B.R(B.SlotAddr(V.Slot), mtPtr);
+  end;
+  T := B.Load(mtPtr, Addr);
+  B.Release(akClass, B.R(T, mtPtr));
+  B.Store(mtPtr, B.Imm(0, mtPtr), Dup(Addr));
+end;
+
+{ raise E: the exception in flight owns one reference - the one a call or a
+  constructor hands over, or one taken on a borrowed value.  _Raise does
+  not return; what follows it is never reached. }
+procedure TLowering.LowerRaise(AStmt: TRaiseStmt);
+var
+  E: TMirOperand;
+begin
+  if AStmt.Expr = nil then
+    Unsupported('raise with no operand');
+  if (AStmt.Expr.ResolvedType = nil) or (AStmt.Expr.ResolvedType.Kind <> tyClass) then
+    Unsupported('raise of something that is not a class instance');
+  E := LowerExpr(AStmt.Expr);
+  if FStmtHeld.Count > 0 then
+    Unsupported('raise of a value read through a temporary');
+  if not FOwned then
+    B.Retain(akClass, E);
+  B.Call('_Raise', mtVoid, [Dup(E)]);
+end;
+
 procedure TLowering.LowerStmts(AStmts: TObjectList);
 var
   I: Int;
@@ -1660,12 +1771,23 @@ begin
     if (MS.LoweredCall <> nil) or MS.IsBuiltinToString or MS.IsMetaclassDispatch or
        MS.IsProcFieldCall then
       Unsupported('method call ' + MS.Name + ' of a kind not covered');
-    Base := nil;
-    if MS.IsImplicitSelf then
-      Base := MS.ImplicitBaseInfo;
-    Cond := LowerMemberCall(MS.ObjectName, MS.ObjExpr, Base, TMethodDecl(MS.ResolvedMethod),
-      MS.Args, MS.Name);
-    DiscardResult(Cond, TMethodDecl(MS.ResolvedMethod));
+    if (MS.ResolvedMethod = nil) and SameText(MS.Name, 'Free') then
+      LowerFree(MS)
+    else
+    begin
+      Base := nil;
+      if MS.IsImplicitSelf then
+        Base := MS.ImplicitBaseInfo;
+      Cond := LowerMemberCall(MS.ObjectName, MS.ObjExpr, Base, TMethodDecl(MS.ResolvedMethod),
+        MS.Args, MS.Name);
+      DiscardResult(Cond, TMethodDecl(MS.ResolvedMethod));
+    end;
+  end
+  else if AStmt is TRaiseStmt then
+    LowerRaise(TRaiseStmt(AStmt))
+  else if (AStmt is TInheritedCallStmt) and (TInheritedCallStmt(AStmt).ResolvedMethod = nil) then
+  begin
+    { inherited on a method TObject has no body for does nothing }
   end
   else if AStmt is TInheritedCallStmt then
   begin

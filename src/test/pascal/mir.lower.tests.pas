@@ -46,6 +46,8 @@ type
     procedure TestStringLiteralIsAPooledImmortalString;
     procedure TestLiteralUpstreamDidNotPoolIsRefused;
     procedure TestIsAsksTheRuntime;
+    procedure TestConstructorCallHoldsTheInstanceWhileTheBodyRuns;
+    procedure TestRaiseOfABorrowedObjectRetainsIt;
     procedure TestEmitterFramesEveryRegister;
   end;
 
@@ -86,7 +88,8 @@ end;
 
 function TTestEnv.HasSymbol(const AName: string): Boolean;
 begin
-  Result := AName = 'typeinfo_TBox';
+  Result := (AName = 'typeinfo_TBox') or (AName = 'vtable_TBox') or
+    (AName = '_FieldCleanup_TBox');
 end;
 
 constructor TAnalysed.Create(const ASource: string);
@@ -923,6 +926,75 @@ procedure TMirLowerTests.TestIsAsksTheRuntime;
 begin
   AssertContains('%5 = symaddr @typeinfo_TBox', Lower(STR_SOURCE, 'IsBox'));
   AssertContains('%6 = call i8 @_IsInstance(ptr %4, ptr %5)', Lower(STR_SOURCE, 'IsBox'));
+end;
+
+const
+  CTOR_SOURCE = '''
+    program P;
+    type
+      TBox = class
+      public
+        FSize: Int;
+        constructor Create(ASize: Int);
+        function Size: Int; virtual;
+      end;
+    constructor TBox.Create(ASize: Int);
+    begin
+      FSize := ASize;
+    end;
+    function TBox.Size: Int;
+    begin
+      Result := FSize;
+    end;
+    function Make(N: Int): TBox;
+    begin
+      Result := TBox.Create(N);
+    end;
+    procedure Fail(B: TBox);
+    begin
+      raise B;
+    end;
+    begin
+    end.
+    ''';
+
+procedure TMirLowerTests.TestConstructorCallHoldsTheInstanceWhileTheBodyRuns;
+begin
+  AssertEquals(Trim('''
+    func @Make(%0: i64): ptr {
+      slot $tmp1 8 8 managed class
+      slot $result 8 8 managed class
+    entry:
+      %1 = symaddr @_FieldCleanup_TBox
+      %2 = call ptr @_ClassAlloc(i64 16, ptr %1)
+      %3 = symaddr @vtable_TBox
+      store ptr %3, %2
+      retain class %2
+      %4 = slotaddr $tmp1
+      store ptr %2, %4
+      call void @TBox_Create(ptr %2, i64 %0)
+      %5 = slotaddr $tmp1
+      store ptr 0, %5
+      %6 = slotaddr $result
+      %7 = load ptr, %6
+      release class %7
+      store ptr %2, %6
+      br exit
+    exit:
+      %8 = slotaddr $result
+      %9 = load ptr, %8
+      ret ptr %9
+    }
+    '''), Lower(CTOR_SOURCE, 'Make'));
+end;
+
+procedure TMirLowerTests.TestRaiseOfABorrowedObjectRetainsIt;
+var
+  T: string;
+begin
+  T := Lower(CTOR_SOURCE, 'Fail');
+  AssertContains('retain class %3', T);
+  AssertContains('call void @_Raise(ptr %3)', T);
 end;
 
 procedure TMirLowerTests.TestEmitterFramesEveryRegister;
