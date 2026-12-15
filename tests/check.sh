@@ -151,19 +151,23 @@ if [ "$1" = "--self" ]; then
   ./blaise.ir --source "$SRC/Blaise.pas" --unit-path "$SRC" --unit-path "$STD" --rtl-src "$SRC" --no-incremental --output blaise.byir
   cmp blaise.up blaise.byir
   echo "ok  self: the compiler with IR routines ($(tail -1 self.rep)) rebuilds the compiler identically"
-  # The same compiler with and without IR routines, compiling one program:
-  # the blocks still allocated at the end must be as many.  The totals are
-  # not compared: they move by a few blocks from one run to the next,
-  # whichever compiler runs.
+  # The same compiler with and without IR routines, compiling one program,
+  # must allocate and free exactly as many blocks.  Both outputs exist
+  # before either runs: the compiler lists the working directory, at three
+  # allocations a file, so a file one run leaves behind would show in the
+  # other's count.
   if command -v gdb > /dev/null; then
-    live() { "$HERE/tests/heapcount.sh" "$@" | awk '{ print $1 - $3, $2 - $4 }'; }
-    U="$(live ./blaise.up --source formats.pas --unit-path "$STD" --no-incremental --output heap.up)"
-    M="$(live ./blaise.ir --source formats.pas --unit-path "$STD" --no-incremental --output heap.ir)"
+    # A compiler's first run builds its cache of the runtime, which shows
+    # in the counts too: each runs once before it is counted.
+    ./blaise.up --source formats.pas --unit-path "$STD" --rtl-src "$SRC" --no-incremental --output heap.up > /dev/null
+    ./blaise.ir --source formats.pas --unit-path "$STD" --rtl-src "$SRC" --no-incremental --output heap.ir > /dev/null
+    U="$("$HERE/tests/heapcount.sh" ./blaise.up --source formats.pas --unit-path "$STD" --rtl-src "$SRC" --no-incremental --output heap.up)"
+    M="$("$HERE/tests/heapcount.sh" ./blaise.ir --source formats.pas --unit-path "$STD" --rtl-src "$SRC" --no-incremental --output heap.ir)"
     if [ "$U" != "$M" ] || [ -z "$U" ]; then
-      echo "FAIL heap: the compiler with IR routines ends with other blocks allocated: without $U, with $M"
+      echo "FAIL heap: the compiler with IR routines allocates and frees differently: without $U, with $M"
       exit 1
     fi
     cmp heap.up heap.ir
-    echo "ok  heap: the compiler with IR routines ends a compilation with as many blocks allocated ($U)"
+    echo "ok  heap: the compiler with IR routines allocates and frees as many blocks in a compilation ($U)"
   fi
 fi
