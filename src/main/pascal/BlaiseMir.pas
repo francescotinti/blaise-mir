@@ -144,6 +144,25 @@ var
 { Route one routine through the IR: lower it, verify the result, emit its
   body and splice it over the upstream one.  A routine the IR does not cover
   yet keeps its upstream body; the reason goes to the report. }
+type
+  { Answers the lowering from the assembly upstream produced. }
+  TAsmEnv = class(TMirEnv)
+  public
+    Module: TAsmModule;     { not owned }
+    function StringLabel(const AValue: string): string; override;
+    function HasSymbol(const AName: string): Boolean; override;
+  end;
+
+function TAsmEnv.StringLabel(const AValue: string): string;
+begin
+  Result := Module.StringLabel(AValue);
+end;
+
+function TAsmEnv.HasSymbol(const AName: string): Boolean;
+begin
+  Result := Module.HasLabel(AName);
+end;
+
 procedure MirRoutine(ADecl: TMethodDecl; AModule: TAsmModule; ACPU: TTargetCPU);
 var
   Fn: TMirFunction;
@@ -151,6 +170,7 @@ var
   Target: TAsmRoutine;
   Unw: TUnwRoutine;
   Why, Shown: string;
+  Env: TAsmEnv;
 begin
   if (MirOnly <> '') and (not SameText(MirOnly, ADecl.Name)) then
     Exit;
@@ -161,7 +181,13 @@ begin
   Body := TStringList.Create();
   try
     try
-      Fn := LowerRoutine(ADecl);
+      Env := TAsmEnv.Create();
+      Env.Module := AModule;
+      try
+        Fn := LowerRoutine(ADecl, Env);
+      finally
+        Env.Free();
+      end;
       Errs := TStringList.Create();
       MirVerifyFunction(Fn, Errs);
       if Errs.Count > 0 then

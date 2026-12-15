@@ -43,6 +43,9 @@ type
     procedure TestFieldOfSelfIsLoadedAtItsWidth;
     procedure TestVirtualMethodIsCalledThroughTheVTable;
     procedure TestStoringAFieldRetainsTheNewValueAndReleasesTheOld;
+    procedure TestStringLiteralIsAPooledImmortalString;
+    procedure TestLiteralUpstreamDidNotPoolIsRefused;
+    procedure TestIsAsksTheRuntime;
     procedure TestEmitterFramesEveryRegister;
   end;
 
@@ -54,6 +57,13 @@ uses
 
 type
   { Keeps the analysed program alive while a test looks at it. }
+  { A pool with the literals 'hello' and '', and the class TBox. }
+  TTestEnv = class(TMirEnv)
+  public
+    function StringLabel(const AValue: string): string; override;
+    function HasSymbol(const AName: string): Boolean; override;
+  end;
+
   TAnalysed = class
   public
     Lexer: TLexer;
@@ -63,6 +73,21 @@ type
     constructor Create(const ASource: string);
     function Routine(const AName: string): TMethodDecl;
   end;
+
+function TTestEnv.StringLabel(const AValue: string): string;
+begin
+  if AValue = 'hello' then
+    Result := '__s7'
+  else if AValue = '' then
+    Result := '__s0'
+  else
+    Result := '';
+end;
+
+function TTestEnv.HasSymbol(const AName: string): Boolean;
+begin
+  Result := AName = 'typeinfo_TBox';
+end;
 
 constructor TAnalysed.Create(const ASource: string);
 begin
@@ -99,9 +124,12 @@ var
   A: TAnalysed;
   F: TMirFunction;
   E: TStringList;
+  Env: TTestEnv;
 begin
   A := TAnalysed.Create(ASource);
-  F := LowerRoutine(A.Routine(ARoutine));
+  Env := TTestEnv.Create();
+  F := LowerRoutine(A.Routine(ARoutine), Env);
+  Env.Free();
   E := TStringList.Create();
   MirVerifyFunction(F, E);
   AssertEquals('the lowered function verifies', '', Trim(E.Text));
@@ -113,15 +141,18 @@ end;
 function TMirLowerTests.Refusal(const ASource, ARoutine: string): string;
 var
   A: TAnalysed;
+  Env: TTestEnv;
 begin
   Result := '';
   A := TAnalysed.Create(ASource);
+  Env := TTestEnv.Create();
   try
-    LowerRoutine(A.Routine(ARoutine)).Free();
+    LowerRoutine(A.Routine(ARoutine), Env).Free();
   except
     on E: EMirUnsupported do
       Result := E.Message;
   end;
+  Env.Free();
 end;
 
 procedure TMirLowerTests.TestRecursiveFunction;
@@ -841,6 +872,57 @@ begin
       ret void
     }
     '''), Lower(BOX_SOURCE, 'TBox.Link'));
+end;
+
+const
+  STR_SOURCE = '''
+    program P;
+    type
+      TBox = class
+      end;
+    function IsHello(const S: string): Boolean;
+    begin
+      Result := S <> 'hello';
+    end;
+    function Other(const S: string): Boolean;
+    begin
+      Result := S = 'not pooled';
+    end;
+    function IsBox(O: TObject): Boolean;
+    begin
+      Result := O is TBox;
+    end;
+    begin
+    end.
+    ''';
+
+procedure TMirLowerTests.TestStringLiteralIsAPooledImmortalString;
+begin
+  AssertEquals(Trim('''
+    func @IsHello(%0: ptr): i8 {
+    entry:
+      %1 = copy i8 0
+      %2 = symaddr @__s7
+      %3 = add ptr %2, 24
+      %4 = call i8 @_StringEquals(ptr %0, ptr %3)
+      %5 = xor i8 %4, 1
+      %1 = copy i8 %5
+      br exit
+    exit:
+      ret i8 %1
+    }
+    '''), Lower(STR_SOURCE, 'IsHello'));
+end;
+
+procedure TMirLowerTests.TestLiteralUpstreamDidNotPoolIsRefused;
+begin
+  AssertEquals('string literal upstream did not pool', Refusal(STR_SOURCE, 'Other'));
+end;
+
+procedure TMirLowerTests.TestIsAsksTheRuntime;
+begin
+  AssertContains('%5 = symaddr @typeinfo_TBox', Lower(STR_SOURCE, 'IsBox'));
+  AssertContains('%6 = call i8 @_IsInstance(ptr %4, ptr %5)', Lower(STR_SOURCE, 'IsBox'));
 end;
 
 procedure TMirLowerTests.TestEmitterFramesEveryRegister;

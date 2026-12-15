@@ -59,8 +59,20 @@ uses
 type
   EMirUnsupported = class(Exception);
 
-{ The caller owns the result.  Raises EMirUnsupported. }
-function LowerRoutine(ADecl: TMethodDecl): TMirFunction;
+type
+  { What the lowering asks of the program the routine is part of.  The
+    string literals and the type information stay upstream's: a routine
+    refers to them by the labels upstream gave them. }
+  TMirEnv = class
+  public
+    { The label of the pooled literal AValue, '' when there is none. }
+    function StringLabel(const AValue: string): string; virtual;
+    function HasSymbol(const AName: string): Boolean; virtual;
+  end;
+
+{ The caller owns the result.  Raises EMirUnsupported.  Without AEnv a
+  routine that needs a literal or a type's symbol is refused. }
+function LowerRoutine(ADecl: TMethodDecl; AEnv: TMirEnv = nil): TMirFunction;
 
 { The assembly symbol of a routine, as the upstream backend names it. }
 function MirRoutineSymbol(ADecl: TMethodDecl): string;
@@ -101,6 +113,7 @@ type
                                     the statement, or its condition, is done }
     FStmtKinds: array of TMirArcKind;
     FSelfReg: Int;                { -1 outside a method }
+    FEnv: TMirEnv;                { not owned; may be nil }
     FNoArgs: TObjectList;
     procedure Unsupported(const AWhat: string);
     function ValueType(AType: TTypeDesc; const AWhat: string): TMirType;
@@ -142,6 +155,7 @@ type
     procedure DiscardResult(AValue: TMirOperand; ADecl: TMethodDecl);
     function LowerCall(ADecl: TMethodDecl; AArgs: TObjectList; const AName: string;
       ASelf: TMirOperand = nil; AVirtual: Boolean = False): TMirOperand;
+    function TypeInfoOf(AType: TTypeDesc): TMirOperand;
     function LowerCompare(AExpr: TBinaryExpr): TMirOperand;
     function LowerShortCircuit(AExpr: TBinaryExpr): TMirOperand;
     function LowerDivision(AExpr: TBinaryExpr; L, R: TMirOperand): TMirOperand;
@@ -827,6 +841,25 @@ begin
   end;
 end;
 
+{ The address of a class's type information, under the name upstream gives
+  it: the class's name, behind its unit's when the unit declares it. }
+function TLowering.TypeInfoOf(AType: TTypeDesc): TMirOperand;
+var
+  Sym: string;
+begin
+  if (AType = nil) or (AType.Kind <> tyClass) or (AType.Name = '') or
+     (Pos('<', AType.Name) >= 0) or (FEnv = nil) then
+    Unsupported('type information of something that is not a plain class');
+  Sym := '';
+  if AType.OwningUnit <> '' then
+    Sym := 'typeinfo_' + CodegenMangle(AType.OwningUnit) + '_' + CodegenMangle(AType.Name);
+  if (Sym = '') or (not FEnv.HasSymbol(Sym)) then
+    Sym := 'typeinfo_' + CodegenMangle(AType.Name);
+  if not FEnv.HasSymbol(Sym) then
+    Unsupported('type information of ' + AType.Name + ', which upstream did not emit');
+  Result := B.R(B.SymAddr(Sym), mtPtr);
+end;
+
 { A comparison is made at 64 bits when either operand is 64 bits wide, with
   a narrow operand brought to its own type first; otherwise it looks at the
   low 32 bits of both.  It is unsigned when either operand is. }
@@ -847,8 +880,18 @@ begin
     Unsupported('comparison of a call''s managed result');
   if L.Typ <> R.Typ then
     Unsupported('comparison of operands of different kinds');
-  if (LT = nil) or (RT = nil) or (LT.Kind = tyString) or (RT.Kind = tyString) then
-    Unsupported('comparison of strings');
+  if (LT = nil) or (RT = nil) then
+    Unsupported('comparison of untyped operands');
+  if (LT.Kind = tyString) or (RT.Kind = tyString) then
+  begin
+    { by content; the runtime answers a Boolean }
+    if (LT.Kind <> RT.Kind) or not (AExpr.Op in [boEQ, boNE]) then
+      Unsupported('ordering of strings');
+    Result := B.R(B.Call('_StringEquals', mtI8, [L, R]), mtI8);
+    if AExpr.Op = boNE then
+      Result := B.R(B.Binary(moXor, mtI8, Result, B.Imm(1, mtI8)), mtI8);
+    Exit;
+  end;
   Unsigned := IsUnsignedType(LT) or IsUnsignedType(RT) or
     (LT.Kind in [tyPointer, tyClass, tyInterface, tyString, tyDynArray, tyProcedural]);
   case AExpr.Op of
@@ -1030,10 +1073,37 @@ begin
   if ACall.IsTypeCast then
   begin
     { a cast between integer types re-extends the value from the target }
+    if (ArgType <> nil) and (ACall.ResolvedType <> nil) and
+       (ArgType.Kind in [tyClass, tyPointer, tyNil]) and
+       (ACall.ResolvedType.Kind in [tyClass, tyPointer]) then
+    begin
+      { between class references and pointers the value is the same }
+      Result := LowerExpr(TASTExpr(ACall.Args.Items[0]));
+      if FOwned then
+        Unsupported('cast of a call''s result to ' + ACall.Name);
+      Exit;
+    end;
     if (KindOf(ArgType) <> vkInt) or (KindOf(ACall.ResolvedType) <> vkInt) then
       Unsupported('cast to ' + ACall.Name);
     Result := Narrow(LowerExpr(TASTExpr(ACall.Args.Items[0])), ACall.ResolvedType);
   end
+  else if SameText(ACall.Name, 'Length') and (ArgType <> nil) and (ArgType.Kind = tyString) then
+  begin
+    Arg := LowerExpr(TASTExpr(ACall.Args.Items[0]));
+    if FOwned then
+      Unsupported('Length of a call''s result');
+    Result := B.R(B.Call('_StringLength', mtI64, [Arg]), mtI64);
+  end
+  else if SameText(ACall.Name, 'Pointer') and (ArgType <> nil) and
+          (ArgType.Kind in [tyClass, tyPointer, tyNil]) then
+  begin
+    Result := LowerExpr(TASTExpr(ACall.Args.Items[0]));
+    if FOwned then
+      Unsupported('cast of a call''s result to Pointer');
+  end
+  else if SameText(ACall.Name, 'Ord') and (ACall.Args.Items[0] is TStringLiteral) and
+          (Length(TStringLiteral(ACall.Args.Items[0]).Value) = 1) then
+    Result := B.Imm(Ord(TStringLiteral(ACall.Args.Items[0]).Value[0]), mtI64)
   else if SameText(ACall.Name, 'Ord') then
   begin
     Arg := LowerExpr(TASTExpr(ACall.Args.Items[0]));
@@ -1063,6 +1133,7 @@ var
   MC: TMethodCallExpr;
   Inner: TMirOperand;
   Owned: Boolean;
+  Lbl: string;
 begin
   Result := nil;
   Owned := False;
@@ -1071,6 +1142,33 @@ begin
     if (AExpr.ResolvedType <> nil) and (KindOf(AExpr.ResolvedType) <> vkInt) then
       Unsupported('integer literal of type ' + AExpr.ResolvedType.Name);
     Result := B.Imm(TIntLiteral(AExpr).Value, mtI64);
+  end
+  else if AExpr is TStringLiteral then
+  begin
+    if TStringLiteral(AExpr).IsCharCoerce then
+      Result := B.Imm(TStringLiteral(AExpr).CharOrdValue, mtI64)
+    else
+    begin
+      { an immortal string of upstream's pool: the value points past the
+        24-byte header }
+      if (AExpr.ResolvedType = nil) or (AExpr.ResolvedType.Kind <> tyString) or (FEnv = nil) then
+        Unsupported('string literal that is not a string');
+      Lbl := FEnv.StringLabel(TStringLiteral(AExpr).Value);
+      if Lbl = '' then
+        Unsupported('string literal upstream did not pool');
+      Result := B.R(B.Binary(moAdd, mtPtr, B.R(B.SymAddr(Lbl), mtPtr), B.Imm(24, mtPtr)), mtPtr);
+    end;
+  end
+  else if AExpr is TIsExpr then
+  begin
+    if (TIsExpr(AExpr).ResolvedTargetType = nil) or
+       (TIsExpr(AExpr).ResolvedTargetType.Kind <> tyClass) then
+      Unsupported('is with a target that is not a class');
+    Inner := LowerExpr(TIsExpr(AExpr).Obj);
+    if FOwned or (Inner.Typ <> mtPtr) then
+      Unsupported('is on a call''s result');
+    Result := B.R(B.Call('_IsInstance', mtI8,
+      [Inner, TypeInfoOf(TIsExpr(AExpr).ResolvedTargetType)]), mtI8);
   end
   else if AExpr is TNilLiteral then
     Result := B.Imm(0, mtPtr)
@@ -1651,11 +1749,22 @@ begin
   end;
 end;
 
-function LowerRoutine(ADecl: TMethodDecl): TMirFunction;
+function TMirEnv.StringLabel(const AValue: string): string;
+begin
+  Result := '';
+end;
+
+function TMirEnv.HasSymbol(const AName: string): Boolean;
+begin
+  Result := False;
+end;
+
+function LowerRoutine(ADecl: TMethodDecl; AEnv: TMirEnv): TMirFunction;
 var
   L: TLowering;
 begin
   L := TLowering.Create(ADecl);
+  L.FEnv := AEnv;
   try
     Result := L.Run();
   finally
