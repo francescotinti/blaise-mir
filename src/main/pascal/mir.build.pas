@@ -55,6 +55,7 @@ type
     { Call with the operands of AArgs, which hands them over (pass a list
       that does not own its items). }
     function CallList(const ASym: string; ATyp: TMirType; AArgs: TObjectList): Int;
+    function CallIndList(ACallee: TMirOperand; ATyp: TMirType; AArgs: TObjectList): Int;
     procedure Retain(AKind: TMirArcKind; AValue: TMirOperand);
     procedure Release(AKind: TMirArcKind; AValue: TMirOperand);
     procedure BoundsCheck(AIndex, ALength: TMirOperand);
@@ -257,6 +258,19 @@ var
 begin
   I := Emit(moCall, ATyp, ATyp <> mtVoid);
   I.Sym := ASym;
+  for K := 0 to AArgs.Count - 1 do
+    I.Args.Add(AArgs.Items[K]);
+  Result := I.Dest;
+end;
+
+function TMirBuilder.CallIndList(ACallee: TMirOperand; ATyp: TMirType;
+  AArgs: TObjectList): Int;
+var
+  I: TMirInstr;
+  K: Int;
+begin
+  I := Emit(moCallInd, ATyp, ATyp <> mtVoid);
+  I.Args.Add(ACallee);
   for K := 0 to AArgs.Count - 1 do
     I.Args.Add(AArgs.Items[K]);
   Result := I.Dest;

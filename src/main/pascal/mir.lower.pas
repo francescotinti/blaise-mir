@@ -12,8 +12,9 @@ unit mir.lower;
   covered raises EMirUnsupported, naming the construct, and the caller leaves
   that routine to the upstream backend.  Covered today:
 
-    * standalone routines (not methods, nested or generic) with up to six
-      parameters;
+    * standalone routines and the methods of classes, constructors and
+      destructors included (not nested, generic, static or record methods),
+      with up to six parameters, Self counted;
     * values of the integer types of every width, enumerations, Boolean,
       unmanaged pointers, class references and strings, as parameters (by
       value, const, var or out), locals and results;
@@ -21,7 +22,11 @@ unit mir.lower;
       begin..end, Inc and Dec;
     * integer arithmetic including div, mod and the shifts, comparisons,
       short-circuit Boolean operators, Ord and casts between integer types;
-    * direct calls passing arguments by value.
+    * fields of class instances, read and written, also through an implicit
+      Self;
+    * direct calls passing arguments by value; method calls, dispatched
+      through the vtable when the method is virtual; inherited calls; reads
+      of properties backed by a getter.
 
   Integer semantics follow the upstream backends ("Integer expression width"
   in upstream's docs/language-rationale.adoc): an integer expression is
@@ -87,7 +92,13 @@ type
     FOwned: Boolean;              { the value LowerExpr just returned is a
                                     reference this routine must release or
                                     hand on }
+    FCallOwned: Boolean;          { the same, for what LowerCall returned }
     FTemps: Int;
+    FHeld: TStringList;           { slots of the temporaries held for the
+                                    calls being lowered, innermost last }
+    FHeldKinds: array of TMirArcKind;
+    FSelfReg: Int;                { -1 outside a method }
+    FNoArgs: TObjectList;
     procedure Unsupported(const AWhat: string);
     function ValueType(AType: TTypeDesc; const AWhat: string): TMirType;
     function OwnedType(AType: TTypeDesc; const AWhat: string): TMirType;
@@ -105,10 +116,26 @@ type
     function SlotValue(const ASlot: string): TMirOperand;
     procedure StoreManaged(AAddr: TMirOperand; AKind: TMirArcKind; AValue: TMirOperand;
       AOwned: Boolean);
+    function LoadAt(AAddr: TMirOperand; AType: TTypeDesc; const AWhat: string): TMirOperand;
+    procedure StoreAt(AAddr: TMirOperand; AType: TTypeDesc; AValue: TMirOperand;
+      AOwned, AUnretained: Boolean; const AWhat: string);
     function ReadVar(AVar: TLocal): TMirOperand;
     procedure WriteVar(AVar: TLocal; AValue: TMirOperand; AOwned: Boolean;
       const AWhat: string);
-    function LowerCall(ADecl: TMethodDecl; AArgs: TObjectList; const AName: string): TMirOperand;
+    procedure HoldTemp(AValue: TMirOperand; AType: TTypeDesc);
+    procedure DropTemps(AMark: Int);
+    function SelfValue: TMirOperand;
+    function FieldAddr(ABase: TMirOperand; AField: TFieldInfo): TMirOperand;
+    function LowerReceiver(const AName: string; AExpr: TASTExpr; AImplicitBase: TFieldInfo;
+      out AType: TTypeDesc): TMirOperand;
+    function LowerMemberCall(const AName: string; AExpr: TASTExpr; AImplicitBase: TFieldInfo;
+      ADecl: TMethodDecl; AArgs: TObjectList; const AMember: string): TMirOperand;
+    function LowerFieldAccess(AExpr: TFieldAccessExpr): TMirOperand;
+    procedure LowerFieldAssignment(AStmt: TFieldAssignment);
+    procedure DiscardResult(AValue: TMirOperand; ADecl: TMethodDecl);
+    function LowerCall(ADecl: TMethodDecl; AArgs: TObjectList; const AName: string;
+      ASelf: TMirOperand = nil; ASelfOwnedType: TTypeDesc = nil;
+      AVirtual: Boolean = False): TMirOperand;
     function LowerCompare(AExpr: TBinaryExpr): TMirOperand;
     function LowerShortCircuit(AExpr: TBinaryExpr): TMirOperand;
     function LowerDivision(AExpr: TBinaryExpr; L, R: TMirOperand): TMirOperand;
@@ -245,12 +272,17 @@ begin
   FVars := TObjectList.Create(True);
   FBreakTo := TStringList.Create();
   FContinueTo := TStringList.Create();
+  FHeld := TStringList.Create();
+  FNoArgs := TObjectList.Create(False);
+  FSelfReg := -1;
   FLabels := 0;
   FOpen := False;
 end;
 
 destructor TLowering.Destroy;
 begin
+  FNoArgs.Free();
+  FHeld.Free();
   FContinueTo.Free();
   FBreakTo.Free();
   FVars.Free();
@@ -290,8 +322,9 @@ var
   I: Int;
   P: TMethodParam;
 begin
-  if ADecl.OwnerTypeName <> '' then
-    Unsupported('method ' + ADecl.OwnerTypeName + '.' + ADecl.Name);
+  if (ADecl.OwnerTypeName <> '') and
+     (ADecl.IsRecordMethod or ADecl.IsStatic or ADecl.IsOperator) then
+    Unsupported('record or static method ' + ADecl.OwnerTypeName + '.' + ADecl.Name);
   if (ADecl.TypeParams <> nil) or (ADecl.OwnerTypeParams <> nil) then
     Unsupported('generic routine ' + ADecl.Name);
   if ADecl.IsVarArgs or ADecl.IsExternal then
@@ -299,7 +332,8 @@ begin
   if (ADecl.EnclosingDecl <> nil) or ADecl.IsAnonThunk or
      ((ADecl.CapturedVars <> nil) and (ADecl.CapturedVars.Count > 0)) then
     Unsupported('nested routine or closure ' + ADecl.Name);
-  if ADecl.Params.Count > 6 then
+  if (ADecl.Params.Count > 6) or
+     ((ADecl.Params.Count = 6) and (ADecl.OwnerTypeName <> '')) then
     Unsupported('more than six parameters in ' + ADecl.Name);
   for I := 0 to ADecl.Params.Count - 1 do
   begin
@@ -436,78 +470,302 @@ begin
   B.Store(mtPtr, AValue, AAddr);
 end;
 
-function TLowering.ReadVar(AVar: TLocal): TMirOperand;
+{ The value of type AType stored at AAddr, extended as a variable of that
+  type is. }
+function TLowering.LoadAt(AAddr: TMirOperand; AType: TTypeDesc; const AWhat: string): TMirOperand;
 var
   Stored: TMirType;
   V: Int;
 begin
-  if AVar.Slot <> '' then
-    Exit(SlotValue(AVar.Slot));
-  if not AVar.ByRef then
-    Exit(B.R(AVar.Reg, ValueType(AVar.Desc, 'variable')));
-  Stored := StorageType(AVar.Desc);
-  V := B.Load(Stored, B.R(AVar.Reg, mtPtr));
-  if (KindOf(AVar.Desc) <> vkInt) or (Stored = mtI64) then
+  ValueType(AType, AWhat);
+  Stored := StorageType(AType);
+  V := B.Load(Stored, AAddr);
+  if (KindOf(AType) <> vkInt) or (Stored = mtI64) then
     Result := B.R(V, Stored)
-  else if IsUnsignedType(AVar.Desc) then
+  else if IsUnsignedType(AType) then
     Result := B.R(B.Convert(moZExt, mtI64, B.R(V, Stored)), mtI64)
   else
     Result := B.R(B.Convert(moSExt, mtI64, B.R(V, Stored)), mtI64);
 end;
 
-procedure TLowering.WriteVar(AVar: TLocal; AValue: TMirOperand; AOwned: Boolean;
-  const AWhat: string);
+{ Stores AValue at AAddr, where a variable or field of type AType lives. }
+procedure TLowering.StoreAt(AAddr: TMirOperand; AType: TTypeDesc; AValue: TMirOperand;
+  AOwned, AUnretained: Boolean; const AWhat: string);
 var
   Want, Stored: TMirType;
 begin
+  Want := ValueType(AType, AWhat);
+  if AValue.Typ <> Want then
+    Unsupported(AWhat + ' with a conversion from ' + MirTypeName(AValue.Typ) +
+      ' to ' + MirTypeName(Want));
+  if IsManaged(AType) and (not AUnretained) then
+  begin
+    StoreManaged(AAddr, ArcKindOf(AType), AValue, AOwned);
+    Exit;
+  end;
+  if AOwned then
+    Unsupported(AWhat + ' of a call''s result to an unretained reference');
+  Stored := StorageType(AType);
+  if Stored = Want then
+    B.Store(Stored, AValue, AAddr)
+  else if AValue.IsReg then
+    B.Store(Stored, B.R(B.Convert(moTrunc, Stored, AValue), Stored), AAddr)
+  else
+    B.Store(Stored, B.Imm(WrapConst(AValue.Value, ByteSizeOf(AType), False), Stored), AAddr);
+end;
+
+function TLowering.ReadVar(AVar: TLocal): TMirOperand;
+begin
+  if AVar.Slot <> '' then
+    Result := SlotValue(AVar.Slot)
+  else if AVar.ByRef then
+    Result := LoadAt(B.R(AVar.Reg, mtPtr), AVar.Desc, 'variable')
+  else
+    Result := B.R(AVar.Reg, ValueType(AVar.Desc, 'variable'));
+end;
+
+procedure TLowering.WriteVar(AVar: TLocal; AValue: TMirOperand; AOwned: Boolean;
+  const AWhat: string);
+var
+  Want: TMirType;
+begin
+  if (AVar.Slot <> '') or AVar.ByRef then
+  begin
+    StoreAt(AddrOf(AVar), AVar.Desc, AValue, AOwned, False, AWhat);
+    Exit;
+  end;
   Want := ValueType(AVar.Desc, AWhat);
   if AValue.Typ <> Want then
     Unsupported(AWhat + ' with a conversion from ' + MirTypeName(AValue.Typ) +
       ' to ' + MirTypeName(Want));
   if IsManaged(AVar.Desc) then
-  begin
-    if (AVar.Slot = '') and (not AVar.ByRef) then
-      Unsupported(AWhat + ' to a const parameter');
-    StoreManaged(AddrOf(AVar), ArcKindOf(AVar.Desc), AValue, AOwned);
-    Exit;
-  end;
-  if not AVar.ByRef then
-  begin
-    B.CopyTo(AVar.Reg, Want, Narrow(AValue, AVar.Desc));
-    Exit;
-  end;
-  Stored := StorageType(AVar.Desc);
-  if Stored = Want then
-    B.Store(Stored, AValue, B.R(AVar.Reg, mtPtr))
-  else if AValue.IsReg then
-    B.Store(Stored, B.R(B.Convert(moTrunc, Stored, AValue), Stored), B.R(AVar.Reg, mtPtr))
-  else
-    B.Store(Stored, B.Imm(WrapConst(AValue.Value, ByteSizeOf(AVar.Desc), False), Stored),
-      B.R(AVar.Reg, mtPtr));
+    Unsupported(AWhat + ' to a const parameter');
+  B.CopyTo(AVar.Reg, Want, Narrow(AValue, AVar.Desc));
 end;
 
-{ Returns nil for a procedure. }
-function TLowering.LowerCall(ADecl: TMethodDecl; AArgs: TObjectList;
-  const AName: string): TMirOperand;
+{ Keeps a reference this routine owns only until the call being lowered
+  returns, in a managed slot of its own, so that an exception in that call
+  does not leak it.  The slot goes ahead of the variables' slots: an
+  unwinding exception releases the temporaries of the abandoned call first,
+  as upstream does. }
+procedure TLowering.HoldTemp(AValue: TMirOperand; AType: TTypeDesc);
+var
+  Slot: string;
+begin
+  if not IsManaged(AType) then
+    Unsupported('owned value that is not a class reference or a string');
+  Slot := 'tmp' + IntToStr(FTemps + 1);
+  B.AddManagedSlot(Slot, ArcKindOf(AType), FTemps);
+  Inc(FTemps);
+  B.Store(mtPtr, Dup(AValue), B.R(B.SlotAddr(Slot), mtPtr));
+  FHeld.Add(Slot);
+  SetLength(FHeldKinds, FHeld.Count);
+  FHeldKinds[FHeld.Count - 1] := ArcKindOf(AType);
+end;
+
+{ Releases the temporaries held since AMark.  Each slot is emptied before
+  the release, so that a destructor that raises does not have the unwinder
+  release the value again. }
+procedure TLowering.DropTemps(AMark: Int);
+var
+  I, T: Int;
+  Addr: TMirOperand;
+begin
+  for I := AMark to FHeld.Count - 1 do
+  begin
+    Addr := B.R(B.SlotAddr(FHeld.Strings[I]), mtPtr);
+    T := B.Load(mtPtr, Addr);
+    B.Store(mtPtr, B.Imm(0, mtPtr), Dup(Addr));
+    B.Release(FHeldKinds[I], B.R(T, mtPtr));
+  end;
+  while FHeld.Count > AMark do
+    FHeld.Delete(FHeld.Count - 1);
+end;
+
+function TLowering.SelfValue: TMirOperand;
+begin
+  if FSelfReg < 0 then
+    Unsupported('Self outside a method');
+  Result := B.R(FSelfReg, mtPtr);
+end;
+
+function TLowering.FieldAddr(ABase: TMirOperand; AField: TFieldInfo): TMirOperand;
+begin
+  if AField.Offset = 0 then
+    Result := ABase
+  else
+    Result := B.R(B.Binary(moAdd, mtPtr, ABase, B.Imm(AField.Offset, mtPtr)), mtPtr);
+end;
+
+{ The object a member is reached through: an expression, a field of Self, or
+  a variable by name.  AType is nil for Self, which is a class instance.
+  FOwned tells whether the routine owns the reference. }
+function TLowering.LowerReceiver(const AName: string; AExpr: TASTExpr;
+  AImplicitBase: TFieldInfo; out AType: TTypeDesc): TMirOperand;
+var
+  V: TLocal;
+begin
+  AType := nil;
+  if AExpr <> nil then
+  begin
+    Result := LowerExpr(AExpr);
+    AType := AExpr.ResolvedType;
+    if AType = nil then
+      Unsupported('receiver with no resolved type');
+    Exit;
+  end;
+  FOwned := False;
+  if AImplicitBase <> nil then
+  begin
+    if AImplicitBase.IsWeak then
+      Unsupported('weak field ' + AImplicitBase.Name);
+    AType := AImplicitBase.TypeDesc;
+    Result := LoadAt(FieldAddr(SelfValue(), AImplicitBase), AType, 'field');
+  end
+  else if SameText(AName, 'Self') and (FSelfReg >= 0) then
+    Result := SelfValue()
+  else
+  begin
+    V := FindVar(AName);
+    if V = nil then
+      Unsupported('receiver ' + AName + ' that is not a local or parameter');
+    AType := V.Desc;
+    Result := ReadVar(V);
+  end;
+end;
+
+{ Recv.Method(Args), the receiver given as for LowerReceiver.  Returns nil
+  for a procedure. }
+function TLowering.LowerMemberCall(const AName: string; AExpr: TASTExpr;
+  AImplicitBase: TFieldInfo; ADecl: TMethodDecl; AArgs: TObjectList;
+  const AMember: string): TMirOperand;
+var
+  Recv: TMirOperand;
+  RecvType, OwnedType: TTypeDesc;
+begin
+  if ADecl = nil then
+    Unsupported('call to unresolved method ' + AMember);
+  Recv := LowerReceiver(AName, AExpr, AImplicitBase, RecvType);
+  if (RecvType <> nil) and (RecvType.Kind <> tyClass) then
+    Unsupported('method call on a value of type ' + RecvType.Name);
+  OwnedType := nil;
+  if FOwned then
+    OwnedType := RecvType;
+  Result := LowerCall(ADecl, AArgs, AMember, Recv, OwnedType, ADecl.VTableSlot >= 0);
+end;
+
+function TLowering.LowerFieldAccess(AExpr: TFieldAccessExpr): TMirOperand;
+var
+  Recv: TMirOperand;
+  RecvType: TTypeDesc;
+  Base: TFieldInfo;
+begin
+  Result := nil;
+  FCallOwned := False;
+  if (AExpr.LoweredSubscript <> nil) or AExpr.IsConstructorCall or AExpr.IsInterfaceCall or
+     AExpr.IsGlobal or AExpr.IsClassNameAccess or AExpr.IsClassTypeAccess or
+     AExpr.IsBuiltinToString or AExpr.IsVarParam or (AExpr.PropIndexExpr <> nil) or
+     AExpr.IsCharAccess or AExpr.IsArrayAccess or AExpr.IsClassVarRead or
+     AExpr.IsStaticPropGet or (AExpr.ConstArraySymbol <> '') then
+    Unsupported('member access ' + AExpr.FieldName + ' of a kind not covered');
+  if AExpr.IsConstant then
+  begin
+    if KindOf(AExpr.ResolvedType) = vkBool then
+      Exit(B.Imm(AExpr.ConstValue, mtI8));
+    if KindOf(AExpr.ResolvedType) = vkInt then
+      Exit(B.Imm(AExpr.ConstValue, mtI64));
+    Unsupported('constant ' + AExpr.FieldName);
+  end;
+  Base := nil;
+  if AExpr.IsImplicitSelf then
+    Base := AExpr.ImplicitBaseInfo;
+  if AExpr.IsMethodCall then
+    Exit(LowerMemberCall(AExpr.RecordName, AExpr.Base, Base,
+      TMethodDecl(AExpr.ResolvedMethod), FNoArgs, AExpr.FieldName));
+  if AExpr.PropRead <> nil then
+    Exit(LowerMemberCall(AExpr.RecordName, AExpr.Base, Base,
+      TMethodDecl(AExpr.PropReadDecl), FNoArgs, AExpr.FieldName));
+  if (AExpr.FieldInfo = nil) or (not AExpr.IsClassAccess) then
+    Unsupported('field ' + AExpr.FieldName + ' of a value that is not a class instance');
+  if AExpr.FieldInfo.IsWeak then
+    Unsupported('weak field ' + AExpr.FieldName);
+  Recv := LowerReceiver(AExpr.RecordName, AExpr.Base, Base, RecvType);
+  if FOwned then
+    Unsupported('field of a call''s result');
+  if (RecvType <> nil) and (RecvType.Kind <> tyClass) then
+    Unsupported('field of a value of type ' + RecvType.Name);
+  Result := LoadAt(FieldAddr(Recv, AExpr.FieldInfo), AExpr.FieldInfo.TypeDesc, 'field');
+end;
+
+{ Obj.Field := Value: the value is evaluated before the object. }
+procedure TLowering.LowerFieldAssignment(AStmt: TFieldAssignment);
+var
+  Value, Recv: TMirOperand;
+  Owned: Boolean;
+  RecvType: TTypeDesc;
+  Base: TFieldInfo;
+begin
+  if AStmt.SetterCall <> nil then
+  begin
+    LowerStmt(AStmt.SetterCall);
+    Exit;
+  end;
+  if (AStmt.PropIndexExpr <> nil) or AStmt.IsElemWrite or AStmt.IsClassVarWrite or
+     AStmt.IsGlobal or AStmt.IsVarParam or (not AStmt.IsClassAccess) or
+     (AStmt.FieldInfo = nil) then
+    Unsupported('assignment to member ' + AStmt.FieldName + ' of a kind not covered');
+  if AStmt.FieldInfo.IsWeak then
+    Unsupported('weak field ' + AStmt.FieldName);
+  Value := LowerExpr(AStmt.Expr);
+  Owned := FOwned;
+  Base := nil;
+  if AStmt.IsImplicitSelf then
+    Base := AStmt.ImplicitBaseInfo;
+  Recv := LowerReceiver(AStmt.RecordName, AStmt.ObjExpr, Base, RecvType);
+  if FOwned then
+    Unsupported('field of a call''s result');
+  if (RecvType <> nil) and (RecvType.Kind <> tyClass) then
+    Unsupported('field of a value of type ' + RecvType.Name);
+  StoreAt(FieldAddr(Recv, AStmt.FieldInfo), AStmt.FieldInfo.TypeDesc, Value, Owned,
+    AStmt.FieldInfo.IsUnretained, 'field assignment');
+end;
+
+{ A function called as a statement: the reference it returns is dropped. }
+procedure TLowering.DiscardResult(AValue: TMirOperand; ADecl: TMethodDecl);
+begin
+  if (AValue <> nil) and IsManaged(ADecl.ResolvedReturnType) then
+    B.Release(ArcKindOf(ADecl.ResolvedReturnType), AValue);
+end;
+
+{ Returns nil for a procedure.  ASelf is the receiver of a method call;
+  ASelfOwnedType is its type when the routine owns that reference, which is
+  then held across the call.  AVirtual dispatches through the receiver's
+  vtable, whose slot k is at offset (k + 1) * 8. }
+function TLowering.LowerCall(ADecl: TMethodDecl; AArgs: TObjectList; const AName: string;
+  ASelf: TMirOperand; ASelfOwnedType: TTypeDesc; AVirtual: Boolean): TMirOperand;
 var
   Ops: TObjectList;
-  Temps: TStringList;
-  TempKinds: array of TMirArcKind;
-  I, Reg, T: Int;
-  Op, Addr: TMirOperand;
+  I, Reg, Mark, VT, Fn: Int;
+  Op: TMirOperand;
   Want, Ret: TMirType;
-  ArgType: TTypeDesc;
-  Slot: string;
 begin
   Result := nil;
   if ADecl = nil then
     Unsupported('call to built-in or unresolved routine ' + AName);
   CheckSignature(ADecl, True);
+  if (ADecl.OwnerTypeName <> '') <> (ASelf <> nil) then
+    Unsupported('call to ' + AName + ' with or without a receiver, against its declaration');
   if AArgs.Count <> ADecl.Params.Count then
     Unsupported('call to ' + AName + ' relying on default arguments');
   Ops := TObjectList.Create(False);
-  Temps := TStringList.Create();
+  Mark := FHeld.Count;
   try
+    if ASelf <> nil then
+    begin
+      if ASelfOwnedType <> nil then
+        HoldTemp(ASelf, ASelfOwnedType);
+      Ops.Add(ASelf);
+    end;
     for I := 0 to AArgs.Count - 1 do
     begin
       Op := LowerExpr(TASTExpr(AArgs.Items[I]));
@@ -515,40 +773,26 @@ begin
       if Op.Typ <> Want then
         Unsupported('argument conversion in a call to ' + AName);
       if FOwned then
-      begin
-        { a reference this routine owns only until the call returns }
-        ArgType := TASTExpr(AArgs.Items[I]).ResolvedType;
-        if not IsManaged(ArgType) then
-          Unsupported('owned argument of type ' + ArgType.Name);
-        { ahead of the variables' slots: an unwinding exception releases
-          the temporaries of the abandoned call first, as upstream does }
-        Slot := 'tmp' + IntToStr(FTemps + 1);
-        B.AddManagedSlot(Slot, ArcKindOf(ArgType), FTemps);
-        Inc(FTemps);
-        B.Store(mtPtr, Dup(Op), B.R(B.SlotAddr(Slot), mtPtr));
-        Temps.Add(Slot);
-        SetLength(TempKinds, Temps.Count);
-        TempKinds[Temps.Count - 1] := ArcKindOf(ArgType);
-      end;
+        HoldTemp(Op, TASTExpr(AArgs.Items[I]).ResolvedType);
       Ops.Add(Op);
     end;
     Ret := mtVoid;
     if ADecl.ResolvedReturnType <> nil then
       Ret := OwnedType(ADecl.ResolvedReturnType, 'result');
-    Reg := B.CallList(MirRoutineSymbol(ADecl), Ret, Ops);
-    for I := 0 to Temps.Count - 1 do
+    if AVirtual then
     begin
-      { emptied before the release, so that a destructor that raises does
-        not have the unwinder release the value again }
-      Addr := B.R(B.SlotAddr(Temps.Strings[I]), mtPtr);
-      T := B.Load(mtPtr, Addr);
-      B.Store(mtPtr, B.Imm(0, mtPtr), Dup(Addr));
-      B.Release(TempKinds[I], B.R(T, mtPtr));
-    end;
+      VT := B.Load(mtPtr, Dup(ASelf));
+      Fn := B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(VT, mtPtr),
+        B.Imm((ADecl.VTableSlot + 1) * 8, mtPtr)), mtPtr));
+      Reg := B.CallIndList(B.R(Fn, mtPtr), Ret, Ops);
+    end
+    else
+      Reg := B.CallList(MirRoutineSymbol(ADecl), Ret, Ops);
+    DropTemps(Mark);
     if Ret <> mtVoid then
       Result := Narrow(B.R(Reg, Ret), ADecl.ResolvedReturnType);
+    FCallOwned := IsManaged(ADecl.ResolvedReturnType);
   finally
-    Temps.Free();
     Ops.Free();
   end;
 end;
@@ -734,13 +978,18 @@ var
   ArgType: TTypeDesc;
 begin
   Result := nil;
-  if (ACall.LoweredCall <> nil) or ACall.IsIndirectCall or ACall.IsImplicitSelfMethod or
+  FCallOwned := False;
+  if (ACall.LoweredCall <> nil) or ACall.IsIndirectCall or
      ACall.IsProcFieldCall or ACall.IsIntfConversion or ACall.IsBuiltinHasClassAttr or
      (ACall.AttrRTTIBuiltin <> '') then
-    Unsupported('indirect or method call ' + ACall.Name);
+    Unsupported('indirect call ' + ACall.Name);
   if ACall.ResolvedDecl <> nil then
   begin
-    Result := LowerCall(TMethodDecl(ACall.ResolvedDecl), ACall.Args, ACall.Name);
+    if ACall.IsImplicitSelfMethod then
+      Result := LowerCall(TMethodDecl(ACall.ResolvedDecl), ACall.Args, ACall.Name,
+        SelfValue(), nil, TMethodDecl(ACall.ResolvedDecl).VTableSlot >= 0)
+    else
+      Result := LowerCall(TMethodDecl(ACall.ResolvedDecl), ACall.Args, ACall.Name);
     if Result = nil then
       Unsupported('procedure ' + ACall.Name + ' used as a value');
     Exit;
@@ -781,6 +1030,7 @@ function TLowering.LowerExpr(AExpr: TASTExpr): TMirOperand;
 var
   V: TLocal;
   Id: TIdentExpr;
+  MC: TMethodCallExpr;
   Inner: TMirOperand;
   Owned: Boolean;
 begin
@@ -808,14 +1058,60 @@ begin
       else
         Unsupported('constant ' + Id.Name);
     end
+    else if Id.IsImplicitSelf then
+    begin
+      if (Id.ImplicitFieldInfo = nil) or TFieldInfo(Id.ImplicitFieldInfo).IsWeak then
+        Unsupported('weak field ' + Id.Name);
+      Result := LoadAt(FieldAddr(SelfValue(), TFieldInfo(Id.ImplicitFieldInfo)),
+        TFieldInfo(Id.ImplicitFieldInfo).TypeDesc, 'field');
+    end
+    else if Id.IsImplicitSelfMethod then
+    begin
+      if Id.ImplicitMethodDecl = nil then
+        Unsupported('call to unresolved method ' + Id.Name);
+      Result := LowerCall(TMethodDecl(Id.ImplicitMethodDecl), FNoArgs, Id.Name,
+        SelfValue(), nil, TMethodDecl(Id.ImplicitMethodDecl).VTableSlot >= 0);
+      if Result = nil then
+        Unsupported('procedure ' + Id.Name + ' used as a value');
+      Owned := FCallOwned;
+    end
+    else if SameText(Id.Name, 'Self') and (FSelfReg >= 0) then
+      Result := SelfValue()
     else
     begin
       V := FindVar(Id.Name);
-      if (V = nil) or Id.IsGlobal or Id.IsImplicitSelf or Id.IsImplicitSelfMethod or
-         Id.IsMetaclassRef or (Id.QualifierUnit <> '') then
+      if (V = nil) or Id.IsGlobal or Id.IsMetaclassRef or (Id.QualifierUnit <> '') then
         Unsupported('identifier ' + Id.Name + ' that is not a local or parameter');
       Result := ReadVar(V);
     end;
+  end
+  else if AExpr is TFieldAccessExpr then
+  begin
+    Result := LowerFieldAccess(TFieldAccessExpr(AExpr));
+    if Result = nil then
+      Unsupported('procedure ' + TFieldAccessExpr(AExpr).FieldName + ' used as a value');
+    Owned := FCallOwned;
+  end
+  else if AExpr is TMethodCallExpr then
+  begin
+    MC := TMethodCallExpr(AExpr);
+    if (MC.LoweredCall <> nil) or MC.IsConstructorCall or MC.IsMetaclassDispatch or
+       MC.IsStaticCall or MC.IsGlobal or MC.IsVarParam or MC.IsBuiltinToString or
+       MC.IsBuiltinInheritsFrom or MC.IsProcFieldCall then
+      Unsupported('method call ' + MC.Name + ' of a kind not covered');
+    Result := LowerMemberCall(MC.ObjectName, MC.ObjExpr, nil, TMethodDecl(MC.ResolvedMethod),
+      MC.Args, MC.Name);
+    if Result = nil then
+      Unsupported('procedure ' + MC.Name + ' used as a value');
+    Owned := FCallOwned;
+  end
+  else if AExpr is TInheritedCallExpr then
+  begin
+    Result := LowerCall(TMethodDecl(TInheritedCallExpr(AExpr).ResolvedMethod),
+      TInheritedCallExpr(AExpr).Args, TInheritedCallExpr(AExpr).Name, SelfValue());
+    if Result = nil then
+      Unsupported('procedure ' + TInheritedCallExpr(AExpr).Name + ' used as a value');
+    Owned := FCallOwned;
   end
   else if AExpr is TBinaryExpr then
     Result := LowerBinary(TBinaryExpr(AExpr))
@@ -841,8 +1137,7 @@ begin
   else if AExpr is TFuncCallExpr then
   begin
     Result := LowerFuncCall(TFuncCallExpr(AExpr));
-    Owned := (TFuncCallExpr(AExpr).ResolvedDecl <> nil) and
-      IsManaged(TMethodDecl(TFuncCallExpr(AExpr).ResolvedDecl).ResolvedReturnType);
+    Owned := FCallOwned;
   end
   else
     Unsupported('expression ' + AExpr.ClassName);
@@ -867,14 +1162,33 @@ procedure TLowering.LowerAssignment(AStmt: TAssignment);
 var
   V: TLocal;
   Value: TMirOperand;
+  Field: TFieldInfo;
+  Owned: Boolean;
 begin
+  if AStmt.SetterCall <> nil then
+  begin
+    LowerStmt(AStmt.SetterCall);
+    Exit;
+  end;
+  if AStmt.IsWeakLhs then
+    Unsupported('assignment to a weak variable');
+  if AStmt.ImplicitSelfField <> nil then
+  begin
+    { a bare field name inside a method }
+    Field := TFieldInfo(AStmt.ImplicitSelfField);
+    if Field.IsWeak then
+      Unsupported('weak field ' + Field.Name);
+    Value := LowerExpr(AStmt.Expr);
+    Owned := FOwned;
+    StoreAt(FieldAddr(SelfValue(), Field), Field.TypeDesc, Value, Owned,
+      Field.IsUnretained, 'field assignment');
+    Exit;
+  end;
   V := FindVar(AStmt.Name);
-  if (V = nil) or AStmt.IsGlobal or AStmt.IsThreadVar or
-     (AStmt.ImplicitSelfField <> nil) or (AStmt.SetterCall <> nil) or
-     (AStmt.QualifierUnit <> '') then
+  if (V = nil) or AStmt.IsGlobal or AStmt.IsThreadVar or (AStmt.QualifierUnit <> '') then
     Unsupported('assignment to ' + AStmt.Name + ', which is not a local');
-  if AStmt.IsWeakLhs or AStmt.IsUnretainedLhs then
-    Unsupported('assignment to a weak or unretained variable');
+  if AStmt.IsUnretainedLhs then
+    Unsupported('assignment to an unretained variable');
   Value := LowerExpr(AStmt.Expr);
   WriteVar(V, Value, FOwned, 'assignment');
 end;
@@ -1035,6 +1349,8 @@ var
   ThenL, ElseL, Join, Head, Body, Done: string;
   Cond: TMirOperand;
   Call: TProcCall;
+  MS: TMethodCallStmt;
+  Base: TFieldInfo;
 begin
   if AStmt = nil then
     Exit;
@@ -1127,22 +1443,45 @@ begin
   else if AStmt is TProcCall then
   begin
     Call := TProcCall(AStmt);
-    if (Call.LoweredCall <> nil) or Call.IsIndirectCall or Call.IsImplicitSelfMethod or
-       Call.IsProcFieldCall then
-      Unsupported('indirect or method call ' + Call.Name);
+    if (Call.LoweredCall <> nil) or Call.IsIndirectCall or Call.IsProcFieldCall then
+      Unsupported('indirect call ' + Call.Name);
     if (Call.ResolvedDecl = nil) and (not Call.ResolvesToUserRoutine) and
        SameText(Call.Name, 'Inc') then
       LowerIncDec(Call, True)
     else if (Call.ResolvedDecl = nil) and (not Call.ResolvesToUserRoutine) and
             SameText(Call.Name, 'Dec') then
       LowerIncDec(Call, False)
+    else if Call.IsImplicitSelfMethod and (Call.ResolvedDecl <> nil) then
+      DiscardResult(LowerCall(TMethodDecl(Call.ResolvedDecl), Call.Args, Call.Name,
+        SelfValue(), nil, TMethodDecl(Call.ResolvedDecl).VTableSlot >= 0),
+        TMethodDecl(Call.ResolvedDecl))
     else
     begin
-      { a function called as a statement: the reference it returns is dropped }
       Cond := LowerCall(TMethodDecl(Call.ResolvedDecl), Call.Args, Call.Name);
-      if (Cond <> nil) and IsManaged(TMethodDecl(Call.ResolvedDecl).ResolvedReturnType) then
-        B.Release(ArcKindOf(TMethodDecl(Call.ResolvedDecl).ResolvedReturnType), Cond);
+      DiscardResult(Cond, TMethodDecl(Call.ResolvedDecl));
     end;
+  end
+  else if AStmt is TFieldAssignment then
+    LowerFieldAssignment(TFieldAssignment(AStmt))
+  else if AStmt is TMethodCallStmt then
+  begin
+    MS := TMethodCallStmt(AStmt);
+    if (MS.LoweredCall <> nil) or MS.IsBuiltinToString or MS.IsConstructorCall or
+       MS.IsMetaclassDispatch or MS.IsStaticCall or MS.IsProcFieldCall or MS.IsGlobal or
+       MS.IsVarParam then
+      Unsupported('method call ' + MS.Name + ' of a kind not covered');
+    Base := nil;
+    if MS.IsImplicitSelf then
+      Base := MS.ImplicitBaseInfo;
+    Cond := LowerMemberCall(MS.ObjectName, MS.ObjExpr, Base, TMethodDecl(MS.ResolvedMethod),
+      MS.Args, MS.Name);
+    DiscardResult(Cond, TMethodDecl(MS.ResolvedMethod));
+  end
+  else if AStmt is TInheritedCallStmt then
+  begin
+    Cond := LowerCall(TMethodDecl(TInheritedCallStmt(AStmt).ResolvedMethod),
+      TInheritedCallStmt(AStmt).Args, TInheritedCallStmt(AStmt).Name, SelfValue());
+    DiscardResult(Cond, TMethodDecl(TInheritedCallStmt(AStmt).ResolvedMethod));
   end
   else
     Unsupported('statement ' + AStmt.ClassName);
@@ -1174,6 +1513,8 @@ begin
   FFunc := TMirFunction.Create(MirRoutineSymbol(FDecl), Ret);
   try
     B := TMirBuilder.Create(FFunc);
+    if FDecl.OwnerTypeName <> '' then
+      FSelfReg := B.AddParam(mtPtr);    { borrowed: the caller keeps it alive }
     for I := 0 to FDecl.Params.Count - 1 do
     begin
       P := TMethodParam(FDecl.Params.Items[I]);

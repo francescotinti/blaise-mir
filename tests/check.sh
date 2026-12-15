@@ -44,7 +44,13 @@ echo "ok  ir: integer widths, case, loops and var parameters give the same outpu
 ./arcs.up > arcs.up.out
 ./arcs.mir > arcs.mir.out
 cmp arcs.up.out arcs.mir.out
+"$UP" --source methods.pas --no-incremental --output methods.up
+"$MIR" --source methods.pas --output methods.mir --mir
+./methods.up > methods.up.out
+./methods.mir > methods.mir.out
 echo "ok  ir: strings and class references are released at the same moments, also when an exception unwinds"
+cmp methods.up.out methods.mir.out
+echo "ok  ir: methods, fields and virtual calls give the same output"
 if [ "$1" = "--self" ]; then
   SRC=$OLDPWD/upstream/compiler/src/main/pascal
   STD=$OLDPWD/upstream/stdlib/src/main/pascal

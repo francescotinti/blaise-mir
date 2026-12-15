@@ -150,7 +150,7 @@ var
   Errs, Body: TStringList;
   Target: TAsmRoutine;
   Unw: TUnwRoutine;
-  Why: string;
+  Why, Shown: string;
 begin
   if (MirOnly <> '') and (not SameText(MirOnly, ADecl.Name)) then
     Exit;
@@ -193,28 +193,40 @@ begin
     Body.Free();
     Fn.Free();
   end;
+  Shown := ADecl.Name;
+  if ADecl.OwnerTypeName <> '' then
+    Shown := ADecl.OwnerTypeName + '.' + ADecl.Name;
   if Why = '' then
   begin
     Inc(MirDone);
     if MirReport then
-      WriteLn(StdErr, 'mir   ', ADecl.Name);
+      WriteLn(StdErr, 'mir   ', Shown);
   end
   else
   begin
     Inc(MirSkipped);
     if MirReport then
-      WriteLn(StdErr, 'keep  ', ADecl.Name, ': ', Why);
+      WriteLn(StdErr, 'keep  ', Shown, ': ', Why);
   end;
 end;
 
 procedure MirBlock(ABlock: TBlock; AModule: TAsmModule; ACPU: TTargetCPU);
 var
-  I: Int;
+  I, J: Int;
+  Cls: TClassTypeDef;
 begin
   if ABlock = nil then
     Exit;
   for I := 0 to ABlock.ProcDecls.Count - 1 do
     MirRoutine(TMethodDecl(ABlock.ProcDecls.Items[I]), AModule, ACPU);
+  { the methods of the classes the block declares }
+  for I := 0 to ABlock.TypeDecls.Count - 1 do
+    if TTypeDecl(ABlock.TypeDecls.Items[I]).Def is TClassTypeDef then
+    begin
+      Cls := TClassTypeDef(TTypeDecl(ABlock.TypeDecls.Items[I]).Def);
+      for J := 0 to Cls.Methods.Count - 1 do
+        MirRoutine(TMethodDecl(Cls.Methods.Items[J]), AModule, ACPU);
+    end;
 end;
 
 var
@@ -426,7 +438,10 @@ begin
   begin
     if Units <> nil then
       for I := 0 to Units.Count - 1 do
+      begin
+        MirBlock(TUnit(Units.Items[I]).IntfBlock, Module, Opts.Target.CPU);
         MirBlock(TUnit(Units.Items[I]).ImplBlock, Module, Opts.Target.CPU);
+      end;
     MirBlock(Prog.Block, Module, Opts.Target.CPU);
     if MirReport then
       WriteLn(StdErr, MirDone, ' routine(s) through the IR, ', MirSkipped, ' kept from upstream');

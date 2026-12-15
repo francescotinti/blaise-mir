@@ -220,9 +220,27 @@ var
 begin
   LoadTo(AInstr.Arg(0), '%rax');
   LoadTo(AInstr.Arg(1), '%rcx');
+  { A narrow value is zero-extended in its home, which already orders it
+    as unsigned; a signed comparison of 8 or 16 bits extends the sign first.
+    (Upstream's assembler has no cmpb or cmpw.) }
   case AInstr.Arg(0).Typ of
-    mtI8:  Ins('cmpb %cl, %al');
-    mtI16: Ins('cmpw %cx, %ax');
+    mtI8, mtI16:
+      if AInstr.Cond in [mcSLt, mcSLe, mcSGt, mcSGe] then
+      begin
+        if AInstr.Arg(0).Typ = mtI8 then
+        begin
+          Ins('movsbq %al, %rax');
+          Ins('movsbq %cl, %rcx');
+        end
+        else
+        begin
+          Ins('movswq %ax, %rax');
+          Ins('movswq %cx, %rcx');
+        end;
+        Ins('cmpq %rcx, %rax');
+      end
+      else
+        Ins('cmpl %ecx, %eax');
     mtI32: Ins('cmpl %ecx, %eax');
   else
     Ins('cmpq %rcx, %rax');
@@ -246,13 +264,22 @@ end;
 
 procedure TEmitter.EmitCall(AInstr: TMirInstr);
 var
-  I: Int;
+  I, First: Int;
 begin
-  if AInstr.Args.Count > 6 then
+  First := 0;
+  if AInstr.Op = moCallInd then
+    First := 1;     { the callee comes before the arguments }
+  if AInstr.Args.Count - First > 6 then
     Unsupported('call with more than six arguments');
-  for I := 0 to AInstr.Args.Count - 1 do
-    LoadTo(AInstr.Arg(I), ArgReg(I));
-  Ins('callq ' + AInstr.Sym);
+  for I := First to AInstr.Args.Count - 1 do
+    LoadTo(AInstr.Arg(I), ArgReg(I - First));
+  if AInstr.Op = moCallInd then
+  begin
+    LoadTo(AInstr.Arg(0), '%rax');
+    Ins('callq *%rax');
+  end
+  else
+    Ins('callq ' + AInstr.Sym);
   if AInstr.Dest >= 0 then
   begin
     CheckType(AInstr.Typ);
@@ -294,7 +321,7 @@ begin
         EmitConvert(AInstr);
       moICmp:
         EmitCompare(AInstr);
-      moCall:
+      moCall, moCallInd:
         EmitCall(AInstr);
       moRetain, moRelease:
         EmitArc(AInstr);

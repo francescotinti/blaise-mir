@@ -163,7 +163,9 @@ begin
   else if MirIsIntBinary(AInstr.Op) or MirIsFloatBinary(AInstr.Op) then
   begin
     NeedDest(AInstr, True);
-    if MirIsIntBinary(AInstr.Op) and (not MirIsInt(T)) then
+    { add and sub also move an address }
+    if MirIsIntBinary(AInstr.Op) and (not MirIsInt(T)) and
+       not ((T = mtPtr) and ((AInstr.Op = moAdd) or (AInstr.Op = moSub))) then
       Err(MirOpName(AInstr.Op) + ' works on integers, not ' + MirTypeName(T));
     if MirIsFloatBinary(AInstr.Op) and (not MirIsFloat(T)) then
       Err(MirOpName(AInstr.Op) + ' works on floats, not ' + MirTypeName(T));

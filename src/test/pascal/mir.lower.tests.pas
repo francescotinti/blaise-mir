@@ -40,6 +40,9 @@ type
     procedure TestVarParameterIsReadAndWrittenAtItsWidth;
     procedure TestGlobalAssignmentIsRefused;
     procedure TestBooleanAndEvaluatesItsRightSideOnlyWhenNeeded;
+    procedure TestFieldOfSelfIsLoadedAtItsWidth;
+    procedure TestVirtualMethodIsCalledThroughTheVTable;
+    procedure TestStoringAFieldRetainsTheNewValueAndReleasesTheOld;
     procedure TestEmitterFramesEveryRegister;
   end;
 
@@ -72,11 +75,22 @@ end;
 
 function TAnalysed.Routine(const AName: string): TMethodDecl;
 var
-  I: Int;
+  I, J: Int;
+  C: TClassTypeDef;
 begin
   for I := 0 to Prog.Block.ProcDecls.Count - 1 do
     if SameText(TMethodDecl(Prog.Block.ProcDecls.Items[I]).Name, AName) then
       Exit(TMethodDecl(Prog.Block.ProcDecls.Items[I]));
+  { a method, named Class.Method }
+  for I := 0 to Prog.Block.TypeDecls.Count - 1 do
+    if TTypeDecl(Prog.Block.TypeDecls.Items[I]).Def is TClassTypeDef then
+    begin
+      C := TClassTypeDef(TTypeDecl(Prog.Block.TypeDecls.Items[I]).Def);
+      for J := 0 to C.Methods.Count - 1 do
+        if SameText(TTypeDecl(Prog.Block.TypeDecls.Items[I]).Name + '.' +
+           TMethodDecl(C.Methods.Items[J]).Name, AName) then
+          Exit(TMethodDecl(C.Methods.Items[J]));
+    end;
   raise Exception.Create('no routine ' + AName + ' in the test source');
 end;
 
@@ -731,6 +745,102 @@ begin
     begin
     end.
     ''', 'Both'));
+end;
+
+const
+  BOX_SOURCE = '''
+    program P;
+    type
+      TBox = class
+      private
+        FSize: Int32;
+        FNext: TBox;
+      public
+        function Size: Int; virtual;
+        function NextSize: Int;
+        procedure Link(ANext: TBox);
+      end;
+    function TBox.Size: Int;
+    begin
+      Result := FSize;
+    end;
+    function TBox.NextSize: Int;
+    begin
+      Result := FNext.Size();
+    end;
+    procedure TBox.Link(ANext: TBox);
+    begin
+      FNext := ANext;
+    end;
+    function Tail(B: TBox): TBox;
+    begin
+      Result := B.FNext;
+    end;
+    begin
+    end.
+    ''';
+
+procedure TMirLowerTests.TestFieldOfSelfIsLoadedAtItsWidth;
+begin
+  AssertEquals(Trim('''
+    func @TBox_Size(%0: ptr): i64 {
+    entry:
+      %1 = copy i64 0
+      %2 = add ptr %0, 8
+      %3 = load i32, %2
+      %4 = sext i32 %3 to i64
+      %1 = copy i64 %4
+      br exit
+    exit:
+      ret i64 %1
+    }
+    '''), Lower(BOX_SOURCE, 'TBox.Size'));
+end;
+
+procedure TMirLowerTests.TestVirtualMethodIsCalledThroughTheVTable;
+begin
+  AssertEquals(Trim('''
+    func @TBox_NextSize(%0: ptr): i64 {
+    entry:
+      %1 = copy i64 0
+      %2 = add ptr %0, 16
+      %3 = load ptr, %2
+      %4 = load ptr, %3
+      %5 = add ptr %4, 32
+      %6 = load ptr, %5
+      %7 = calli i64 %6(ptr %3)
+      %1 = copy i64 %7
+      br exit
+    exit:
+      ret i64 %1
+    }
+    '''), Lower(BOX_SOURCE, 'TBox.NextSize'));
+end;
+
+procedure TMirLowerTests.TestStoringAFieldRetainsTheNewValueAndReleasesTheOld;
+begin
+  AssertEquals(Trim('''
+    func @TBox_Link(%0: ptr, %1: ptr): void {
+      slot $p.anext 8 8 managed class
+    entry:
+      retain class %1
+      %2 = slotaddr $p.anext
+      store ptr %1, %2
+      %3 = slotaddr $p.anext
+      %4 = load ptr, %3
+      %5 = add ptr %0, 16
+      retain class %4
+      %6 = load ptr, %5
+      release class %6
+      store ptr %4, %5
+      br exit
+    exit:
+      %7 = slotaddr $p.anext
+      %8 = load ptr, %7
+      release class %8
+      ret void
+    }
+    '''), Lower(BOX_SOURCE, 'TBox.Link'));
 end;
 
 procedure TMirLowerTests.TestEmitterFramesEveryRegister;
