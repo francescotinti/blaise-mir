@@ -24,8 +24,11 @@ unit mir.lower;
       short-circuit Boolean operators, Ord and casts between integer types;
     * fields of class instances, read and written, also through an implicit
       Self;
-    * string literals, Length and equality of strings, casts between class
-      references and pointers, is;
+    * string literals, Length and equality of strings, concatenation and
+      the runtime's string routines, casts between class references and
+      pointers, is;
+    * constructor calls, Free on a local or a field of Self, raise;
+    * arguments passed by reference from locals and parameters;
     * direct calls passing arguments by value; method calls, dispatched
       through the vtable when the method is virtual; inherited calls; reads
       of properties backed by a getter.
