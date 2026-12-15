@@ -26,6 +26,13 @@ if "$MIR" --source routines.pas --output bad --replace Greet=fib_body.s 2>/dev/n
   echo "FAIL: a routine in the unwind table was replaced"; exit 1
 fi
 echo "ok  splice: a routine in the unwind table is refused"
+"$UP" --source intmath.pas --no-incremental --output intmath.up
+"$MIR" --source intmath.pas --output intmath.mir --mir-report 2> intmath.rep
+./intmath.up > intmath.up.out
+./intmath.mir > intmath.mir.out
+cmp intmath.up.out intmath.mir.out
+grep -q '^9 routine(s) through the IR, 0 kept from upstream$' intmath.rep
+echo "ok  ir: nine routines compiled through the IR give the same output"
 if [ "$1" = "--self" ]; then
   SRC=$OLDPWD/upstream/compiler/src/main/pascal
   STD=$OLDPWD/upstream/stdlib/src/main/pascal
@@ -33,4 +40,8 @@ if [ "$1" = "--self" ]; then
   "$MIR" --source "$SRC/Blaise.pas" --unit-path "$SRC" --unit-path "$STD" --output blaise.mir
   cmp blaise.up blaise.mir
   echo "ok  self: the upstream compiler built through blaise-mir is identical"
+  "$MIR" --source "$SRC/Blaise.pas" --unit-path "$SRC" --unit-path "$STD" --output blaise.ir --mir-report 2> self.rep
+  ./blaise.ir --source shapes.pas --no-incremental --rtl-src "$SRC" --unit-path "$STD" --output shapes.byir
+  cmp shapes.up shapes.byir
+  echo "ok  self: the compiler with IR routines ($(tail -1 self.rep)) compiles identically"
 fi

@@ -14,24 +14,31 @@ BOOTSTRAP=/path/to/a/blaise/binary ./build.sh   # BOOTSTRAP only for the first b
 
 `build.sh` builds the upstream compiler at the pinned commit, then uses it to build `target/blaise-mir`.
 
-## What exists (stage 0)
+## What exists
 
 - `BlaiseMir.pas`: a driver that runs upstream's loader, semantic analysis, native backend, assembler and linker through their public units (whole-program path).
-- `mir.splice.pas`: finds every routine in the assembly upstream generates and can replace the body of one.
+- `mir.splice`: finds every routine in the assembly upstream generates and replaces the body of the ones the IR covers.
+- `mir.types`, `mir.instr`, `mir.build`, `mir.print`, `mir.parse`, `mir.verify`: the IR, its builder, its textual form (the format is described at the top of `mir.instr.pas`) and its verifier.
+- `mir.lower`: upstream AST to IR, for the constructs listed at the top of the unit. A routine using anything else keeps its upstream body.
+- `mir.emit.x86_64`: IR to x86-64 assembly, without register allocation.
 
 ```sh
-target/blaise-mir --source prog.pas --output prog
+target/blaise-mir --source prog.pas --output prog                 # upstream code only
+target/blaise-mir --source prog.pas --output prog --mir           # covered routines go through the IR
+target/blaise-mir --source prog.pas --mir-report                  # which routines, and why not the others
+target/blaise-mir --source prog.pas --emit-mir --mir-only Fib     # print one routine's IR
 target/blaise-mir --source prog.pas --list-routines
-target/blaise-mir --source prog.pas --output prog --replace Fib=body.s
 ```
 
-Not handled yet: a unit as the top source, prebuilt unit objects on the search path, implementation-use cycles between units, targets other than the host.
+`./tests/unit.sh` runs the unit tests; `./tests/check.sh` compares whole programs against the upstream compiler.
+
+Not handled yet: a unit as the top source, prebuilt unit objects on the search path, implementation-use cycles between units, targets other than the host, and every language construct outside the list in `mir.lower.pas`.
 
 ## Moving the pin
 
 ```sh
 git -C upstream fetch && git -C upstream checkout origin/master
-./build.sh --rebuild-upstream && ./tests/check.sh --self
+./build.sh --rebuild-upstream && ./tests/unit.sh && ./tests/check.sh --self
 git -C upstream rev-parse HEAD > upstream.pin
 ```
 
