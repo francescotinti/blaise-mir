@@ -51,6 +51,12 @@ cmp arcs.up.out arcs.mir.out
 echo "ok  ir: strings and class references are released at the same moments, also when an exception unwinds"
 cmp methods.up.out methods.mir.out
 echo "ok  ir: methods, fields and virtual calls give the same output"
+"$UP" --source temps.pas --no-incremental --output temps.up
+"$MIR" --source temps.pas --output temps.mir --mir
+./temps.up > temps.up.out
+./temps.mir > temps.mir.out
+cmp temps.up.out temps.mir.out
+echo "ok  ir: temporary objects die at the same moments"
 if [ "$1" = "--self" ]; then
   SRC=$OLDPWD/upstream/compiler/src/main/pascal
   STD=$OLDPWD/upstream/stdlib/src/main/pascal
