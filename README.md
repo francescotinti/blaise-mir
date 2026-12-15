@@ -52,3 +52,7 @@ No upstream file is edited, but code compiled through the IR has to behave exact
 `tests/upstream-bugs/` holds programs that show defects met in upstream on the way.
 
 The plan this follows, the state of each stage and the design notes (try regions, records, the heap and debugger checks) are in [docs/PIANO-IR-FRONTEND.md](docs/PIANO-IR-FRONTEND.md), in Italian.
+
+## How much of the IR's code the checks run
+
+`./tests/suite.sh` builds upstream's own test suite twice, with upstream and through the IR, and requires the two runs to report the same, test by test. It reaches code the self-rebuild never runs (the arm64 backend, the Mach-O and PE writers, error paths). `--coverage` also counts the IR routines the suite executes, with `tests/ircoverage.sh` (gdb with Python) over the labels `blaise-mir --mir-symbols` prints.

@@ -402,3 +402,28 @@ Sette routine superano i 4 KB (upstream ne ha già di quella taglia), 106 supera
 **Il binario.** Senza allocazione dei registri il codice è più lungo: il compilatore con le routine dell'IR pesa 11,0 MB contro 7,0 MB.
 
 **Una lezione sul metodo.** `check.sh` non ricostruiva `blaise-mir`: dopo una modifica all'emettitore ha verificato il binario vecchio. Ora lo ricostruisce sempre come prima cosa.
+
+## 17. Quanto del codice dell'IR è davvero eseguito dalle verifiche (15 dicembre 2026)
+
+Le percentuali della sezione 11 contano le routine **generate** dall'IR, non quelle **verificate**. L'auto-ricompilazione controlla solo ciò che il compilatore esegue compilando sé stesso su Linux x86-64: il backend arm64, gli scrittori Mach-O e PE, i rami d'errore lì non girano mai.
+
+**La misura.** `blaise-mir --mir-symbols` elenca l'etichetta di ogni routine scritta dall'IR; `tests/ircoverage.sh` mette con gdb un punto d'arresto su ciascuna e conta quelle raggiunte. Sulle 2764 routine del compilatore:
+
+| Verifica | Routine dell'IR eseguite |
+|---|---|
+| Auto-ricompilazione (`check.sh --self`) | 1337 (48%) |
+| Più la suite di test di upstream costruita attraverso l'IR | 2405 (87%) |
+| Mai eseguite da nessuna verifica | 359 (13%) |
+
+Quindi con la sola auto-ricompilazione **metà delle routine generate non era mai stata fatta girare**.
+
+**Il rimedio: la suite di upstream.** Upstream ha 235 unità di test (6359 test) che collegano le unità del compilatore. `tests/suite.sh` costruisce il loro `TestRunner` due volte, con upstream e attraverso l'IR, li esegue nello stesso ambiente e pretende lo stesso resoconto, test per test. Oggi è identico. Costa circa cinque minuti, quindi è uno script a parte da `check.sh`.
+
+**I limiti di questa prova, detti chiaramente.**
+
+- Qui 435 test falliscono e 165 danno errore *in entrambe le costruzioni*, per l'ambiente (cercano file e strumenti che in questa disposizione non trovano). Falliscono allo stesso modo, ma un test che si ferma presto esercita meno codice.
+- "Eseguita" non vuol dire "verificata in ogni ramo": conta l'ingresso nella routine.
+- Le 359 mai eseguite: 150 tra driver, linker e debug, 72 della libreria standard, 50 del front-end, 33 del backend x86-64, 26 di arm64, 13 Mach-O, 11 del runtime, 4 Windows. Un errore lì resterebbe invisibile.
+- La suite è stata misurata per la prima volta dopo tutti gli incrementi della tappa 3: non ha trovato differenze, ma fino a oggi quella metà del codice era stata pubblicata senza mai girare.
+
+**Da qui in avanti** `suite.sh` va lanciato insieme a `check.sh --self` a ogni incremento, e il numero da riferire accanto alla copertura è quello delle routine eseguite, non solo generate.
