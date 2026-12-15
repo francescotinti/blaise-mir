@@ -33,6 +33,12 @@ echo "ok  splice: a routine in the unwind table is refused"
 cmp intmath.up.out intmath.mir.out
 grep -q '^9 routine(s) through the IR, 0 kept from upstream$' intmath.rep
 echo "ok  ir: nine routines compiled through the IR give the same output"
+"$UP" --source widths.pas --no-incremental --output widths.up
+"$MIR" --source widths.pas --output widths.mir --mir
+./widths.up > widths.up.out
+./widths.mir > widths.mir.out
+cmp widths.up.out widths.mir.out
+echo "ok  ir: integer widths, case, loops and var parameters give the same output"
 if [ "$1" = "--self" ]; then
   SRC=$OLDPWD/upstream/compiler/src/main/pascal
   STD=$OLDPWD/upstream/stdlib/src/main/pascal
@@ -41,7 +47,7 @@ if [ "$1" = "--self" ]; then
   cmp blaise.up blaise.mir
   echo "ok  self: the upstream compiler built through blaise-mir is identical"
   "$MIR" --source "$SRC/Blaise.pas" --unit-path "$SRC" --unit-path "$STD" --output blaise.ir --mir-report 2> self.rep
-  ./blaise.ir --source shapes.pas --no-incremental --rtl-src "$SRC" --unit-path "$STD" --output shapes.byir
-  cmp shapes.up shapes.byir
-  echo "ok  self: the compiler with IR routines ($(tail -1 self.rep)) compiles identically"
+  ./blaise.ir --source "$SRC/Blaise.pas" --unit-path "$SRC" --unit-path "$STD" --rtl-src "$SRC" --no-incremental --output blaise.byir
+  cmp blaise.up blaise.byir
+  echo "ok  self: the compiler with IR routines ($(tail -1 self.rep)) rebuilds the compiler identically"
 fi

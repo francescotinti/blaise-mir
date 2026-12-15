@@ -12,12 +12,14 @@ unit mir.emit.x86_64;
 
   There is no register allocation yet: every IR register has an 8-byte home
   in the frame and each instruction loads its operands into rax/rcx, works
-  there, and stores the result.  An i8 value is kept zero-extended in its
-  home.  This is the simplest correct selection; allocation comes with the
-  optimisation stage.
+  there, and stores the result.  A value narrower than 64 bits is kept
+  zero-extended in its home.  This is the simplest correct selection;
+  allocation comes with the optimisation stage.
 
-  Covered: i64 and i8 values, ptr for addresses, direct calls with up to six
-  arguments.  Anything else raises EMirEmitUnsupported. }
+  A shift count is taken modulo 64, as the machine does.
+
+  Covered: the integer types and ptr, direct calls with up to six arguments.
+  Anything else raises EMirEmitUnsupported. }
 
 interface
 
@@ -46,7 +48,9 @@ type
     function LabelOf(const ABlock: string): string;
     procedure CheckType(ATyp: TMirType);
     procedure LoadTo(AOperand: TMirOperand; const AReg: string);
+    procedure ZeroExtend(ATyp: TMirType);
     procedure StoreDest(AInstr: TMirInstr);
+    procedure EmitConvert(AInstr: TMirInstr);
     procedure EmitBinary(AInstr: TMirInstr);
     procedure EmitCompare(AInstr: TMirInstr);
     procedure EmitCall(AInstr: TMirInstr);
@@ -98,7 +102,7 @@ end;
 
 procedure TEmitter.CheckType(ATyp: TMirType);
 begin
-  if (ATyp <> mtI64) and (ATyp <> mtI8) and (ATyp <> mtPtr) then
+  if (not MirIsInt(ATyp)) and (ATyp <> mtPtr) then
     Unsupported('values of type ' + MirTypeName(ATyp));
 end;
 
@@ -113,14 +117,48 @@ begin
     Ins('movabsq $' + IntToStr(AOperand.Value) + ', ' + AReg);
 end;
 
+{ Clears the bits of rax above a value of type ATyp. }
+procedure TEmitter.ZeroExtend(ATyp: TMirType);
+begin
+  case ATyp of
+    mtI8:  Ins('movzbq %al, %rax');
+    mtI16: Ins('movzwq %ax, %rax');
+    mtI32: Ins('movl %eax, %eax');
+  end;
+end;
+
 procedure TEmitter.StoreDest(AInstr: TMirInstr);
 begin
   if AInstr.Dest >= 0 then
   begin
-    if AInstr.Typ = mtI8 then
-      Ins('movzbq %al, %rax');
+    ZeroExtend(AInstr.Typ);
     Ins('movq %rax, ' + Home(AInstr.Dest));
   end;
+end;
+
+procedure TEmitter.EmitConvert(AInstr: TMirInstr);
+var
+  From: TMirType;
+begin
+  From := AInstr.Arg(0).Typ;
+  CheckType(From);
+  CheckType(AInstr.Typ);
+  LoadTo(AInstr.Arg(0), '%rax');
+  case AInstr.Op of
+    moSExt:
+      case From of
+        mtI8:  Ins('movsbq %al, %rax');
+        mtI16: Ins('movswq %ax, %rax');
+        mtI32: Ins('movslq %eax, %rax');
+      end;
+    moZExt:
+      ZeroExtend(From);
+    moTrunc, moBitcast:
+      ;
+  else
+    Unsupported(MirOpName(AInstr.Op));
+  end;
+  StoreDest(AInstr);
 end;
 
 procedure TEmitter.EmitBinary(AInstr: TMirInstr);
@@ -136,7 +174,29 @@ begin
     moOr:  Ins('orq %rcx, %rax');
     moXor: Ins('xorq %rcx, %rax');
   else
-    Unsupported(MirOpName(AInstr.Op));
+    if AInstr.Typ <> mtI64 then
+      Unsupported(MirOpName(AInstr.Op) + ' of ' + MirTypeName(AInstr.Typ));
+    case AInstr.Op of
+      moShl:  Ins('shlq %cl, %rax');
+      moLShr: Ins('shrq %cl, %rax');
+      moAShr: Ins('sarq %cl, %rax');
+      moSDiv, moSRem:
+        begin
+          Ins('cqto');
+          Ins('idivq %rcx');
+          if AInstr.Op = moSRem then
+            Ins('movq %rdx, %rax');
+        end;
+      moUDiv, moURem:
+        begin
+          Ins('xorl %edx, %edx');
+          Ins('divq %rcx');
+          if AInstr.Op = moURem then
+            Ins('movq %rdx, %rax');
+        end;
+    else
+      Unsupported(MirOpName(AInstr.Op));
+    end;
   end;
   StoreDest(AInstr);
 end;
@@ -147,7 +207,13 @@ var
 begin
   LoadTo(AInstr.Arg(0), '%rax');
   LoadTo(AInstr.Arg(1), '%rcx');
-  Ins('cmpq %rcx, %rax');
+  case AInstr.Arg(0).Typ of
+    mtI8:  Ins('cmpb %cl, %al');
+    mtI16: Ins('cmpw %cx, %ax');
+    mtI32: Ins('cmpl %ecx, %eax');
+  else
+    Ins('cmpq %rcx, %rax');
+  end;
   case AInstr.Cond of
     mcEq:  CC := 'e';
     mcNe:  CC := 'ne';
@@ -192,8 +258,10 @@ begin
       moCopy:
         begin
           LoadTo(AInstr.Arg(0), '%rax');
-          Ins('movq %rax, ' + Home(AInstr.Dest));
+          StoreDest(AInstr);
         end;
+      moSExt, moZExt, moTrunc, moBitcast:
+        EmitConvert(AInstr);
       moICmp:
         EmitCompare(AInstr);
       moCall:
@@ -212,19 +280,29 @@ begin
         end;
       moLoad:
         begin
-          if (AInstr.Typ <> mtI64) and (AInstr.Typ <> mtPtr) then
-            Unsupported('load of ' + MirTypeName(AInstr.Typ));
+          CheckType(AInstr.Typ);
           LoadTo(AInstr.Arg(0), '%rax');
-          Ins('movq (%rax), %rax');
+          case AInstr.Typ of
+            mtI8:  Ins('movzbq (%rax), %rax');
+            mtI16: Ins('movzwq (%rax), %rax');
+            mtI32: Ins('movl (%rax), %eax');
+          else
+            Ins('movq (%rax), %rax');
+          end;
           Ins('movq %rax, ' + Home(AInstr.Dest));
         end;
       moStore:
         begin
-          if (AInstr.Typ <> mtI64) and (AInstr.Typ <> mtPtr) then
-            Unsupported('store of ' + MirTypeName(AInstr.Typ));
+          CheckType(AInstr.Typ);
           LoadTo(AInstr.Arg(0), '%rax');
           LoadTo(AInstr.Arg(1), '%rcx');
-          Ins('movq %rax, (%rcx)');
+          case AInstr.Typ of
+            mtI8:  Ins('movb %al, (%rcx)');
+            mtI16: Ins('movw %ax, (%rcx)');
+            mtI32: Ins('movl %eax, (%rcx)');
+          else
+            Ins('movq %rax, (%rcx)');
+          end;
         end;
       moBr:
         Ins('jmp ' + LabelOf(AInstr.Target));
@@ -244,7 +322,9 @@ begin
           Ins('ret');
         end;
       moUnreachable:
-        Ins('ud2');
+        { the one trapping instruction upstream's assembler encodes: a
+          privileged instruction, so it faults in user mode }
+        Ins('hlt');
     else
       Unsupported(MirOpName(AInstr.Op));
     end;
@@ -281,11 +361,11 @@ begin
   begin
     P := TMirParam(FFunc.Params.Items[I]);
     CheckType(P.Typ);
-    if P.Typ = mtI8 then
+    if (P.Typ <> mtI64) and (P.Typ <> mtPtr) then
     begin
-      { Only the low byte of a Boolean argument is defined. }
+      { Only the bits of the argument's type are defined. }
       Ins('movq ' + ArgReg(I) + ', %rax');
-      Ins('movzbq %al, %rax');
+      ZeroExtend(P.Typ);
       Ins('movq %rax, ' + Home(P.Reg));
     end
     else
