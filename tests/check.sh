@@ -111,14 +111,14 @@ echo "ok  ir: plain records (locals, parameters, fields, copies) give the same o
 ./globals.mir > globals.mir.out
 cmp globals.up.out globals.mir.out
 echo "ok  ir: module-level variables give the same output"
-for P in paths frees; do
+for P in paths frees arrays; do
   "$UP" --source $P.pas --no-incremental --output $P.up
   "$MIR" --source $P.pas --output $P.mir --mir
   ./$P.up > $P.up.out
   ./$P.mir > $P.mir.out
   cmp $P.up.out $P.mir.out
 done
-echo "ok  ir: path routines, SizeOf, Free on fields and var parameters give the same output"
+echo "ok  ir: path routines, SizeOf, Free on fields and var parameters, arrays in fields give the same output"
 "$UP" --source places.pas --no-incremental --output places.up
 "$MIR" --source places.pas --output places.mir --mir
 ./places.up > places.up.out
