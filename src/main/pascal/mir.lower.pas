@@ -32,7 +32,9 @@ unit mir.lower;
     * X in [a set literal];
     * records with nothing reference-counted in them, as locals, parameters
       (by value, const, var, out) and fields, with their fields read and
-      written and whole records copied (not as results);
+      written and whole records copied (not as results); a record holding
+      strings or objects where it is only an address: a field of an object
+      or a var parameter, its fields read and written;
     * constructor calls, Free on a local or a field of Self, raise;
     * arguments passed by reference from locals and parameters;
     * direct calls passing arguments by value; method calls, dispatched
@@ -406,7 +408,7 @@ function TLowering.ValueType(AType: TTypeDesc; const AWhat: string): TMirType;
 begin
   Result := mtVoid;
   { a record is handled through its address }
-  if IsPlainRecord(AType) then
+  if (AType <> nil) and (AType.Kind = tyRecord) then
     Exit(mtPtr);
   case KindOf(AType) of
     vkInt:  Result := mtI64;
@@ -584,7 +586,7 @@ var
   V: Int;
 begin
   ValueType(AType, AWhat);
-  if IsPlainRecord(AType) then
+  if AType.Kind = tyRecord then
     Exit(AAddr);      { the record's value is where it is }
   Stored := StorageType(AType);
   V := B.Load(Stored, AAddr);
@@ -606,6 +608,9 @@ begin
   if AValue.Typ <> Want then
     Unsupported(AWhat + ' with a conversion from ' + MirTypeName(AValue.Typ) +
       ' to ' + MirTypeName(Want));
+  if (AType.Kind = tyRecord) and not IsPlainRecord(AType) then
+    { its strings and objects would have to be retained one by one }
+    Unsupported(AWhat + ' of a whole record with managed fields');
   if IsPlainRecord(AType) then
   begin
     { AValue is the address of the record to copy }
@@ -752,7 +757,7 @@ begin
   if (AType = nil) or (AType.Kind = tyClass) then
     Result := AIsClassAccess
   else
-    Result := (not AIsClassAccess) and IsPlainRecord(AType);
+    Result := (not AIsClassAccess) and (AType.Kind = tyRecord);
 end;
 
 function TLowering.LowerReceiver(const AName: string; AExpr: TASTExpr;
@@ -938,7 +943,8 @@ begin
     if Field.TypeDesc.Kind = tyRecord then
     begin
       { a record goes by its address whatever the mode }
-      if (Field.TypeDesc <> AParam.ResolvedType) or not IsPlainRecord(Field.TypeDesc) then
+      if (Field.TypeDesc <> AParam.ResolvedType) or
+         (AParam.IsOutParam and not IsPlainRecord(Field.TypeDesc)) then
         Unsupported('argument passed by reference to ' + AName + ' as another type');
     end
     else if (KindOf(Field.TypeDesc) = vkNone) or
@@ -956,7 +962,8 @@ begin
   if (V.Desc = nil) or (AParam.ResolvedType = nil) or
      (V.Desc.Kind <> AParam.ResolvedType.Kind) or
      (ByteSizeOf(V.Desc) <> ByteSizeOf(AParam.ResolvedType)) or
-     ((V.Desc.Kind = tyRecord) and (V.Desc <> AParam.ResolvedType)) then
+     ((V.Desc.Kind = tyRecord) and ((V.Desc <> AParam.ResolvedType) or
+      (AParam.IsOutParam and not IsPlainRecord(V.Desc)))) then
     Unsupported('argument passed by reference to ' + AName + ' as another type');
   if V.ByRef then
     Result := B.R(V.Reg, mtPtr)
@@ -2724,7 +2731,10 @@ begin
     for I := 0 to Params - 1 do
     begin
       V := TLocal(FVars.Items[I]);
-      if IsPlainRecord(V.Desc) then
+      if (V.Desc <> nil) and (V.Desc.Kind = tyRecord) and (not V.ByRef) and
+         not IsPlainRecord(V.Desc) then
+        Unsupported('parameter by value of a record with managed fields');
+      if (V.Desc <> nil) and (V.Desc.Kind = tyRecord) then
       begin
         { a record arrives as an address.  By value or const, the routine
           works on a copy of its own, as upstream's does; var and out work
@@ -2752,6 +2762,8 @@ begin
     for I := Params to FVars.Count - 1 do
     begin
       V := TLocal(FVars.Items[I]);
+      if (V.Desc <> nil) and (V.Desc.Kind = tyRecord) and not IsPlainRecord(V.Desc) then
+        Unsupported('local record with managed fields');
       if IsPlainRecord(V.Desc) then
       begin
         { a record local is a block of the frame, zero when the routine

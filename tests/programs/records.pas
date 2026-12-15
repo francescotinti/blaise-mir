@@ -33,6 +33,82 @@ type
     function Corner: Int;
   end;
 
+{ A record with managed fields: reached through its address only. }
+type
+  TTok = record
+    Kind: Int;
+    Text: string;
+    Owner: THolder;
+    At: TPt;
+  end;
+
+  TLexer = class
+  public
+    FCur, FPrev: TTok;
+    FName: string;
+    procedure Advance(const AText: string; AOwner: THolder);
+    function Describe: string;
+    function Same: Boolean;
+  end;
+
+procedure Fill(var T: TTok; const S: string; K: Int);
+begin
+  T.Text := S + '!';
+  T.Kind := K;
+  T.At.X := Length(T.Text);
+  Inc(T.At.Y, K);
+end;
+
+function Show(var T: TTok): string;
+begin
+  Result := IntToStr(T.Kind) + ':' + T.Text + '@' + IntToStr(T.At.X);
+  if T.Owner <> nil then
+    Result := Result + '#' + IntToStr(T.Owner.FId);
+end;
+
+procedure TLexer.Advance(const AText: string; AOwner: THolder);
+begin
+  FPrev.Text := FCur.Text;
+  FPrev.Kind := FCur.Kind;
+  FPrev.Owner := FCur.Owner;
+  Fill(FCur, AText, FCur.Kind + 1);
+  FCur.Owner := AOwner;
+  FName := FName + FCur.Text;
+end;
+
+function TLexer.Describe: string;
+begin
+  Result := Show(FPrev) + ' ' + Show(FCur) + ' ' + FName;
+end;
+
+function TLexer.Same: Boolean;
+begin
+  Result := (FCur.Text = FPrev.Text) or (FCur.Owner = FPrev.Owner);
+end;
+
+function Lex(N: Int): string;
+var
+  L: TLexer;
+  H: THolder;
+  I: Int;
+begin
+  L := TLexer.Create();
+  H := THolder.Create();
+  H.FId := N;
+  for I := 1 to N do
+    if I mod 2 = 0 then
+      L.Advance(IntToStr(I), H)
+    else
+      L.Advance('w' + IntToStr(I), nil);
+  Result := L.Describe();
+  if L.Same() then
+    Result := Result + ' same';
+  L.FCur.Text := '';
+  L.FCur.Owner := nil;
+  L.Free();
+  H.Free();
+end;
+
 function Sum(P: TPt): Int;
 begin
   P.X := P.X + 1000;
@@ -152,4 +228,7 @@ end;
 begin
   WriteLn(Locals(1), ' ', Locals(8), ' ', Locals(-300));
   WriteLn(Objects(4), ' ', Objects(40));
+  WriteLn(Lex(1));
+  WriteLn(Lex(4));
+  WriteLn(Lex(7));
 end.
