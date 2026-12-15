@@ -92,6 +92,56 @@ begin
     Result := -1;
 end;
 
+const
+  Sep = '/';
+  Greeting = 'hello';
+
+function Consts(const S: string): string;
+begin
+  Result := S + Sep + Greeting;
+  if S = Greeting then
+    Result := Sep + Sep;
+end;
+
+{ the bytes of a string, read through its address }
+function Bytes(const S: string): Int;
+var
+  P: PChar;
+  B: PU8;
+  I: Int;
+begin
+  P := PChar(S);
+  B := PU8(P);
+  Result := 0;
+  for I := 1 to Length(S) do
+  begin
+    Result := Result * 7 + B^;
+    B := B + 1;
+  end;
+  if PChar(Greeting) = P then
+    Result := -Result;
+end;
+
+function Bits(P: Pointer; N: Int64): Int;
+var
+  U: UInt64;
+  Q: Pointer;
+begin
+  U := UInt64(P);
+  Q := Pointer(N);
+  Result := 0;
+  if Int64(P) = Int64(U) then
+    Result := Result + 1;
+  if Pointer(U) = P then
+    Result := Result + 2;
+  if Q = Pointer(N + 0) then
+    Result := Result + 4;
+  if PI32(Int64(P) + 8) = PI32(P + 8) then
+    Result := Result + 8;
+  if Int64(Q) = N then
+    Result := Result + 16;
+end;
+
 function Same(const A, B: string): Boolean;
 begin
   Result := Pointer(A) = Pointer(B);
@@ -112,5 +162,7 @@ begin
   WriteLn(Rec(@Pt, 11), ' ', Pt.X, ' ', Pt.Y);
   S := 'hello';
   T := S;
+  WriteLn(Consts('a'), ' ', Consts('hello'), ' ', Bytes('abc'), ' ', Bytes(Greeting), ' ',
+    Bits(@Buf, 12345), ' ', Bits(nil, -1));
   WriteLn(Chars(S), ' ', Chars(''), ' ', Chars('é'), ' ', Same(S, T), ' ', Same(S, 'hello' + ''));
 end.
