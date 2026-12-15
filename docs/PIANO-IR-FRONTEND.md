@@ -1,0 +1,348 @@
+# Piano: IR di medio livello e front-end modulare, senza fork
+
+Data: 15 dicembre 2026
+Base: Blaise `4b1f5ce3` (master allineato a origin il 15 dicembre 2026)
+Riferimento: `VALUTAZIONE-BLAISE.md` (nel clone locale di Blaise, non in questo repository), debolezze 1, 2 e 5; fasi 2 e 3 della roadmap.
+
+Stato delle affermazioni: ciò che è marcato **verificato** è stato letto nel codice a questo commit. I punti marcati **da provare** sono stati chiusi dallo spike della tappa 0: l'esito è nella sezione 9 e prevale sul testo delle sezioni precedenti.
+
+## 1. Il vincolo e la scelta di fondo
+
+Il vincolo è non avere un fork e non riapplicare patch dopo ogni pull. Ne segue una regola sola: **nessun file di upstream viene modificato**. Tutto il lavoro vive in un repository separato che usa i sorgenti del compilatore come libreria.
+
+Questo è già un uso previsto dall'autore (verificato):
+
+- `tools/blaise-guard/project.xml` mette `../../compiler/src/main/pascal` nel percorso delle unit e usa `uLexer`, `uParser`, `uAST` «so it always analyses the grammar the compiler currently accepts (no vendored, drifting copy)».
+- `tools/bif-coverage` e `tools/flag-coverage` fanno lo stesso.
+- `CONTRIBUTING.adoc` (11 dicembre) dice che le librerie che si appoggiano a Blaise vanno sviluppate in repository separati.
+
+Conseguenza: un pull non può più dare conflitti. Il rischio cambia natura: quando upstream modifica `uAST` o `uSymbolTable`, il nostro codice può non compilare o dare risultati diversi. Questo si gestisce con un pin e una prova automatica (sezione 6), non con merge manuali.
+
+### Alternative scartate
+
+| Alternativa | Perché no |
+|---|---|
+| Fork con rebase periodico | 78 commit in tre giorni, concentrati in `uSemantic.pas` e nei due backend: conflitti continui |
+| Serie di patch (quilt, `git am`) | Stesso problema, spostato da git a mano |
+| Unit con lo stesso nome messe prima nel percorso (shadowing) | È una copia del file di upstream: invecchia a ogni commit |
+| Proporre subito l'IR all'autore | `CONTRIBUTING` accetta oggi solo discussioni e piccole correzioni; un IR è «large (multi-month)» anche per lui (`docs/future-improvements.adoc`, «A real MIR») |
+
+## 2. Cosa offre upstream come punti di aggancio
+
+Verificato a `4b1f5ce3`:
+
+- **L'AST esce dalla semantica già annotato.** I nodi portano `ResolvedType`, `ResolvedMethod`, `ResolvedDecl`, `ResolvedEmitName`, `ResolvedProcType` e simili (oltre 40 campi in `uAST.pas`). È il contratto che i backend di upstream consumano, quindi è anche l'ingresso naturale dell'IR.
+- **API pubblica della semantica**: `TSemanticAnalyser.Analyse`, `AnalyseUnitForExport`, `AnalyseUnitInterface`/`AnalyseUnitImplementation`, `GetSymbolTable`.
+- **Caricamento delle unit**: `TUnitLoader.LoadAll` restituisce le unit in ordine di dipendenza.
+- **Assembler interno richiamabile**: `AssembleToObject(AAsmText, AOutputPath)` e `AssembleToBytes` in `blaise.assembler.x86_64`.
+- **Link riusabile**: `GetDriver(bkNative).LinkProgram(AIRFile, AOutputFile, AOpts, AExtraObjects)`.
+- **Decisioni ARC e ABI già fuori dai backend**: `blaise.codegen.pas` (`ArcExprOwnsRef`, `ArcScopeExitReleaseKind`, `RecretClassify`, `CodegenMangle`) e `blaise.codegen.arcshapes.pas` (`TConstArgMode`, `CollectAddressTaken`). L'IR le riusa invece di riscriverle.
+- **Registro dei target aperto**: `TTargetRegistry.Register` è indicizzato per nome e l'ultima registrazione vince; `TTargetToolkit.MakeBackend` è virtuale.
+
+Ostacoli, sempre verificati:
+
+- **Il driver non è una libreria.** La sequenza carica-analizza-genera-collega sta in `Blaise.pas` (2.079 righe, file `program`). Serve un driver nostro, più piccolo.
+- **`TBackendKind = (bkNative)` è un enum chiuso**: non si può registrare un secondo driver senza toccare upstream. L'aggancio passa quindi dal registro dei target o dal nostro driver, non da `--backend`.
+- **Niente `{$I}`** (ADR-0115): una classe non si può spezzare in file inclusi.
+- **I nodi dell'AST non hanno `Accept`**: `blaise-guard` si è scritto il proprio walker (`guard.ast.walker.pas`).
+
+## 3. Architettura proposta
+
+Repository nuovo, nome di lavoro `blaise-mir`, accanto al clone (`~/IdeaProjects/blaise-mir`), con upstream come submodule fissato a un commit.
+
+```
+blaise-mir/
+  upstream/                  submodule graemeg/blaise, fissato da upstream.pin
+  project.xml                unitPaths: src/main/pascal, upstream/compiler/src/main/pascal,
+                             upstream/stdlib/src/main/pascal
+  src/main/pascal/
+    BlaiseMir.pas            driver: opzioni, caricamento, semantica, IR, emissione, link
+    mir.types.pas            tipi dell'IR
+    mir.instr.pas            istruzioni, blocchi, funzioni, modulo
+    mir.build.pas            costruttore (API usata dall'abbassamento)
+    mir.print.pas            formato testuale (--emit-mir) e lettore per i test
+    mir.verify.pas           verificatore di buona formazione
+    mir.visit.pas            dispatch per classe di nodo AST (tabella, niente catene di is)
+    mir.lower.decl.pas       routine, parametri, locali, frame
+    mir.lower.stmt.pas       istruzioni e flusso di controllo
+    mir.lower.expr.pas       espressioni
+    mir.lower.call.pas       chiamate, convenzioni, ritorno di aggregati
+    mir.lower.arc.pas        retain/release, pulizia a fine scope
+    mir.lower.exc.pas        try/except/finally
+    mir.opt.*.pas            passi di ottimizzazione (tappa 5)
+    mir.emit.x86_64.pas      selezione delle istruzioni x86-64
+    mir.emit.arm64.pas       selezione delle istruzioni arm64
+    mir.splice.pas           sostituzione per routine nell'assembly di upstream
+  src/test/pascal/           test di unità sull'IR e test differenziali
+  tools/ast-coverage/        guardia: ogni classe di uAST ha un caso di abbassamento
+```
+
+### 3.1 L'IR
+
+- **Forma**: tre indirizzi, tipizzato, funzioni fatte di blocchi base con un terminatore esplicito. Registri virtuali illimitati più slot di stack con nome. Non SSA all'inizio: la si costruisce nella tappa 5, quando serve alle ottimizzazioni.
+- **Tipi**: `i8 i16 i32 i64 f32 f64 ptr`, più aggregati descritti da dimensione, allineamento e mappa dei campi gestiti. Il tipo sorgente (`TTypeDesc`) resta attaccato come annotazione per debug e ARC.
+- **Istruzioni generiche**: aritmetica, confronto, conversione, `load`/`store`, `addr` di slot/globale/campo/elemento, `call` diretta, indiretta, virtuale (slot di vtable) e d'interfaccia (itab), `br`, `condbr`, `switch`, `ret`.
+- **Istruzioni che portano la semantica di Blaise**, il punto in cui l'IR ripaga:
+  - `retain v, kind` / `release v, kind`, con `kind` preso da `TArcReleaseKind`. Sono istruzioni e non chiamate, così un passo può cancellare le coppie.
+  - `boundscheck idx, len` (ADR-0134, ADR-0144, ADR-0145), eliminabile quando dimostrato.
+  - `try_enter`/`try_leave`/`landing` come regioni: il backend le traduce oggi in setjmp/longjmp, domani in tabelle, senza toccare l'abbassamento.
+  - Gli argomenti di `call` portano già la classe ABI (`RecretClassify` e `TConstArgMode` di upstream), quindi il ritorno di aggregati è deciso una volta sola.
+- **Formato testuale** stabile e rileggibile: i test dell'IR sono testo atteso contro testo prodotto, come i test di assembly di upstream.
+
+### 3.2 Migrazione per routine, non per programma
+
+Riscrivere in una volta tutto ciò che i backend emettono (typeinfo, vtable, itab, init delle unit, OPDF, tabelle di unwind) vorrebbe dire rifare 30.000 righe prima di vedere girare un programma. La proposta è uno *strangler* a livello di routine:
+
+1. upstream genera l'assembly dell'intero programma, come oggi;
+2. per ogni routine il cui corpo usa solo costrutti che l'IR già copre, `blaise-mir` genera il corpo dall'IR;
+3. `mir.splice` sostituisce nel testo il corpo di quelle routine e lascia intatto tutto il resto (metadati compresi);
+4. il testo risultante va all'assembler e al linker di upstream.
+
+I nomi coincidono perché `ResolvedEmitName` è calcolato dalla semantica e sta nell'AST. Ogni programma resta quindi eseguibile dal primo giorno, e la copertura cresce un costrutto alla volta, con una percentuale misurabile (routine passate dall'IR sul totale). Un'opzione `--mir-only=<routine>` e una `--mir-skip=<routine>` servono a bisezionare i difetti.
+
+**Da provare**: che i confini di una routine nell'assembly di upstream siano riconoscibili in modo affidabile (etichetta d'ingresso, direttive, letterali locali, tabella di unwind associata). Se non lo sono, l'alternativa è generare un secondo oggetto con le routine dell'IR e scartare i doppioni al link.
+
+### 3.3 Emissione
+
+- **Prima**: i due `mir.emit.*` producono assembly testuale e riusano `AssembleToObject`. Niente duplicazione dell'assembler.
+- **Poi** (tappa 6): emissione binaria diretta, cioè la debolezza 2 della valutazione. Richiede un'API dell'assembler a livello di istruzione che oggi non è pubblica (`EncodeInstruction` sta nella sezione implementation): o la espone l'autore, o si scrive un codificatore nostro. È il primo punto in cui conviene chiedere qualcosa a upstream.
+
+## 4. Front-end non monolitico
+
+Qui va detto con chiarezza: **spezzare `uSemantic.pas` significa modificare `uSemantic.pas`**. Senza fork non si può fare sul file; si possono fare tre cose, in ordine di utilità.
+
+### 4.1 Rendere modulare tutto ciò che sta a valle (nostro, subito)
+
+- `mir.visit`: dispatch per classe di nodo tramite tabella, costruita una volta. Sostituisce per il nostro codice le catene di `is` (387 nel backend x86-64, 371 in arm64, 508 nella semantica).
+- L'abbassamento è diviso per area fin dall'inizio (dichiarazioni, istruzioni, espressioni, chiamate, ARC, eccezioni): nessun file sopra le 2.000 righe, nessuna procedura sopra le 150, come regola verificata da un test.
+- I backend si riducono a selezione delle istruzioni: la logica oggi duplicata nei due backend esiste una volta sola, nell'abbassamento.
+
+Il front-end di upstream resta monolitico al suo interno, ma diventa una scatola con un'uscita ben definita (AST annotato) e un solo consumatore strutturato.
+
+### 4.2 Una mappa di scomposizione, tenuta come programma e non come patch
+
+`TSemanticAnalyser` ha 449 metodi in 30.186 righe. I prefissi danno già i confini (verificato):
+
+| Componente proposto | Metodi oggi | Circa |
+|---|---|---|
+| Analisi di dichiarazioni, istruzioni, espressioni | `Analyse*` | 84 |
+| Risoluzione dei tipi | `Resolve*`, `Infer*`, `Same*`, `Retype*` | 34 |
+| Tabella e visibilità | `Lookup*`, `Find*`, `Define*`, `Register*` | 31 |
+| Controlli e rifiuti | `Check*`, `Reject*`, `Validate*`, `Warn*` | 36 |
+| Generici | `Instantiate*`, `Subst*`, `Bind*` | 21 |
+| Costanti | `Const*`, `Fold*`, `Eval*` | 17 |
+| Riferimenti incrociati | `Note*` | 13 |
+| Riscritture dell'AST | `Lower*` | 12 |
+
+Poiché `{$I}` non esiste, la divisione richiede classi collaboratrici con un contesto condiviso (tabella dei simboli, unit corrente, diagnostica), non file inclusi.
+
+La mappa si scrive come **script di trasformazione** (`tools/split-semantic`): legge `uSemantic.pas` al commit fissato, sposta i metodi per nome secondo una tabella di regole, genera le unit divise in una cartella di build. I metodi che nessuna regola copre restano nel nucleo, così un metodo nuovo di upstream non rompe lo script. Non essendo una patch, non va riallineata: si rilancia. La prova che non cambia il comportamento è quella di upstream stesso: fixpoint e `TestRunner`.
+
+Serve a due cose: misurare quanto la divisione è davvero meccanica (i campi privati condivisi diranno dove non lo è) e avere, in qualunque momento, una proposta aggiornata all'ultimo master da mostrare all'autore.
+
+### 4.3 Portarla a upstream (dell'autore, quando vuole)
+
+`CONTRIBUTING` chiede: discussione prima del codice, richieste sotto le 1.500 righe, un solo argomento per richiesta, fixpoint verdi su ogni piattaforma. La divisione di 4.2 si presta: un componente per richiesta, nessun cambio di comportamento. Si apre una Discussion con la mappa e i numeri; se l'autore accetta, lo script produce la serie.
+
+Restano dell'autore, e fuori da questo piano: l'identità strutturale dei generici (#171) e il recupero dagli errori. Sono cambi di comportamento dentro la semantica e non si possono fare dall'esterno.
+
+## 5. Tappe
+
+Le durate sono stime per una persona a tempo parziale con assistenza, da rivedere dopo la tappa 0.
+
+| Tappa | Contenuto | Criterio di uscita | Stima |
+|---|---|---|---|
+| 0. Spike | Repository, submodule, driver minimo che carica, analizza e collega riusando upstream senza generare nulla di suo; prova dei confini di routine nell'assembly; prova di `Register` sul registro dei target | Un hello world compilato da `blaise-mir` identico a quello di upstream; i tre «da provare» chiusi | 1 settimana |
+| 1. IR | `mir.types`, `mir.instr`, `mir.build`, `mir.print`, `mir.verify`, con test | IR scritto a mano stampato, riletto e verificato | 2 settimane |
+| 2. Prima fetta | Routine con soli interi, locali, `if`/`while`/`for`, chiamate dirette; emissione x86-64; splice | Fibonacci e ciclo aritmetico dei benchmark passano dall'IR con uscita uguale | 3 settimane |
+| 3. Copertura | Stringhe e ARC, record e aggregati, array con controlli, classi e chiamate virtuali, interfacce, eccezioni, closure, generici istanziati | 90% delle routine del compilatore passa dall'IR; suite differenziale verde | 2-3 mesi |
+| 4. arm64 | `mir.emit.arm64` | Stessa suite su macOS arm64 | 3-4 settimane |
+| 5. Ottimizzazioni | SSA, cancellazione di coppie retain/release, eliminazione dei controlli dimostrati, allocazione dei registri linear-scan comune | Meno chiamate a `_StringRelease` nell'auto-compilazione (oggi circa 350 milioni secondo upstream); Fibonacci sotto FPC `-O2` | 2 mesi |
+| 6. Autonomia | Metadati dall'IR, emissione binaria, niente splice | Il compilatore compilato tutto dall'IR compila sé stesso e lo stadio 2 è uguale allo stadio 3 | 2 mesi |
+
+La divisione del front-end (4.2) è indipendente e può partire dopo la tappa 1; vale circa due settimane.
+
+## 6. Seguire upstream senza patch
+
+- `upstream.pin` contiene il commit di upstream su cui `blaise-mir` è verde. È lo stesso schema di `toolchain.version` nel progetto Pascal Server Pages.
+- **Compilatore usato per costruire**: quello prodotto dal commit fissato (`pasbuild compile -m blaise-compiler`), non una release. I sorgenti del master possono usare costrutti più recenti della 0.16.2.
+- **Lavoro notturno**: porta il submodule a `origin/master`, ricostruisce il compilatore, ricostruisce `blaise-mir`, lancia la suite. Se è verde, aggiorna il pin da solo. Se è rosso, il pin resta dov'è e resta un rapporto: quale unit non compila o quale programma diverge.
+- **Suite differenziale**: ogni programma è compilato due volte, da upstream e da `blaise-mir`; si confrontano uscita e codice di ritorno. Il corpus sono i programmi dei test e2e di upstream (`compiler/src/test/pascal/cp.test.e2e.*.pas`, estratti dai blocchi di testo), `tests/integration` e il compilatore stesso.
+- **Guardia sulla forma dell'AST** (`tools/ast-coverage`, sul modello di `tools/bif-coverage`): legge `uAST.pas` e fallisce se una classe di nodo o un campo `Resolved*` non ha un caso nell'abbassamento. Un nodo nuovo di upstream diventa una riga in un elenco, non un errore silenzioso.
+- **Degradazione sicura**: una routine con un nodo che l'IR non conosce resta al backend di upstream (3.2). Un cambio di upstream abbassa quindi la percentuale di copertura, non rompe i programmi.
+
+Costo atteso da mettere in conto: a questo ritmo di upstream, qualche ora la settimana per riallineare l'abbassamento. È lavoro in avanti su codice nostro, non risoluzione di conflitti.
+
+## 7. Verso upstream
+
+- Aprire una Discussion dopo la tappa 2, con il progetto dell'IR e i primi numeri: l'autore ha già scritto di volere un MIR per l'elisione ARC, quindi l'argomento è suo.
+- Scrivere fin da subito secondo le regole di upstream (intestazione di licenza Apache-2.0 con eccezione, indici da 0, `()` sulle chiamate senza argomenti, blocchi di testo `'''`, test prima del codice), così il codice è offribile senza riscritture.
+- Se un giorno diventa un contributo: ogni commit va firmato da una persona (`Signed-off-by`), un assistente si dichiara con `Assisted-by:` e non con `Co-Authored-By` (`docs/coding-assistants.adoc`).
+- Le tre richieste piccole che ridurrebbero di più il nostro costo, da proporre come issue separate: estrarre il driver da `Blaise.pas` in una unit; rendere aperto `TBackendKind`; esporre la codifica delle istruzioni dell'assembler.
+
+## 8. Rischi
+
+| Rischio | Effetto | Contromisura |
+|---|---|---|
+| L'autore introduce un suo IR | Il nostro diventa ridondante | Discussion presto (tappa 2); abbassamento e test restano riusabili come prova di equivalenza |
+| I confini di routine non sono separabili nel testo | Lo splice non regge | Variante a oggetto separato; si decide nella tappa 0 |
+| Semantica implicita nei backend non scritta nell'AST | Divergenze difficili da trovare | Suite differenziale, bisezione con `--mir-only`, confronto sull'auto-compilazione |
+| Deriva dell'AST più veloce della nostra copertura | Copertura in calo | Guardia `ast-coverage`, degradazione per routine |
+| Cambio di ABI del runtime (layout di stringhe, vtable) | Codice dell'IR errato | Costanti lette dalle unit di upstream (`STR_LIT_HDR`, `STR_LEN_OFS`), mai ricopiate |
+
+## 9. Esito della tappa 0 (15 dicembre 2026)
+
+Repository: `~/IdeaProjects/blaise-mir`, upstream come submodule a `4b1f5ce3`. Nessun commit ancora fatto. Prova ripetibile: `./tests/check.sh --self`.
+
+| Punto da provare | Esito |
+|---|---|
+| Driver ridotto che riusa upstream | Riuscito. `BlaiseMir.pas` (367 righe) produce un assembly identico a upstream e un binario identico byte per byte, anche compilando il compilatore stesso (6.969.936 byte) |
+| Confini di routine nell'assembly | Riconoscibili: ogni routine chiude con `.type Nome, @function`. Trovate tutte le 4.742 del compilatore |
+| Sostituzione del corpo di una routine | Riuscita su una routine senza slot gestiti (`Fib` riscritta a mano, stessa uscita) |
+| `Register` sul registro dei target | Non provato: con il driver proprio non serve più |
+
+Tre cose emerse che cambiano il piano:
+
+1. **La tabella di unwind lega 3.402 routine su 4.742 (72%).** La sezione `blaise_unwind` cita etichette interne alla routine (`.Lunw_s`, `.Lunw_c`, `.Lunw_e`, `.Lexit`) e gli offset nel frame degli slot gestiti. `mir.splice` oggi rifiuta queste routine. La prima fetta (tappa 2) può restare sulle 1.340 libere, ma la tappa 3 deve cominciare da qui: o l'emettitore dell'IR rispetta quel contratto (stesse etichette, stessi offset), o riscrive anche i record di unwind della routine sostituita. Va deciso leggendo `uUnwindFacts.pas`.
+2. **Il link di upstream richiama l'eseguibile corrente come compilatore** per costruire gli oggetti dell'RTL mancanti. `blaise-mir` gira quindi la chiamata al compilatore di upstream del submodule. Funziona, ma è un accoppiamento da tenere d'occhio.
+3. **Il driver ricopia logica di `Blaise.pas`**: la classificazione delle librerie di link (una svista lì ha prodotto un eseguibile dinamico invece che statico, colta dal confronto binario) e l'ordine di analisi delle unit. Sono le parti che invecchieranno; il confronto byte per byte con upstream a ogni cambio di pin è la guardia. Non gestiti ancora: unit come sorgente principale, oggetti precompilati nel percorso, cicli di uso tra implementazioni.
+
+Costo misurato dello splice: circa 2,5 secondi in più sull'auto-compilazione (25,4 s contro 22,8 s), per la scansione di 1,6 milioni di righe di assembly.
+
+## 10. Esito delle tappe 1 e 2 (15 dicembre 2026)
+
+Stato in `~/IdeaProjects/blaise-mir`: 34 test di unità verdi (`./tests/unit.sh`), verifiche su programmi interi verdi (`./tests/check.sh --self`).
+
+**Tappa 1, IR.** `mir.types`, `mir.instr`, `mir.build`, `mir.print`, `mir.parse`, `mir.verify`. Il verificatore controlla struttura dei blocchi, tipi, forma di ogni istruzione e che ogni registro sia assegnato prima dell'uso su tutti i percorsi. Rispetto alla sezione 3.1 mancano ancora le regioni `try`: vanno progettate insieme al contratto di unwind.
+
+**Tappa 2, prima fetta.** `mir.lower` abbassa routine indipendenti con parametri e locali `Int64` e `Boolean`, flusso di controllo completo (`if`, `while`, `repeat`, `for`, `Exit`, `Break`, `Continue`), aritmetica senza divisione e chiamate dirette. `mir.emit.x86_64` genera il codice senza allocazione dei registri. Opzioni del driver: `--mir`, `--mir-report`, `--emit-mir`, `--mir-only`.
+
+| Misura | Risultato |
+|---|---|
+| Programma di prova `intmath.pas` | 9 routine su 9 dall'IR, uscita identica a upstream |
+| Compilatore di upstream con `--mir` | 8 routine su 890 dall'IR; il compilatore che ne esce compila in modo identico |
+
+Il criterio di uscita della tappa 2 (Fibonacci e ciclo aritmetico dall'IR con uscita uguale) è soddisfatto. La copertura sul codice reale è dello 0,9%, come atteso: dice dove va il lavoro della tappa 3. Cosa trattiene le 882 routine rimaste a upstream:
+
+| Motivo | Routine |
+|---|---|
+| Tipo di un parametro non coperto (classi, `Pointer`, `Int32`, `Float64`) | 390 |
+| Parametri `const`, `var`, `out` o array aperti (in gran parte stringhe `const`) | 383 |
+| Tipo del risultato non coperto | 50 |
+| Più di sei parametri | 16 |
+| Tutto il resto (locali, `div`, `raise`, `case`, globali) | 43 |
+
+Il conteggio riguarda solo le routine indipendenti: i metodi delle classi non sono ancora nemmeno candidati.
+
+**Ordine consigliato per la tappa 3**, dal rapporto qui sopra:
+
+1. Interi di ogni ampiezza e puntatori, con `div`, `mod` e scorrimenti (serve leggere come upstream tratta la divisione per zero, ADR-0035).
+2. Riferimenti a classi come valori opachi, accesso ai campi, chiamate di metodi statici e virtuali; a quel punto i metodi diventano candidati.
+3. Parametri `const` e `var`, variabili globali.
+4. Stringhe e ARC: qui entra il contratto con la tabella di unwind (sezione 9, punto 1), perché ogni routine con un locale gestito ci finisce dentro.
+5. Record, array, `case`, eccezioni.
+
+Limiti noti di ciò che era stato scritto (aggiornati nella sezione 11):
+
+- Il codice generato è più lento di quello di upstream: ogni registro dell'IR vive in memoria. È voluto fino alla tappa 5.
+- I due dubbi iniziali sul ciclo `for` a `High(Int64)` e sugli operatori `and`/`or` tra Booleani sono stati chiusi leggendo il backend di upstream: l'IR ora ne ricalca il comportamento (un passo in più all'uscita dal test finale, valutazione in corto circuito).
+
+## 11. Stato della tappa 3 (15 dicembre 2026)
+
+Stato in `~/IdeaProjects/blaise-mir` al commit `6d64f54`: 64 test di unità verdi, 16 verifiche su programmi interi verdi (`./tests/check.sh --self`), nessun file di upstream modificato.
+
+| Incremento | Routine del compilatore dall'IR |
+|---|---|
+| Tappa 2 (`Int64`, `Boolean`) | 8 su 890 |
+| Interi di ogni ampiezza, `div`/`mod`, scorrimenti, `case`, `Inc`/`Dec`, parametri `var`/`out` | 67 su 890 |
+| Riferimenti a classi e stringhe con ARC, riscrittura della tabella di unwind | 80 su 890 |
+| Metodi (anche costruttori e distruttori), campi, chiamate statiche e virtuali, `inherited`, proprietà con getter/setter | 473 su 3193 |
+| Temporanei usati come ricevitore rilasciati a fine istruzione | 477 su 3193 |
+| Letterali stringa, `Length`, uguaglianza tra stringhe, cast tra classi e puntatori, `is` | 742 su 3193 |
+| Proprietà indicizzate (`Lista.Items[I]`), stringhe temporanee in `Length` e nei confronti | 910 su 3193 |
+| Chiamate a costruttore, `Free`, `raise` | 1154 su 3193 |
+| Concatenazione e funzioni di stringa del runtime (`Copy`, `Pos`, `SameText`, `IntToStr`, `UpperCase`, `LowerCase`, `Trim`, `Chr`, `StrToInt`) | 1546 su 3193 |
+| Argomenti passati per riferimento | 1663 su 3193 (52%) |
+| `try`/`finally`, `try`/`except`, `raise;` (progetto alla sezione 12) | 1725 su 3193 |
+| `Format` | 1957 su 3193 |
+| Parametri oltre il sesto (sullo stack), `S[I]`, `X in [letterale]` | 2238 su 3193 (70%) |
+| Campi come destinazione (`Inc`/`Dec`, argomenti `var`/`out`), confronto con l'oggetto restituito da una chiamata | 2331 su 3193 (73%) |
+| Record semplici: locali, parametri, campi, copie (progetto alla sezione 13) | 2381 su 3193 (75%) |
+| Campi di record con contenuto gestito, raggiunti per indirizzo | 2478 su 3193 (78%) |
+
+Il denominatore è passato da 890 a 3193 quando i metodi delle classi sono diventati candidati. A ogni incremento il compilatore di upstream costruito con `--mir` ricompila se stesso in modo identico, byte per byte, al compilatore costruito da upstream.
+
+**Come è fatto.**
+
+- *ARC.* Un valore gestito vive in uno "slot gestito" del frame (`slot $s 8 8 managed class|string`): nullo all'ingresso, rilasciato nel blocco d'uscita. Le regole di retain/release sono quelle di upstream, verificate sull'assembly che genera.
+- *Tabella di unwind.* `mir.unwind` legge il blocco `blaise_unwind` prodotto da upstream e `mir.splice` lo riscrive con i record delle routine sostituite, così un'eccezione che attraversa un frame dell'IR rilascia gli stessi oggetti.
+- *Temporanei.* Il risultato di una chiamata passato come argomento è rilasciato al ritorno della chiamata; quello usato come ricevitore (`Crea().Metodo()`, `Crea().Campo`) vive fino alla fine dell'istruzione, o della condizione di un'istruzione composta, ed è rilasciato dall'ultimo al primo.
+- *Letterali e tipi.* L'IR non emette ancora dati: un letterale stringa è l'etichetta che upstream gli ha dato nel suo pool, e `is` usa il simbolo `typeinfo_…` di upstream. Se l'etichetta non c'è, la routine resta a upstream.
+
+**Un difetto trovato in upstream.** Il test dei temporanei ha mostrato che upstream (0.17.0-SNAPSHOT, `4b1f5ce3`) valuta male un `case` il cui selettore tiene in vita un temporaneo:
+
+```pascal
+case Mk(15).N() of      { Mk crea un oggetto, N restituisce 15 }
+  15: WriteLn('fifteen');
+else
+  WriteLn('else');      { upstream stampa questo }
+end;
+```
+
+Il rilascio del temporaneo sovrascrive il registro che tiene il selettore. L'IR dà il risultato giusto, quindi il costrutto è fuori dal confronto differenziale. Il programma minimo è in `~/IdeaProjects/blaise-mir/tests/upstream-bugs/case-selector-temporary.pas`, pronto se lo si vuole segnalare all'autore.
+
+**Un errore mio, trovato dall'auto-ricompilazione.** Leggendo un campo dal risultato di una chiamata (`Crea().Nome`) il valore veniva trattato come un riferimento già posseduto, quindi salvato senza retain. Era entrato con l'incremento dei temporanei e nessun programma di prova lo esercitava: lo ha fatto emergere solo il compilatore che ricompila se stesso, due incrementi dopo. È corretto e `temps.pas` ora lo copre. La lezione vale per tutto il progetto: i programmi di prova vedono solo ciò che esercitano, l'auto-ricompilazione è la rete più larga ma non è una prova di correttezza.
+
+**Il controllo incrociato sulla proprietà.** Upstream espone la propria regola su chi possiede un valore gestito (`ArcExprOwnsRef`, in `blaise.codegen`). L'abbassamento ora la interroga per ogni espressione gestita: se la sua risposta e quella di upstream differiscono, la routine resta a upstream. È la difesa diretta contro la classe di errore descritta qui sopra; al primo giro ha subito segnalato un secondo flag rimasto impostato (innocuo: finiva in un rifiuto).
+
+**Altri punti di come è fatto.**
+
+- *Costruttori.* `T.Create(Args)` alloca l'istanza, imposta la vtable e prende il riferimento del risultato prima che parta il corpo del costruttore. Nel frattempo l'istanza sta in uno slot gestito: se il costruttore solleva un'eccezione viene rilasciata, come in upstream.
+- *Stringhe del runtime.* Concatenazione, `Copy`, `IntToStr` e simili restituiscono una stringa che nessuno possiede ancora. L'IR prende subito il primo riferimento e da lì la tratta come il risultato di una chiamata. Upstream fa retain e release in momenti diversi ma con lo stesso effetto.
+- *Argomenti per riferimento.* Una variabile tenuta in un registro non ha indirizzo: quando una chiamata lo chiede, la routine viene abbassata di nuovo con quella variabile in uno slot del frame, letta e scritta all'ampiezza del suo tipo.
+
+**Cosa trattiene le 862 routine rimaste a upstream** (una routine conta per il primo costrutto non coperto che incontra; conteggio al commit `Lower fields as places and comparisons with a call's object`):
+
+| Motivo | Routine |
+|---|---|
+| Tipi non coperti di parametri, locali, risultati (record, `Float64`, array, insiemi, interfacce, tipi procedurali) | 225 |
+| Campo di un valore che non è un'istanza di classe (record) | 106 |
+| Variabili globali e costanti tipizzate | circa 62 |
+| Indice su array (statici, dinamici, aperti) | circa 46 |
+| `Free` su ricevitori diversi da un locale o un campo di `Self` | 34 |
+| Campo del risultato di una chiamata verso un riferimento non trattenuto | 31 |
+| Routine con routine annidate | 28 |
+| Altre funzioni incorporate (`SizeOf`, `SetLength`, `High`, `OrdAt`, `Length` su array…) | circa 120 |
+| Il resto (membri di classe, cast, aritmetica non intera, casi singoli) | circa 210 |
+
+**Prossimi passi della tappa 3**, nell'ordine in cui rendono di più: record (campi, parametri, locali: è il prossimo passo che richiede un progetto, perché un record è un aggregato passato e restituito per indirizzo); variabili globali; array dinamici e statici; `Free` e campi sul risultato di una chiamata; routine annidate. Le tappe 4 (arm64), 5 (allocazione dei registri e ottimizzazioni) e 6 (autonomia) non sono iniziate, e nemmeno la parte del piano sul front-end modulare (sezione 4).
+
+**Le perdite di memoria.** Le verifiche confrontavano solo l'output, e una stringa mai rilasciata non stampa nulla. Dal 15 dicembre 2026 `tests/heapcount.sh` conta, con gdb, gli ingressi nelle routine di allocazione e di rilascio del runtime, e `check.sh` confronta: per ogni programma di prova, i quattro conteggi tra la build di upstream e quella dell'IR; con `--self`, i blocchi ancora allocati a fine compilazione tra il compilatore senza IR e quello con le routine dell'IR. Il primo confronto ha trovato una differenza vera: `S := S + X` su un locale, che upstream trasforma in `_StringAppend` (crescita sul posto) e l'IR concatenava copiando ogni volta. Non era una perdita ma un costo quadratico; ora l'IR segue la stessa regola, chiedendola a upstream (`InPlaceAppendTail`). Due avvertenze sulla misura. Il confronto va fatto tra binari costruiti allo stesso modo: il compilatore di bootstrap in `upstream/compiler/target` non è lo stesso binario e dà conteggi diversi. E i totali dipendono dalla cartella di lavoro: compilando un programma con `uses` il compilatore la elenca, con tre allocazioni (poi liberate) per ogni file presente, quindi un file di output lasciato da un'esecuzione sposta di tre il conteggio della successiva. Verificato aggiungendo e togliendo un file: +3 e ritorno al valore di prima. Altre due cose spostano i conteggi senza che c'entri l'IR: alla prima esecuzione ogni binario del compilatore costruisce la propria cache del runtime (circa 950 allocazioni in più), e sorgenti del runtime presi da percorsi diversi (`--rtl-src` contro la configurazione personale) spostano un blocco da una classe di dimensione all'altra. Per questo `check.sh` esegue una volta entrambi i compilatori con le stesse opzioni prima di contare; a quel punto i quattro conteggi coincidono esattamente (550210, 681, 549793, 677 su `formats.pas`). La misura copre solo i percorsi che i programmi eseguono: un ramo d'errore mai percorso resta non verificato.
+
+**Il debugger.** `opdebugger` (https://github.com/graemeg/opdebugger, dello stesso autore di Blaise) è clonato in `~/IdeaProjects/opdebugger`, non modificato, e si costruisce con il compilatore fissato: `PATH=<blaise-mir>/upstream/compiler/target:$PATH pasbuild compile -m pdr-cli`. Il suo `pdr` legge le informazioni di debug OPDF che Blaise emette con `--debug-opdf`. `blaise-mir` ora accetta l'opzione: senza routine dell'IR il binario di debug è quello di upstream byte per byte; per una routine sostituita, i dati di upstream (etichette delle istruzioni, posizioni nel frame) descriverebbero un corpo che non c'è più, quindi le righe vengono dalla nuova istruzione IR `line N`, che l'abbassamento mette prima di ogni istruzione sorgente e l'emettitore traduce in un'etichetta, mentre le variabili sono tolte. Con `pdr` si mettono breakpoint, si avanza riga per riga e si legge la pila delle chiamate attraverso le routine dell'IR; `print` e `locals` lì non mostrano nulla. Il passo successivo è dichiarare le variabili: ogni registro dell'IR ha una casa in memoria e ogni slot un offset noto, quindi i dati ci sono già nell'emettitore. `pdr` non sostituisce gdb per il conteggio delle allocazioni, che richiede di contare milioni di passaggi senza fermarsi.
+
+**Quanto costa seguire upstream.** Il progetto separato non richiede né fork né patch, ma non è gratuito: per comportarsi esattamente come upstream, `blaise-mir` ricalca regole interne che upstream non garantisce e può cambiare quando vuole. Sono: i momenti di retain e release, il formato della tabella di unwind, il formato del pool dei letterali e i nomi dei simboli (`typeinfo_…`, `__sN`, i nomi delle routine), la disposizione dei campi e delle vtable, i nomi delle funzioni del runtime (`_StringEquals`, `_IsInstance`, `_ClassRelease`…). Il rischio non è ancora stato messo alla prova: il pin non è mai stato spostato da `4b1f5ce3`. La difesa è `./tests/check.sh --self` dopo ogni avanzamento del pin: confronta i programmi di prova con upstream e fa ricompilare il compilatore a se stesso, ma segnala solo le differenze sui costrutti che i test esercitano. Dove può, `blaise-mir` si rifiuta invece di indovinare (etichetta o simbolo assente: la routine resta a upstream).
+
+## 12. Progetto delle regioni `try` (15 dicembre 2026)
+
+**Cosa fa upstream.** Un `try` riserva 512 byte nel frame, chiama `_PushExcFrame(buf)` e poi `_blaise_setjmp(buf)`: zero all'ingresso normale, diverso da zero quando un'eccezione vi rientra con `longjmp`. Non c'è un blocco `finally` condiviso: il suo codice è copiato su ogni via d'uscita (fine del corpo, via dell'eccezione, ogni `Exit`, `Break`, `Continue` che lo attraversa), sempre dopo `_PopExcFrame`. Sulla via dell'eccezione il codice prende `_CurrentException()`, toglie il frame, esegue il `finally` e chiama `_Reraise`. Per `try`/`except` il gestore prova ogni clausola `on` con `_IsInstance`; se nessuna corrisponde rilancia. L'analizzatore semantico ha già fatto il resto prima che l'IR veda l'albero: ogni gestore ha una variabile (nascosta se manca) dichiarata tra i locali, e il suo corpo è avvolto in un `try`/`finally` che la rilascia.
+
+**Le tre scelte.**
+
+1. *Un terminatore dedicato, non una chiamata.* `try $slot, corpo, gestore` spinge il frame d'eccezione che vive nello slot e prosegue in `corpo`; finché il frame resta spinto, un'eccezione entra in `gestore`. `_PopExcFrame`, `_CurrentException` e `_Reraise` restano chiamate normali. Scrivere `setjmp` come chiamata seguita da un salto condizionato darebbe lo stesso codice oggi, ma nasconderebbe il fatto che conta domani: all'ingresso di `gestore` i registri hanno il valore che avevano *al momento dell'eccezione*, non alla fine del blocco che contiene `try`. Oggi è vero gratis, perché ogni registro dell'IR vive in memoria; l'allocatore della tappa 5 dovrà tenere in memoria, dentro la regione, ogni registro vivo all'ingresso di un gestore. Il terminatore è il punto in cui potrà leggerlo.
+2. *Il `finally` si copia, come fa upstream.* L'abbassamento tiene la pila dei `try` aperti; un'uscita non locale toglie i frame dal più interno e inserisce il codice dei `finally` che attraversa. Stessa struttura di upstream, quindi stessi momenti.
+3. *I temporanei si rilasciano all'ingresso del gestore.* In upstream un temporaneo in vita durante la chiamata che solleva è un "intervallo" della tabella di unwind, e il runtime lo rilascia anche nel frame che gestisce l'eccezione. Nell'IR i temporanei sono slot, che in quel frame il runtime non tocca (sono come i locali, che devono sopravvivere). Quindi il gestore, come prima cosa, rilascia gli slot temporanei creati dentro il corpo del `try`: quelli vuoti contengono nil e il rilascio non fa nulla.
+
+**Regole del verificatore.** Lo slot di `try` esiste, non è gestito, misura almeno 512 byte con allineamento 16; i due blocchi esistono. Per l'assegnazione definita un registro è assegnato all'ingresso del gestore solo se lo era già al `try`.
+
+**Cosa resta fuori, per ora.** `Exit` dentro un blocco `finally`, e `Break`/`Continue` che ne escono: sulla via dell'eccezione scartano l'eccezione in volo, un caso che upstream tratta a parte. La routine resta a upstream.
+
+## 13. Progetto dei record (15 dicembre 2026)
+
+**Cosa fa upstream.** Un record viaggia sempre per indirizzo. Un parametro per valore o `const` arriva come puntatore e la routine ne fa subito una copia privata nel proprio frame (`memcpy`), anche se è `const`; `var` e `out` lavorano sul record del chiamante. Un record locale è un blocco del frame azzerato all'ingresso (`memset`). L'assegnazione tra record è una `memcpy`. Un campo è l'indirizzo del record più l'offset; un campo che è a sua volta un record è un indirizzo.
+
+**La scelta: nell'IR un record è il suo indirizzo.** Non servono tipi aggregati nell'IR: un valore di tipo record è un `ptr`, lo spazio è uno slot del frame della dimensione giusta, la copia è una chiamata a `memcpy`. Ne segue quasi tutto senza codice dedicato: leggere una variabile record dà il suo indirizzo, "caricare" un campo record dà l'indirizzo del campo, "scrivere" un record copia i byte, passare un record come argomento passa l'indirizzo, e l'accesso a un campo è lo stesso calcolo che per un oggetto (indirizzo più offset). Un'IR con aggregati come valori servirebbe solo a un ottimizzatore che volesse spezzare i record in registri; non è un bisogno di oggi e si può aggiungere sopra.
+
+**Il perimetro: solo record "semplici".** Un record che contiene stringhe, oggetti, interfacce o array dinamici non si copia con `memcpy`: ogni campo gestito va trattenuto e rilasciato, e il record va pulito all'uscita e durante l'unwind. La domanda "è semplice?" è girata a upstream (`ArcTypeHasManagedContent`), così i due lati non possono divergere. Ma la distinzione riguarda la *copia*, non l'*accesso*: leggere o scrivere un campo di un record con contenuto gestito è lo stesso calcolo di indirizzo, e scrivere un suo campo stringa segue le regole di un campo di oggetto. Quindi un record con contenuto gestito è ammesso dove è solo un indirizzo (campo di un oggetto, parametro `var`, argomento passato a un'altra routine) e rifiutato dove andrebbe copiato o posseduto dal frame (locale, parametro per valore o `const`, assegnazione dell'intero record, argomento `out`). Restano a upstream anche le funzioni che restituiscono un record (upstream passa un puntatore nascosto alla destinazione) e i metodi dei record.
+
+**Cosa resta fuori, per ora.** Confronto tra record; record globali; elementi di array di record; puntatori a record (`P^.Campo`).
