@@ -271,6 +271,7 @@ Stato in `~/IdeaProjects/blaise-mir` al commit `6d64f54`: 64 test di unità verd
 | Campi di record con contenuto gestito, raggiunti per indirizzo | 2478 su 3193 (78%) |
 | Variabili globali: lettura, scrittura, `Inc`/`Dec`, per riferimento, campi (sezione 14) | 2501 su 3193 (78%) |
 | `Free` su campi di altri oggetti e parametri `var`, risultato di chiamata in un campo non trattenuto, metodi su parametri `var`, `SizeOf`, routine di percorso e file | 2586 su 3193 (81%) |
+| Array che sono campi: elementi letti e scritti con i controlli sui limiti, `Length`/`High`/`Low`, `SetLength` (sezione 15) | 2639 su 3193 (83%) |
 
 Il denominatore è passato da 890 a 3193 quando i metodi delle classi sono diventati candidati. A ogni incremento il compilatore di upstream costruito con `--mir` ricompila se stesso in modo identico, byte per byte, al compilatore costruito da upstream.
 
@@ -356,3 +357,18 @@ Per upstream una variabile di modulo è un indirizzo fisso, letto e scritto con 
 **Il punto delicato è il nome dell'etichetta.** Upstream la sceglie con regole interne al suo backend (nome nudo per il programma e le unità del runtime, prefisso dell'unità per le altre, `__pv_` se una routine ha lo stesso nome, e una precedenza tra unità che dichiarano lo stesso nome). Ricopiare quelle regole sarebbe il tipo di duplicazione che si rompe a ogni spostamento del pin. Quindi `blaise-mir` **non decide**: cerca nell'assembly di upstream le etichette candidate (nome nudo, `__pv_` + nome, prefisso di ciascuna unità + nome) e procede solo se ne esiste **esattamente una** e non è il nome di una routine. Due unità con una variabile omonima danno due candidate, e la routine resta a upstream.
 
 **Fuori, per ora:** `threadvar`, variabili scritte con il qualificatore dell'unità, variabili di classe, chiamate di metodo su un oggetto globale (non se ne conosce il tipo senza la tabella dei simboli), costanti tipizzate e stringhe costanti.
+
+## 15. Array (15 dicembre 2026)
+
+**Cosa fa upstream.** Un array dinamico è un puntatore ai suoi elementi (`nil` se vuoto), con la lunghezza negli 8 byte che li precedono; un array statico è un blocco di dimensione fissa. I controlli sui limiti sono di due tipi diversi:
+
+- per un array **dinamico** il controllo è nel codice dell'accesso: puntatore non nullo e indice minore (senza segno) della lunghezza, altrimenti `_Raise_RangeError`;
+- per un array **statico** il controllo è messo dalla semantica *attorno all'indice*, come chiamata a una routine interna `__IndexCheck(I, Lo, Hi)` il cui valore è l'indice; un indice costante è controllato in compilazione e non genera codice.
+
+Nell'IR non servono istruzioni nuove: indirizzo dell'elemento = base + (indice − limite inferiore) × dimensione, poi gli stessi `LoadAt`/`StoreAt` dei campi, quindi gli elementi contati (stringhe, oggetti) seguono le regole dei campi e gli elementi record sono un indirizzo.
+
+**L'ordine di valutazione nella scrittura è diverso per tipo, ed è ricopiato.** Per un array dinamico: indice, primo controllo, valore, poi l'array viene *riletto e ricontrollato* (calcolare il valore può averlo sostituito), infine la scrittura. Per un array statico: valore, poi indice con il suo controllo.
+
+**Il perimetro.** Solo array che sono **campi** (di `Self` o di un altro oggetto): lì l'array non è posseduto dal frame, quindi non serve conteggio dei riferimenti sull'array stesso. L'indice non deve contenere chiamate (l'ordine di upstream in quel caso non è stato verificato). `SetLength` passa al runtime la routine che gestisce gli elementi contati, per stringhe e oggetti; altri elementi contati sono rifiutati.
+
+**Fuori, per ora:** array locali e parametri (serve il conteggio dei riferimenti dell'array e la sua voce nella tabella di unwind: il tipo `akDynArray` esiste già nell'IR), array aperti (`array of T` come parametro, che viaggia come coppia puntatore e `High`), array globali, array a più dimensioni.

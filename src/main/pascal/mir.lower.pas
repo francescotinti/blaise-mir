@@ -37,6 +37,8 @@ unit mir.lower;
       or a var parameter, its fields read and written;
     * Free on a local, a var parameter or a field of any object; SizeOf;
       the runtime's path and file routines over one string;
+    * arrays that are fields, dynamic or static: elements read and written
+      with upstream's range checks, Length, High and Low, SetLength;
     * module-level variables whose label is certain: read, written, stepped
       with Inc and Dec, passed by reference, and their fields;
     * constructor calls, Free on a local or a field of Self, raise;
@@ -231,9 +233,13 @@ type
     function LowerFormat(ACall: TFuncCallExpr): TMirOperand;
     function PlaceHolds(AType: TTypeDesc; AIsClassAccess: Boolean): Boolean;
     function GlobalAddr(const AName: string): TMirOperand;
+    function ArrayStorage(AExpr: TASTExpr; out AArr: TTypeDesc): TMirOperand;
+    function ElemAddr(AStorage: TMirOperand; AArr: TTypeDesc; AIdx: TMirOperand): TMirOperand;
+    procedure StoreElement(AField: TFieldAssignment; ASub: TStaticSubscriptAssign);
+    procedure LowerSetLength(ACall: TProcCall);
     function IsFieldPlace(AExpr: TASTExpr): Boolean;
     function IsGlobalPlace(AExpr: TASTExpr): Boolean;
-    function FieldPlace(AExpr: TASTExpr; const AWhat: string; out AField: TFieldInfo): TMirOperand;
+    function FieldPlace(AExpr: TASTExpr; const AWhat: string; out AField: TFieldInfo; AIndexed: Boolean = False): TMirOperand;
     function LowerSubscript(AExpr: TStringSubscriptExpr): TMirOperand;
     function LowerIn(AExpr: TBinaryExpr): TMirOperand;
     function StringOperand(AExpr: TASTExpr): TMirOperand;
@@ -875,13 +881,28 @@ var
   Index: TObjectList;
   Recv: TMirOperand;
   RecvType: TTypeDesc;
-  Base: TFieldInfo;
+  Base, ArrField: TFieldInfo;
 begin
   Result := nil;
   FCallOwned := False;
   if AExpr.IsConstructorCall then
     Exit(LowerConstruct(AExpr.ResolvedType, TMethodDecl(AExpr.ResolvedMethod), FNoArgs,
       AExpr.FieldName));
+  if AExpr.IsArrayAccess and (AExpr.PropIndexExpr <> nil) and (AExpr.PropRead = nil) and
+     (AExpr.FieldInfo <> nil) and (AExpr.LoweredSubscript = nil) and (not AExpr.IsCharAccess) and
+     (not AExpr.IsMethodCall) and (not AExpr.IsConstant) then
+  begin
+    { Obj.Arr[I]: an element of an array that is a field }
+    if ExprMayCall(AExpr.PropIndexExpr) then
+      Unsupported('array index that may call');
+    Recv := FieldPlace(AExpr, 'array', ArrField, True);
+    if (ArrField.TypeDesc = nil) or not (ArrField.TypeDesc.Kind in [tyDynArray, tyStaticArray]) or
+       (ElemTypeOf(ArrField.TypeDesc) = nil) then
+      Unsupported('subscript of something that is not an array');
+    Exit(LoadAt(ElemAddr(Recv, ArrField.TypeDesc,
+      LowerInt(AExpr.PropIndexExpr, 'array index')), ElemTypeOf(ArrField.TypeDesc),
+      'array element'));
+  end;
   if AExpr.IsGlobal and (AExpr.IsMethodCall or (AExpr.PropRead <> nil) or
      (AExpr.FieldInfo = nil) or AExpr.IsImplicitSelf or (AExpr.Base <> nil)) then
     Unsupported('member of a global variable');
@@ -956,6 +977,11 @@ begin
   if AStmt.SetterCall <> nil then
   begin
     LowerStmt(AStmt.SetterCall);
+    Exit;
+  end;
+  if AStmt.IsElemWrite and (AStmt.PropIndexExpr <> nil) and (AStmt.PropWriteInfo = nil) then
+  begin
+    StoreElement(AStmt, nil);
     Exit;
   end;
   if (AStmt.PropIndexExpr <> nil) or AStmt.IsElemWrite or AStmt.IsClassVarWrite or
@@ -1470,7 +1496,18 @@ var
   S, Idx: TMirOperand;
   Len, Ch: Int;
   Fail, Check, Ok: string;
+  Arr: TTypeDesc;
 begin
+  if (AExpr.StrExpr.ResolvedType <> nil) and (AExpr.IndexExpr <> nil) and
+     (AExpr.StrExpr.ResolvedType.Kind in [tyDynArray, tyStaticArray]) then
+  begin
+    { an element of an array: the array, then the index and its check }
+    if ExprMayCall(AExpr.IndexExpr) then
+      Unsupported('array index that may call');
+    S := ArrayStorage(AExpr.StrExpr, Arr);
+    Idx := LowerInt(AExpr.IndexExpr, 'array index');
+    Exit(LoadAt(ElemAddr(S, Arr, Idx), ElemTypeOf(Arr), 'array element'));
+  end;
   if (AExpr.StrExpr.ResolvedType = nil) or (AExpr.StrExpr.ResolvedType.Kind <> tyString) or
      (AExpr.IndexExpr = nil) then
     Unsupported('subscript of something that is not a string');
@@ -1657,7 +1694,7 @@ end;
 function TLowering.LowerBuiltin(ACall: TFuncCallExpr; out AFresh: Boolean): TMirOperand;
 var
   Arg, Arg2, Arg3: TMirOperand;
-  ArgType: TTypeDesc;
+  ArgType, ArrType: TTypeDesc;
   Mark: Int;
   Name, Rtl: string;
 begin
@@ -1696,8 +1733,50 @@ begin
     AFresh := True;
     Exit;
   end;
+  if IsIndexCheck(ACall) and (ACall.Args.Count = 3) and
+     (ACall.Args.Items[1] is TIntLiteral) and (ACall.Args.Items[2] is TIntLiteral) then
+  begin
+    { the index of a static array, checked: its value is the index.  One
+      unsigned compare of index - low against high - low rejects an index
+      below the low bound too. }
+    Arg := LowerInt(TASTExpr(ACall.Args.Items[0]), 'array index');
+    Rtl := NewLabel('rngfail');
+    Name := NewLabel('rngok');
+    Branch(B.R(B.Compare(moICmp, mcULe,
+      B.R(B.Binary(moSub, mtI64, Dup(Arg),
+        B.Imm(TIntLiteral(ACall.Args.Items[1]).Value, mtI64)), mtI64),
+      B.Imm(TIntLiteral(ACall.Args.Items[2]).Value - TIntLiteral(ACall.Args.Items[1]).Value,
+        mtI64)), mtI8), Name, Rtl);
+    StartBlock(Rtl);
+    B.CallList('_Raise_RangeError', mtVoid, FNoArgs);
+    Jump(Name);
+    StartBlock(Name);
+    Exit(Dup(Arg));
+  end;
   if ACall.Args.Count <> 1 then
     Unsupported('call to built-in or unresolved routine ' + ACall.Name);
+  if (not ACall.IsTypeCast) and (ArgType <> nil) and
+     (ArgType.Kind in [tyDynArray, tyStaticArray]) and
+     ((Name = 'length') or (Name = 'high') or (Name = 'low')) then
+  begin
+    if ArgType.Kind = tyStaticArray then
+    begin
+      { constants: the array is not looked at }
+      if Name = 'high' then
+        Exit(B.Imm(TStaticArrayTypeDesc(ArgType).HighBound, mtI64));
+      if Name = 'low' then
+        Exit(B.Imm(TStaticArrayTypeDesc(ArgType).LowBound, mtI64));
+      Exit(B.Imm(TStaticArrayTypeDesc(ArgType).HighBound -
+        TStaticArrayTypeDesc(ArgType).LowBound + 1, mtI64));
+    end;
+    if Name = 'low' then
+      Exit(B.Imm(0, mtI64));
+    Arg := ArrayStorage(TASTExpr(ACall.Args.Items[0]), ArrType);
+    Result := B.R(B.Call('_DynArrayLength', mtI64, [B.R(B.Load(mtPtr, Arg), mtPtr)]), mtI64);
+    if Name = 'high' then
+      Result := B.R(B.Binary(moSub, mtI64, Result, B.Imm(1, mtI64)), mtI64);
+    Exit;
+  end;
   if (not ACall.IsTypeCast) and (Name = 'sizeof') then
   begin
     { a constant: the operand is not evaluated }
@@ -2113,6 +2192,184 @@ begin
     (AExpr is TFieldAccessExpr);
 end;
 
+function ElemTypeOf(AArr: TTypeDesc): TTypeDesc;
+begin
+  if AArr.Kind = tyDynArray then
+    Result := TDynArrayTypeDesc(AArr).ElementType
+  else
+    Result := TStaticArrayTypeDesc(AArr).ElementType;
+end;
+
+{ Where an array is kept: for a static array the address of its elements,
+  for a dynamic one the address of the variable that points to them (nil
+  when it is empty).  Only an array that is a field, so far. }
+function TLowering.ArrayStorage(AExpr: TASTExpr; out AArr: TTypeDesc): TMirOperand;
+var
+  Field: TFieldInfo;
+begin
+  if not IsFieldPlace(AExpr) then
+    Unsupported('array that is not a field');
+  Result := FieldPlace(AExpr, 'array', Field);
+  AArr := Field.TypeDesc;
+  if (AArr = nil) or not (AArr.Kind in [tyDynArray, tyStaticArray]) or (ElemTypeOf(AArr) = nil) then
+    Unsupported('subscript of something that is not an array');
+end;
+
+{ The address of element AIdx, after the range check upstream makes: a
+  dynamic array must not be nil and the index must be below the length kept
+  before its elements; a static array's index must be within its bounds. }
+function TLowering.ElemAddr(AStorage: TMirOperand; AArr: TTypeDesc;
+  AIdx: TMirOperand): TMirOperand;
+var
+  P, Rel: TMirOperand;
+  Len, Size: Int;
+  SA: TStaticArrayTypeDesc;
+  Fail, Check, Ok: string;
+begin
+  if AArr.Kind = tyDynArray then
+  begin
+    Fail := NewLabel('rngfail');
+    Ok := NewLabel('rngok');
+    Size := ElemTypeOf(AArr).RawSize();
+    Check := NewLabel('rngcheck');
+    P := B.R(B.Load(mtPtr, AStorage), mtPtr);
+    Branch(B.R(B.Compare(moICmp, mcNe, P, B.Imm(0, mtPtr)), mtI8), Check, Fail);
+    StartBlock(Check);
+    Len := B.Load(mtI64, B.R(B.Binary(moSub, mtPtr, Dup(P), B.Imm(8, mtPtr)), mtPtr));
+    Branch(B.R(B.Compare(moICmp, mcULt, Dup(AIdx), B.R(Len, mtI64)), mtI8), Ok, Fail);
+    Rel := AIdx;
+  end
+  else
+  begin
+    { the semantic pass has already put the check around the index (an
+      index check, lowered as a built-in), or proved a constant in range }
+    SA := TStaticArrayTypeDesc(AArr);
+    Size := ElemTypeOf(AArr).ByteSize();
+    P := AStorage;
+    if SA.LowBound = 0 then
+      Rel := AIdx
+    else
+      Rel := B.R(B.Binary(moSub, mtI64, Dup(AIdx), B.Imm(SA.LowBound, mtI64)), mtI64);
+  end;
+  if AArr.Kind = tyDynArray then
+  begin
+    StartBlock(Fail);
+    B.CallList('_Raise_RangeError', mtVoid, FNoArgs);
+    Jump(Ok);
+    StartBlock(Ok);
+  end;
+  Result := B.R(B.Binary(moAdd, mtPtr, Dup(P), B.R(B.Convert(moBitcast, mtPtr,
+    B.R(B.Binary(moMul, mtI64, Dup(Rel), B.Imm(Size, mtI64)), mtI64)), mtPtr)), mtPtr);
+end;
+
+{ Arr[I] := V for an array that is a field.  Upstream's order differs by
+  kind and is kept: for a dynamic array the index, a first check, the value,
+  then the array read again and checked again (the value may have replaced
+  it); for a static array the value, then the index and its check. }
+procedure TLowering.StoreElement(AField: TFieldAssignment; ASub: TStaticSubscriptAssign);
+var
+  Arr: TTypeDesc;
+  Idx, Value, Addr: TMirOperand;
+  Owned: Boolean;
+  IndexExpr, ValueExpr: TASTExpr;
+
+  function Storage(): TMirOperand;
+  var
+    Recv: TMirOperand;
+    RecvType: TTypeDesc;
+    Base: TFieldInfo;
+  begin
+    if ASub <> nil then
+      Exit(FieldAddr(SelfValue(), ASub.ImplicitFieldInfo));
+    Base := nil;
+    if AField.IsImplicitSelf then
+      Base := AField.ImplicitBaseInfo;
+    Recv := LowerReceiver(AField.RecordName, AField.ObjExpr, Base, RecvType,
+      GlobalKind(AField.IsGlobal, AField.IsClassAccess));
+    if (not FRecvRecord) and not PlaceHolds(RecvType, AField.IsClassAccess) then
+      Unsupported('element of an array field of a value that is not an object or a record');
+    if FOwned then
+      Unsupported('element of an array field of a call''s result');
+    Result := FieldAddr(Recv, AField.FieldInfo);
+  end;
+
+begin
+  if ASub <> nil then
+  begin
+    if (not ASub.IsImplicitSelf) or (ASub.ImplicitFieldInfo = nil) or (ASub.BaseExpr <> nil) or
+       ASub.IsGlobal or ASub.IsVarParam or (ASub.PropWriteInfo <> nil) or
+       (ASub.SetterCall <> nil) then
+      Unsupported('element write to an array that is not a field');
+    Arr := ASub.ImplicitFieldInfo.TypeDesc;
+    IndexExpr := ASub.IndexExpr;
+    ValueExpr := ASub.ValueExpr;
+    if ASub.ImplicitFieldInfo.IsWeak then
+      Unsupported('weak field ' + ASub.ArrayName);
+  end
+  else
+  begin
+    if (AField.FieldInfo = nil) or AField.IsClassVarWrite or AField.FieldInfo.IsWeak or
+       ((AField.ObjExpr <> nil) and ExprMayCall(AField.ObjExpr)) or
+       (AField.IsGlobal and (AField.IsImplicitSelf or (AField.ObjExpr <> nil))) then
+      Unsupported('element write to field ' + AField.FieldName + ' of a kind not covered');
+    Arr := AField.FieldInfo.TypeDesc;
+    IndexExpr := AField.PropIndexExpr;
+    ValueExpr := AField.Expr;
+  end;
+  if (Arr = nil) or not (Arr.Kind in [tyDynArray, tyStaticArray]) or (ElemTypeOf(Arr) = nil) then
+    Unsupported('element write to something that is not an array');
+  if (IndexExpr = nil) or ExprMayCall(IndexExpr) then
+    Unsupported('array index that may call');
+  if Arr.Kind = tyDynArray then
+  begin
+    Idx := LowerInt(IndexExpr, 'array index');
+    ElemAddr(Storage(), Arr, Idx);
+    Value := LowerExpr(ValueExpr);
+    Owned := FOwned;
+  end
+  else
+  begin
+    Value := LowerExpr(ValueExpr);
+    Owned := FOwned;
+    Idx := LowerInt(IndexExpr, 'array index');
+  end;
+  Addr := ElemAddr(Storage(), Arr, Idx);
+  StoreAt(Addr, ElemTypeOf(Arr), Value, Owned, False, 'array element');
+end;
+
+{ SetLength(Arr, N) on a dynamic array that is a field: the runtime gives
+  the elements' new address, which replaces the old.  It needs a routine to
+  retain and release elements that are counted. }
+procedure TLowering.LowerSetLength(ACall: TProcCall);
+var
+  Arr, Elem: TTypeDesc;
+  N, Storage, P: TMirOperand;
+  New: Int;
+  Hook: string;
+begin
+  if (ACall.Args.Count <> 2) or (TASTExpr(ACall.Args.Items[0]).ResolvedType = nil) or
+     (TASTExpr(ACall.Args.Items[0]).ResolvedType.Kind <> tyDynArray) then
+    Unsupported('SetLength of something that is not a dynamic array');
+  N := LowerInt(TASTExpr(ACall.Args.Items[1]), 'SetLength');
+  Storage := ArrayStorage(TASTExpr(ACall.Args.Items[0]), Arr);
+  Elem := ElemTypeOf(Arr);
+  Hook := '?';
+  case ArcScopeExitReleaseKind(Elem) of
+    arkNone:   Hook := '';
+    arkString: Hook := '_DynElemsString';
+    arkClass:  Hook := '_DynElemsClass';
+  end;
+  if Hook = '?' then
+    Unsupported('SetLength of an array of ' + Elem.Name);
+  P := B.R(B.Load(mtPtr, Storage), mtPtr);
+  if Hook = '' then
+    New := B.Call('_DynArraySetLength', mtPtr, [P, N, B.Imm(Elem.RawSize(), mtI64)])
+  else
+    New := B.Call('_DynArraySetLengthM', mtPtr, [P, N, B.Imm(Elem.RawSize(), mtI64),
+      B.R(B.SymAddr(Hook), mtPtr)]);
+  B.Store(mtPtr, B.R(New, mtPtr), Dup(Storage));
+end;
+
 function TLowering.IsGlobalPlace(AExpr: TASTExpr): Boolean;
 begin
   Result := (AExpr is TIdentExpr) and TIdentExpr(AExpr).IsGlobal and
@@ -2124,7 +2381,7 @@ end;
 { The address of that field.  The object is one the routine borrows: a
   variable, Self, or a field reached from them. }
 function TLowering.FieldPlace(AExpr: TASTExpr; const AWhat: string;
-  out AField: TFieldInfo): TMirOperand;
+  out AField: TFieldInfo; AIndexed: Boolean = False): TMirOperand;
 var
   FA: TFieldAccessExpr;
   Recv: TMirOperand;
@@ -2139,7 +2396,8 @@ begin
     Exit(FieldAddr(SelfValue(), AField));
   end;
   FA := TFieldAccessExpr(AExpr);
-  if FA.IsConstant or FA.IsMethodCall or (FA.PropRead <> nil) or (FA.PropIndexExpr <> nil) or
+  if FA.IsConstant or FA.IsMethodCall or (FA.PropRead <> nil) or
+     ((FA.PropIndexExpr <> nil) and not AIndexed) or
      (FA.FieldInfo = nil) or (FA.LoweredSubscript <> nil) or
      (FA.IsGlobal and (FA.IsImplicitSelf or (FA.Base <> nil))) then
     Unsupported(AWhat + ' of a member that is not a field of a class instance');
@@ -2755,6 +3013,9 @@ begin
     else if (Call.ResolvedDecl = nil) and (not Call.ResolvesToUserRoutine) and
             SameText(Call.Name, 'Dec') then
       LowerIncDec(Call, False)
+    else if (Call.ResolvedDecl = nil) and (not Call.ResolvesToUserRoutine) and
+            SameText(Call.Name, 'SetLength') then
+      LowerSetLength(Call)
     else if Call.IsImplicitSelfMethod and (Call.ResolvedDecl <> nil) then
       DiscardResult(LowerCall(TMethodDecl(Call.ResolvedDecl), Call.Args, Call.Name,
         SelfValue(), TMethodDecl(Call.ResolvedDecl).VTableSlot >= 0),
@@ -2788,6 +3049,8 @@ begin
       DiscardResult(Cond, TMethodDecl(MS.ResolvedMethod));
     end;
   end
+  else if AStmt is TStaticSubscriptAssign then
+    StoreElement(nil, TStaticSubscriptAssign(AStmt))
   else if AStmt is TRaiseStmt then
     LowerRaise(TRaiseStmt(AStmt))
   else if AStmt is TTryFinallyStmt then
