@@ -30,7 +30,7 @@ unit mir.splice;
 interface
 
 uses
-  Classes, SysUtils, contnrs;
+  Classes, SysUtils, contnrs, Generics.Collections;
 
 type
   ESpliceError = class(Exception);
@@ -42,12 +42,15 @@ type
     LabelLine: Int;          { the 'Name:' line }
     LastLine: Int;           { the '.type Name, @function' line }
     InUnwindTable: Boolean;
+    NewBody: TStringList;    { owned; nil unless the body was replaced }
+    destructor Destroy; override;
   end;
 
   TAsmModule = class
   private
     FLines: TStringList;
     FRoutines: TObjectList;
+    FByName: TDictionary<string, TAsmRoutine>;
     procedure Scan;
     function UnwindRefs: TStringList;
   public
@@ -56,8 +59,9 @@ type
     function RoutineCount: Int;
     function Routine(AIndex: Int): TAsmRoutine;
     function Find(const AName: string): TAsmRoutine;
-    { Replace everything between the entry label and the .type line with
-      ABody, keeping the routine's .Lunw_s and .Lunw_e lines. }
+    { Replace everything between the entry label and the .type line with a
+      copy of ABody, keeping the routine's .Lunw_s and .Lunw_e lines.  Takes
+      effect in Text. }
     procedure ReplaceBody(const AName: string; ABody: TStringList);
     function Text: string;
   end;
@@ -71,16 +75,24 @@ begin
     and (Copy(ALine, Length(ALine) - 1, 1) = ':');
 end;
 
+destructor TAsmRoutine.Destroy;
+begin
+  NewBody.Free();
+  inherited Destroy();
+end;
+
 constructor TAsmModule.Create(const AText: string);
 begin
   FLines := TStringList.Create();
   FLines.Text := AText;
   FRoutines := TObjectList.Create(True);
+  FByName := TDictionary<string, TAsmRoutine>.Create();
   Scan();
 end;
 
 destructor TAsmModule.Destroy;
 begin
+  FByName.Free();
   FRoutines.Free();
   FLines.Free();
   inherited Destroy();
@@ -126,6 +138,7 @@ var
   Refs: TStringList;
 begin
   FRoutines.Clear();
+  FByName.Clear();
   Refs := UnwindRefs();
   Refs.Sorted := True;
   try
@@ -165,6 +178,8 @@ begin
             R.InUnwindTable := True;
       end;
       FRoutines.Add(R);
+      if not FByName.ContainsKey(Name) then
+        FByName.Add(Name, R);
       Prev := I;
     end;
   finally
@@ -183,21 +198,14 @@ begin
 end;
 
 function TAsmModule.Find(const AName: string): TAsmRoutine;
-var
-  I: Int;
 begin
-  for I := 0 to FRoutines.Count - 1 do
-    if TAsmRoutine(FRoutines.Items[I]).Name = AName then
-      Exit(TAsmRoutine(FRoutines.Items[I]));
-  Result := nil;
+  if not FByName.TryGetValue(AName, Result) then
+    Result := nil;
 end;
 
 procedure TAsmModule.ReplaceBody(const AName: string; ABody: TStringList);
 var
   R: TAsmRoutine;
-  Fresh: TStringList;
-  I: Int;
-  StartLbl, EndLbl: string;
 begin
   R := Find(AName);
   if R = nil then
@@ -205,35 +213,43 @@ begin
   if R.InUnwindTable then
     raise ESpliceError.Create('Routine ' + AName +
       ' has managed frame slots in the unwind table; its body cannot be replaced yet');
-  StartLbl := '';
-  EndLbl := '';
-  if IsLabelLine(FLines.Strings[R.LabelLine + 1], '.Lunw_s') then
-    StartLbl := FLines.Strings[R.LabelLine + 1];
-  if IsLabelLine(FLines.Strings[R.LastLine - 1], '.Lunw_e') then
-    EndLbl := FLines.Strings[R.LastLine - 1];
-  Fresh := TStringList.Create();
-  try
-    for I := 0 to R.LabelLine do
-      Fresh.Add(FLines.Strings[I]);
-    if StartLbl <> '' then
-      Fresh.Add(StartLbl);
-    for I := 0 to ABody.Count - 1 do
-      Fresh.Add(ABody.Strings[I]);
-    if EndLbl <> '' then
-      Fresh.Add(EndLbl);
-    for I := R.LastLine to FLines.Count - 1 do
-      Fresh.Add(FLines.Strings[I]);
-    FLines.Clear();
-    FLines.AddStrings(Fresh);
-  finally
-    Fresh.Free();
-  end;
-  Scan();
+  if R.NewBody = nil then
+    R.NewBody := TStringList.Create();
+  R.NewBody.Clear();
+  R.NewBody.AddStrings(ABody);
 end;
 
 function TAsmModule.Text: string;
+var
+  Fresh: TStringList;
+  I, J, K: Int;
+  R: TAsmRoutine;
 begin
-  Result := FLines.Text;
+  Fresh := TStringList.Create();
+  try
+    I := 0;
+    for K := 0 to FRoutines.Count - 1 do
+    begin
+      R := TAsmRoutine(FRoutines.Items[K]);
+      if R.NewBody = nil then
+        Continue;
+      for J := I to R.LabelLine do
+        Fresh.Add(FLines.Strings[J]);
+      if IsLabelLine(FLines.Strings[R.LabelLine + 1], '.Lunw_s') then
+        Fresh.Add(FLines.Strings[R.LabelLine + 1]);
+      Fresh.AddStrings(R.NewBody);
+      if IsLabelLine(FLines.Strings[R.LastLine - 1], '.Lunw_e') then
+        Fresh.Add(FLines.Strings[R.LastLine - 1]);
+      I := R.LastLine;
+    end;
+    if I = 0 then
+      Exit(FLines.Text);
+    for J := I to FLines.Count - 1 do
+      Fresh.Add(FLines.Strings[J]);
+    Result := Fresh.Text;
+  finally
+    Fresh.Free();
+  end;
 end;
 
 end.

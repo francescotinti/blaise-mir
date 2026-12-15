@@ -23,7 +23,7 @@ uses
   blaise.codegen.native.driver,
   uUnitLoader, uUnitInterface, uUnitInterfaceIO, uSemanticExport,
   uConfig, uToolchain,
-  mir.splice;
+  mir.splice, mir.instr, mir.print, mir.verify, mir.lower, mir.emit.x86_64;
 
 procedure Fail(const AMsg: string);
 begin
@@ -137,6 +137,85 @@ begin
 end;
 
 var
+  MirEnabled, EmitMir, MirReport: Boolean;
+  MirOnly: string;
+  MirDone, MirSkipped: Int;
+
+{ Route one routine through the IR: lower it, verify the result, emit its
+  body and splice it over the upstream one.  A routine the IR does not cover
+  yet keeps its upstream body; the reason goes to the report. }
+procedure MirRoutine(ADecl: TMethodDecl; AModule: TAsmModule; ACPU: TTargetCPU);
+var
+  Fn: TMirFunction;
+  Errs, Body: TStringList;
+  Target: TAsmRoutine;
+  Why: string;
+begin
+  if (MirOnly <> '') and (not SameText(MirOnly, ADecl.Name)) then
+    Exit;
+  if ADecl.Body = nil then
+    Exit;   { a forward or interface declaration: the definition follows }
+  Why := '';
+  Fn := nil;
+  Body := TStringList.Create();
+  try
+    try
+      Fn := LowerRoutine(ADecl);
+      Errs := TStringList.Create();
+      MirVerifyFunction(Fn, Errs);
+      if Errs.Count > 0 then
+        Fail('the lowering of ' + ADecl.Name + ' produced invalid IR:' + LineEnding +
+          Errs.Text + MirFunctionText(Fn));
+      Errs.Free();
+      Target := AModule.Find(Fn.Name);
+      if Target = nil then
+        Why := 'no routine ' + Fn.Name + ' in the upstream assembly'
+      else if Target.InUnwindTable then
+        Why := 'managed frame slots in the unwind table'
+      else if ACPU <> cpuX86_64 then
+        Why := 'no emitter for this CPU yet'
+      else
+      begin
+        EmitX86_64(Fn, MirDone, Body);
+        AModule.ReplaceBody(Fn.Name, Body);
+        if EmitMir then
+          WriteLn(MirFunctionText(Fn));
+      end;
+    except
+      on E: EMirUnsupported do
+        Why := E.Message;
+      on E: EMirEmitUnsupported do
+        Why := 'emitter: ' + E.Message;
+    end;
+  finally
+    Body.Free();
+    Fn.Free();
+  end;
+  if Why = '' then
+  begin
+    Inc(MirDone);
+    if MirReport then
+      WriteLn(StdErr, 'mir   ', ADecl.Name);
+  end
+  else
+  begin
+    Inc(MirSkipped);
+    if MirReport then
+      WriteLn(StdErr, 'keep  ', ADecl.Name, ': ', Why);
+  end;
+end;
+
+procedure MirBlock(ABlock: TBlock; AModule: TAsmModule; ACPU: TTargetCPU);
+var
+  I: Int;
+begin
+  if ABlock = nil then
+    Exit;
+  for I := 0 to ABlock.ProcDecls.Count - 1 do
+    MirRoutine(TMethodDecl(ABlock.ProcDecls.Items[I]), AModule, ACPU);
+end;
+
+var
   SourceFile, OutputFile: string;
   EmitAsm, ListRoutines: Boolean;
   SearchPaths, Defines, ConfigPaths: TStringList;
@@ -157,6 +236,12 @@ var
 begin
   if (ParamCount() > 0) and (ParamStr(1) = '--backend') then
     DelegateToUpstream();
+  MirEnabled := False;
+  EmitMir := False;
+  MirReport := False;
+  MirOnly := '';
+  MirDone := 0;
+  MirSkipped := 0;
   SourceFile := '';
   OutputFile := '';
   EmitAsm := False;
@@ -204,6 +289,24 @@ begin
       ReplaceNames.Add(Copy(ParamStr(I), 0, Eq));
       ReplaceFiles.Add(Copy(ParamStr(I), Eq + 1, Length(ParamStr(I))));
     end
+    else if Arg = '--mir' then
+      MirEnabled := True
+    else if Arg = '--emit-mir' then
+    begin
+      MirEnabled := True;
+      EmitMir := True;
+    end
+    else if Arg = '--mir-report' then
+    begin
+      MirEnabled := True;
+      MirReport := True;
+    end
+    else if (Arg = '--mir-only') and (I < ParamCount()) then
+    begin
+      Inc(I);
+      MirEnabled := True;
+      MirOnly := ParamStr(I);
+    end
     else if Arg = '--emit-asm' then
       EmitAsm := True
     else if Arg = '--list-routines' then
@@ -214,8 +317,9 @@ begin
   end;
   if SourceFile = '' then
     Fail('--source is required');
-  if (OutputFile = '') and (not EmitAsm) and (not ListRoutines) then
-    Fail('--output is required (or --emit-asm / --list-routines)');
+  if (OutputFile = '') and (not EmitAsm) and (not ListRoutines) and (not EmitMir)
+     and (not MirReport) then
+    Fail('--output is required (or --emit-asm / --emit-mir / --mir-report / --list-routines)');
   if not FileExists(SourceFile) then
     Fail('source file not found: ' + SourceFile);
 
@@ -315,9 +419,16 @@ begin
       Fail(Exception(E).ClassName + ': ' + Exception(E).Message);
   end;
 
-  { The IR pipeline will plug in here: lower the routines it covers, emit
-    their bodies, and splice them over the upstream ones. }
   Module := TAsmModule.Create(AsmText);
+  if MirEnabled then
+  begin
+    if Units <> nil then
+      for I := 0 to Units.Count - 1 do
+        MirBlock(TUnit(Units.Items[I]).ImplBlock, Module, Opts.Target.CPU);
+    MirBlock(Prog.Block, Module, Opts.Target.CPU);
+    if MirReport then
+      WriteLn(StdErr, MirDone, ' routine(s) through the IR, ', MirSkipped, ' kept from upstream');
+  end;
   try
     for I := 0 to ReplaceNames.Count - 1 do
     begin

@@ -1,0 +1,394 @@
+{
+  blaise-mir - mid-level IR experiments on top of the Blaise compiler
+  SPDX-License-Identifier: Apache-2.0 WITH Swift-exception
+  Uses the Blaise compiler sources (Copyright (c) 2026 Graeme Geldenhuys and
+  contributors) unmodified, as a library.
+}
+unit mir.instr;
+
+(* The IR's data model: a module of functions, a function of basic blocks, a
+  block of three-address instructions ending in one terminator.
+
+  Registers are numbered per function and are not in SSA form: a register
+  may be assigned more than once, but always with the same type.  Storage
+  with an address is a named slot of the function's frame.
+
+  The textual form (mir.print writes it, mir.parse reads it):
+
+      func @Fib(%0: i64): i64 {
+        slot $tmp 16 8
+      entry:
+        %1 = icmp slt i64 %0, 2
+        condbr %1, base, rec
+      base:
+        ret i64 %0
+      rec:
+        %2 = sub i64 %0, 1
+        %3 = call i64 @Fib(i64 %2)
+        ret i64 %3
+      }
+
+  retain, release and boundscheck are instructions rather than calls so that
+  a pass can see and remove them. *)
+
+interface
+
+uses
+  Classes, SysUtils, contnrs, mir.types;
+
+type
+  TMirOp = (
+    moCopy,
+    moAdd, moSub, moMul, moSDiv, moUDiv, moSRem, moURem,
+    moAnd, moOr, moXor, moShl, moLShr, moAShr,
+    moFAdd, moFSub, moFMul, moFDiv,
+    moICmp, moFCmp,
+    moSExt, moZExt, moTrunc, moSIToFP, moFPToSI, moFPExt, moFPTrunc, moBitcast,
+    moLoad, moStore, moSlotAddr, moSymAddr,
+    moCall, moCallInd,
+    moRetain, moRelease, moBoundsCheck,
+    moBr, moCondBr, moRet, moUnreachable);
+
+  TMirCond = (mcEq, mcNe, mcSLt, mcSLe, mcSGt, mcSGe, mcULt, mcULe, mcUGt, mcUGe);
+
+  { What a retain or release acts on; selects the runtime routine. }
+  TMirArcKind = (akString, akClass, akIntf, akDynArray);
+
+  { A register or an integer constant, with the type it is used at. }
+  TMirOperand = class
+  public
+    IsReg: Boolean;
+    Typ: TMirType;
+    Reg: Int;
+    Value: Int64;       { the constant; a float's bit pattern }
+  end;
+
+  TMirInstr = class
+  public
+    Op: TMirOp;
+    Dest: Int;              { -1 when the instruction defines no register }
+    Typ: TMirType;          { type of Dest; of the value for store and ret;
+                              of the result for call (void: none) }
+    Args: TObjectList;      { owned TMirOperand }
+    Cond: TMirCond;         { icmp, fcmp }
+    ArcKind: TMirArcKind;   { retain, release }
+    Sym: string;            { call: routine; symaddr: symbol; slotaddr: slot }
+    Target: string;         { br; condbr when true }
+    ElseTarget: string;     { condbr when false }
+    constructor Create(AOp: TMirOp);
+    destructor Destroy; override;
+    function Arg(AIndex: Int): TMirOperand;
+  end;
+
+  TMirBlock = class
+  public
+    Name: string;
+    Instrs: TObjectList;    { owned TMirInstr }
+    constructor Create(const AName: string);
+    destructor Destroy; override;
+    function Instr(AIndex: Int): TMirInstr;
+  end;
+
+  TMirSlot = class
+  public
+    Name: string;
+    Size: Int;
+    Align: Int;
+  end;
+
+  TMirParam = class
+  public
+    Reg: Int;
+    Typ: TMirType;
+  end;
+
+  TMirFunction = class
+  public
+    Name: string;
+    RetType: TMirType;
+    Params: TObjectList;    { owned TMirParam }
+    Slots: TObjectList;     { owned TMirSlot }
+    Blocks: TObjectList;    { owned TMirBlock; the first is the entry }
+    RegCount: Int;          { registers are 0 .. RegCount - 1 }
+    constructor Create(const AName: string; ARetType: TMirType);
+    destructor Destroy; override;
+    function Block(AIndex: Int): TMirBlock;
+    function FindBlock(const AName: string): TMirBlock;
+    function BlockIndex(const AName: string): Int;
+    function FindSlot(const AName: string): TMirSlot;
+  end;
+
+  TMirModule = class
+  public
+    Functions: TObjectList; { owned TMirFunction }
+    constructor Create;
+    destructor Destroy; override;
+    function Func(AIndex: Int): TMirFunction;
+    function Find(const AName: string): TMirFunction;
+  end;
+
+function MirOpName(AOp: TMirOp): string;
+function ParseMirOp(const AName: string; out AOp: TMirOp): Boolean;
+function MirCondName(ACond: TMirCond): string;
+function ParseMirCond(const AName: string; out ACond: TMirCond): Boolean;
+function MirArcKindName(AKind: TMirArcKind): string;
+function ParseMirArcKind(const AName: string; out AKind: TMirArcKind): Boolean;
+function MirIsTerminator(AOp: TMirOp): Boolean;
+function MirIsIntBinary(AOp: TMirOp): Boolean;
+function MirIsFloatBinary(AOp: TMirOp): Boolean;
+function MirIsConversion(AOp: TMirOp): Boolean;
+
+implementation
+
+function MirOpName(AOp: TMirOp): string;
+begin
+  case AOp of
+    moCopy: Result := 'copy';
+    moAdd: Result := 'add';
+    moSub: Result := 'sub';
+    moMul: Result := 'mul';
+    moSDiv: Result := 'sdiv';
+    moUDiv: Result := 'udiv';
+    moSRem: Result := 'srem';
+    moURem: Result := 'urem';
+    moAnd: Result := 'and';
+    moOr: Result := 'or';
+    moXor: Result := 'xor';
+    moShl: Result := 'shl';
+    moLShr: Result := 'lshr';
+    moAShr: Result := 'ashr';
+    moFAdd: Result := 'fadd';
+    moFSub: Result := 'fsub';
+    moFMul: Result := 'fmul';
+    moFDiv: Result := 'fdiv';
+    moICmp: Result := 'icmp';
+    moFCmp: Result := 'fcmp';
+    moSExt: Result := 'sext';
+    moZExt: Result := 'zext';
+    moTrunc: Result := 'trunc';
+    moSIToFP: Result := 'sitofp';
+    moFPToSI: Result := 'fptosi';
+    moFPExt: Result := 'fpext';
+    moFPTrunc: Result := 'fptrunc';
+    moBitcast: Result := 'bitcast';
+    moLoad: Result := 'load';
+    moStore: Result := 'store';
+    moSlotAddr: Result := 'slotaddr';
+    moSymAddr: Result := 'symaddr';
+    moCall: Result := 'call';
+    moCallInd: Result := 'calli';
+    moRetain: Result := 'retain';
+    moRelease: Result := 'release';
+    moBoundsCheck: Result := 'boundscheck';
+    moBr: Result := 'br';
+    moCondBr: Result := 'condbr';
+    moRet: Result := 'ret';
+  else
+    Result := 'unreachable';
+  end;
+end;
+
+function ParseMirOp(const AName: string; out AOp: TMirOp): Boolean;
+var
+  O: TMirOp;
+begin
+  Result := False;
+  for O := moCopy to moUnreachable do
+    if MirOpName(O) = AName then
+    begin
+      AOp := O;
+      Exit(True);
+    end;
+end;
+
+function MirCondName(ACond: TMirCond): string;
+begin
+  case ACond of
+    mcEq: Result := 'eq';
+    mcNe: Result := 'ne';
+    mcSLt: Result := 'slt';
+    mcSLe: Result := 'sle';
+    mcSGt: Result := 'sgt';
+    mcSGe: Result := 'sge';
+    mcULt: Result := 'ult';
+    mcULe: Result := 'ule';
+    mcUGt: Result := 'ugt';
+  else
+    Result := 'uge';
+  end;
+end;
+
+function ParseMirCond(const AName: string; out ACond: TMirCond): Boolean;
+var
+  C: TMirCond;
+begin
+  Result := False;
+  for C := mcEq to mcUGe do
+    if MirCondName(C) = AName then
+    begin
+      ACond := C;
+      Exit(True);
+    end;
+end;
+
+function MirArcKindName(AKind: TMirArcKind): string;
+begin
+  case AKind of
+    akString: Result := 'string';
+    akClass: Result := 'class';
+    akIntf: Result := 'intf';
+  else
+    Result := 'dynarray';
+  end;
+end;
+
+function ParseMirArcKind(const AName: string; out AKind: TMirArcKind): Boolean;
+var
+  K: TMirArcKind;
+begin
+  Result := False;
+  for K := akString to akDynArray do
+    if MirArcKindName(K) = AName then
+    begin
+      AKind := K;
+      Exit(True);
+    end;
+end;
+
+function MirIsTerminator(AOp: TMirOp): Boolean;
+begin
+  Result := (AOp = moBr) or (AOp = moCondBr) or (AOp = moRet) or (AOp = moUnreachable);
+end;
+
+function MirIsIntBinary(AOp: TMirOp): Boolean;
+begin
+  Result := (Ord(AOp) >= Ord(moAdd)) and (Ord(AOp) <= Ord(moAShr));
+end;
+
+function MirIsFloatBinary(AOp: TMirOp): Boolean;
+begin
+  Result := (Ord(AOp) >= Ord(moFAdd)) and (Ord(AOp) <= Ord(moFDiv));
+end;
+
+function MirIsConversion(AOp: TMirOp): Boolean;
+begin
+  Result := (Ord(AOp) >= Ord(moSExt)) and (Ord(AOp) <= Ord(moBitcast));
+end;
+
+constructor TMirInstr.Create(AOp: TMirOp);
+begin
+  Op := AOp;
+  Dest := -1;
+  Typ := mtVoid;
+  Args := TObjectList.Create(True);
+end;
+
+destructor TMirInstr.Destroy;
+begin
+  Args.Free();
+  inherited Destroy();
+end;
+
+function TMirInstr.Arg(AIndex: Int): TMirOperand;
+begin
+  Result := TMirOperand(Args.Items[AIndex]);
+end;
+
+constructor TMirBlock.Create(const AName: string);
+begin
+  Name := AName;
+  Instrs := TObjectList.Create(True);
+end;
+
+destructor TMirBlock.Destroy;
+begin
+  Instrs.Free();
+  inherited Destroy();
+end;
+
+function TMirBlock.Instr(AIndex: Int): TMirInstr;
+begin
+  Result := TMirInstr(Instrs.Items[AIndex]);
+end;
+
+constructor TMirFunction.Create(const AName: string; ARetType: TMirType);
+begin
+  Name := AName;
+  RetType := ARetType;
+  Params := TObjectList.Create(True);
+  Slots := TObjectList.Create(True);
+  Blocks := TObjectList.Create(True);
+  RegCount := 0;
+end;
+
+destructor TMirFunction.Destroy;
+begin
+  Blocks.Free();
+  Slots.Free();
+  Params.Free();
+  inherited Destroy();
+end;
+
+function TMirFunction.Block(AIndex: Int): TMirBlock;
+begin
+  Result := TMirBlock(Blocks.Items[AIndex]);
+end;
+
+function TMirFunction.BlockIndex(const AName: string): Int;
+var
+  I: Int;
+begin
+  for I := 0 to Blocks.Count - 1 do
+    if TMirBlock(Blocks.Items[I]).Name = AName then
+      Exit(I);
+  Result := -1;
+end;
+
+function TMirFunction.FindBlock(const AName: string): TMirBlock;
+var
+  I: Int;
+begin
+  I := BlockIndex(AName);
+  if I < 0 then
+    Result := nil
+  else
+    Result := TMirBlock(Blocks.Items[I]);
+end;
+
+function TMirFunction.FindSlot(const AName: string): TMirSlot;
+var
+  I: Int;
+begin
+  for I := 0 to Slots.Count - 1 do
+    if TMirSlot(Slots.Items[I]).Name = AName then
+      Exit(TMirSlot(Slots.Items[I]));
+  Result := nil;
+end;
+
+constructor TMirModule.Create;
+begin
+  Functions := TObjectList.Create(True);
+end;
+
+destructor TMirModule.Destroy;
+begin
+  Functions.Free();
+  inherited Destroy();
+end;
+
+function TMirModule.Func(AIndex: Int): TMirFunction;
+begin
+  Result := TMirFunction(Functions.Items[AIndex]);
+end;
+
+function TMirModule.Find(const AName: string): TMirFunction;
+var
+  I: Int;
+begin
+  for I := 0 to Functions.Count - 1 do
+    if TMirFunction(Functions.Items[I]).Name = AName then
+      Exit(TMirFunction(Functions.Items[I]));
+  Result := nil;
+end;
+
+end.

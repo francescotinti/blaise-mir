@@ -1,0 +1,464 @@
+{
+  blaise-mir - mid-level IR experiments on top of the Blaise compiler
+  SPDX-License-Identifier: Apache-2.0 WITH Swift-exception
+  Uses the Blaise compiler sources (Copyright (c) 2026 Graeme Geldenhuys and
+  contributors) unmodified, as a library.
+}
+unit Mir.Ir.Tests;
+
+{ The IR on its own: building, printing, reading back, verifying. }
+
+interface
+
+uses
+  blaise.testing;
+
+type
+  TMirIrTests = class(TTestCase)
+  private
+    function Errors(const ASource: string): string;
+    procedure AssertRejects(const AExpected, ASource: string);
+  published
+    procedure TestBuilderPrintsFib;
+    procedure TestEveryInstructionRoundTrips;
+    procedure TestCommentsAndBlankLinesAreSkipped;
+    procedure TestParseErrorNamesTheLine;
+    procedure TestUnknownInstructionIsAParseError;
+    procedure TestWellFormedFunctionVerifies;
+    procedure TestRegisterMayBeReassigned;
+    procedure TestBlockWithoutTerminator;
+    procedure TestTerminatorInTheMiddle;
+    procedure TestEmptyBlock;
+    procedure TestDuplicateBlock;
+    procedure TestUnknownBranchTarget;
+    procedure TestUnknownSlot;
+    procedure TestRegisterNeverAssigned;
+    procedure TestRegisterUsedAtAnotherType;
+    procedure TestRegisterAssignedTwoTypes;
+    procedure TestRetTypeMismatch;
+    procedure TestIntegerOpOnFloat;
+    procedure TestBadConversion;
+    procedure TestVoidCallWithResult;
+    procedure TestUseBeforeAssignmentOnOnePath;
+    procedure TestAssignedOnBothPaths;
+    procedure TestLoopCarriedRegister;
+  end;
+
+implementation
+
+uses
+  SysUtils, Classes, mir.types, mir.instr, mir.build, mir.print, mir.parse,
+  mir.verify;
+
+const
+  FIB = '''
+    func @Fib(%0: i64): i64 {
+    entry:
+      %1 = icmp slt i64 %0, 2
+      condbr %1, base, rec
+    base:
+      ret i64 %0
+    rec:
+      %2 = sub i64 %0, 1
+      %3 = call i64 @Fib(i64 %2)
+      %4 = sub i64 %0, 2
+      %5 = call i64 @Fib(i64 %4)
+      %6 = add i64 %3, %5
+      ret i64 %6
+    }
+    ''';
+
+function Norm(const S: string): string;
+begin
+  Result := Trim(S);
+end;
+
+function TMirIrTests.Errors(const ASource: string): string;
+var
+  M: TMirModule;
+  E: TStringList;
+begin
+  M := ParseMirModule(ASource);
+  E := MirVerifyModule(M);
+  Result := Norm(E.Text);
+  E.Free();
+  M.Free();
+end;
+
+procedure TMirIrTests.AssertRejects(const AExpected, ASource: string);
+begin
+  AssertEquals(AExpected, Errors(ASource));
+end;
+
+procedure TMirIrTests.TestBuilderPrintsFib;
+var
+  F: TMirFunction;
+  B: TMirBuilder;
+  N, C, A, X, Y, S: Int;
+begin
+  F := TMirFunction.Create('Fib', mtI64);
+  B := TMirBuilder.Create(F);
+  N := B.AddParam(mtI64);
+  B.StartBlock('entry');
+  C := B.Compare(moICmp, mcSLt, B.R(N, mtI64), B.Imm(2, mtI64));
+  B.CondBr(B.R(C, mtI8), 'base', 'rec');
+  B.StartBlock('base');
+  B.Ret(mtI64, B.R(N, mtI64));
+  B.StartBlock('rec');
+  A := B.Binary(moSub, mtI64, B.R(N, mtI64), B.Imm(1, mtI64));
+  X := B.Call('Fib', mtI64, [B.R(A, mtI64)]);
+  A := B.Binary(moSub, mtI64, B.R(N, mtI64), B.Imm(2, mtI64));
+  Y := B.Call('Fib', mtI64, [B.R(A, mtI64)]);
+  S := B.Binary(moAdd, mtI64, B.R(X, mtI64), B.R(Y, mtI64));
+  B.Ret(mtI64, B.R(S, mtI64));
+  AssertEquals(Norm(FIB), Norm(MirFunctionText(F)));
+  B.Free();
+  F.Free();
+end;
+
+procedure TMirIrTests.TestEveryInstructionRoundTrips;
+const
+  SRC = '''
+    func @All(%0: i64, %1: ptr, %2: f64): void {
+      slot $tmp 16 8
+    entry:
+      %3 = copy i64 %0
+      %4 = add i64 %3, -1
+      %5 = sdiv i64 %4, 3
+      %6 = udiv i64 %5, 3
+      %7 = srem i64 %6, 3
+      %8 = urem i64 %7, 3
+      %9 = and i64 %8, 255
+      %10 = or i64 %9, 1
+      %11 = xor i64 %10, 1
+      %12 = shl i64 %11, 2
+      %13 = lshr i64 %12, 1
+      %14 = ashr i64 %13, 1
+      %15 = mul i64 %14, %0
+      %16 = fadd f64 %2, %2
+      %17 = fsub f64 %16, %2
+      %18 = fmul f64 %17, %2
+      %19 = fdiv f64 %18, 4607182418800017408
+      %20 = icmp ule i64 %15, 9
+      %21 = fcmp sge f64 %19, %2
+      %22 = trunc i64 %15 to i32
+      %23 = sext i32 %22 to i64
+      %24 = zext i8 %20 to i64
+      %25 = sitofp i64 %24 to f64
+      %26 = fptosi f64 %25 to i32
+      %27 = fptrunc f64 %25 to f32
+      %28 = fpext f32 %27 to f64
+      %29 = bitcast f64 %28 to i64
+      %30 = slotaddr $tmp
+      store i64 %29, %30
+      %31 = load i64, %30
+      %32 = symaddr @__s0
+      %33 = call ptr @_StringConcat(ptr %32, ptr %1)
+      call void @_SysWriteNewline(i32 1)
+      %34 = calli i64 %1(i64 %31, ptr %33)
+      calli void %1()
+      retain string %33
+      release class %1
+      boundscheck i64 %34, %0
+      condbr %21, done, dead
+    done:
+      br out
+    out:
+      ret void
+    dead:
+      unreachable
+    }
+
+    func @Second(): i32 {
+    entry:
+      ret i32 0
+    }
+    ''';
+var
+  M: TMirModule;
+  E: TStringList;
+begin
+  M := ParseMirModule(SRC);
+  AssertEquals(Norm(SRC), Norm(MirModuleText(M)));
+  E := MirVerifyModule(M);
+  AssertEquals('', Norm(E.Text));
+  E.Free();
+  M.Free();
+end;
+
+procedure TMirIrTests.TestCommentsAndBlankLinesAreSkipped;
+var
+  M: TMirModule;
+begin
+  M := ParseMirModule('''
+    ; a module
+
+    func @F(): void {   ; header
+    entry:              ; the only block
+      ret void          ; done
+    }
+    ''');
+  AssertEquals(1, M.Functions.Count);
+  AssertEquals('ret void', MirInstrText(M.Func(0).Block(0).Instr(0)));
+  M.Free();
+end;
+
+procedure TMirIrTests.TestParseErrorNamesTheLine;
+var
+  Msg: string;
+begin
+  Msg := '';
+  try
+    ParseMirModule('''
+      func @F(): void {
+      entry:
+        %0 = add i64 1
+        ret void
+      }
+      ''');
+  except
+    on E: EMirParseError do
+      Msg := E.Message;
+  end;
+  AssertEquals('line 3: expected '','' but the line ends', Msg);
+end;
+
+procedure TMirIrTests.TestUnknownInstructionIsAParseError;
+var
+  Msg: string;
+begin
+  Msg := '';
+  try
+    ParseMirModule('''
+      func @F(): void {
+      entry:
+        frobnicate i64 1
+      }
+      ''');
+  except
+    on E: EMirParseError do
+      Msg := E.Message;
+  end;
+  AssertEquals('line 3: unknown instruction ''frobnicate''', Msg);
+end;
+
+procedure TMirIrTests.TestWellFormedFunctionVerifies;
+begin
+  AssertEquals('', Errors(FIB));
+end;
+
+procedure TMirIrTests.TestRegisterMayBeReassigned;
+begin
+  AssertEquals('', Errors('''
+    func @F(%0: i64): i64 {
+    entry:
+      %1 = copy i64 0
+      %1 = add i64 %1, %0
+      ret i64 %1
+    }
+    '''));
+end;
+
+procedure TMirIrTests.TestBlockWithoutTerminator;
+begin
+  AssertRejects('func @F, block entry: the block does not end in a terminator', '''
+    func @F(): void {
+    entry:
+      %0 = copy i64 1
+    }
+    ''');
+end;
+
+procedure TMirIrTests.TestTerminatorInTheMiddle;
+begin
+  AssertRejects('func @F, block entry: ret is not the last instruction', '''
+    func @F(): void {
+    entry:
+      ret void
+      ret void
+    }
+    ''');
+end;
+
+procedure TMirIrTests.TestEmptyBlock;
+begin
+  AssertRejects('func @F, block gap: the block is empty', '''
+    func @F(): void {
+    entry:
+      br gap
+    gap:
+    }
+    ''');
+end;
+
+procedure TMirIrTests.TestDuplicateBlock;
+begin
+  AssertRejects('func @F, block entry: duplicate block name', '''
+    func @F(): void {
+    entry:
+      ret void
+    entry:
+      ret void
+    }
+    ''');
+end;
+
+procedure TMirIrTests.TestUnknownBranchTarget;
+begin
+  AssertRejects('func @F, block entry: br to unknown block nowhere', '''
+    func @F(): void {
+    entry:
+      br nowhere
+    }
+    ''');
+end;
+
+procedure TMirIrTests.TestUnknownSlot;
+begin
+  AssertRejects('func @F, block entry: no slot named $missing', '''
+    func @F(): void {
+      slot $tmp 8 8
+    entry:
+      %0 = slotaddr $missing
+      ret void
+    }
+    ''');
+end;
+
+procedure TMirIrTests.TestRegisterNeverAssigned;
+begin
+  AssertRejects('func @F, block entry: register %7 is used but never assigned', '''
+    func @F(): i64 {
+    entry:
+      ret i64 %7
+    }
+    ''');
+end;
+
+procedure TMirIrTests.TestRegisterUsedAtAnotherType;
+begin
+  AssertRejects('func @F, block entry: register %0 is i32 but is used as i64', '''
+    func @F(%0: i32): i64 {
+    entry:
+      ret i64 %0
+    }
+    ''');
+end;
+
+procedure TMirIrTests.TestRegisterAssignedTwoTypes;
+begin
+  AssertRejects('func @F, block entry: register %0 is assigned both i64 and i32', '''
+    func @F(): void {
+    entry:
+      %0 = copy i64 1
+      %0 = copy i32 1
+      ret void
+    }
+    ''');
+end;
+
+procedure TMirIrTests.TestRetTypeMismatch;
+begin
+  AssertRejects('func @F, block entry: ret i32 in a function returning i64', '''
+    func @F(): i64 {
+    entry:
+      ret i32 0
+    }
+    ''');
+end;
+
+procedure TMirIrTests.TestIntegerOpOnFloat;
+begin
+  AssertRejects('func @F, block entry: add works on integers, not f64', '''
+    func @F(%0: f64): f64 {
+    entry:
+      %1 = add f64 %0, %0
+      ret f64 %1
+    }
+    ''');
+end;
+
+procedure TMirIrTests.TestBadConversion;
+begin
+  AssertRejects('func @F, block entry: sext cannot convert i64 to i32', '''
+    func @F(%0: i64): i32 {
+    entry:
+      %1 = sext i64 %0 to i32
+      ret i32 %1
+    }
+    ''');
+end;
+
+procedure TMirIrTests.TestVoidCallWithResult;
+begin
+  AssertRejects(
+    'func @F, block entry: register %0 is assigned a void value' + #10 +
+    'func @F, block entry: call assigns no register', '''
+    func @F(): void {
+    entry:
+      %0 = call void @G()
+      ret void
+    }
+    ''');
+end;
+
+procedure TMirIrTests.TestUseBeforeAssignmentOnOnePath;
+begin
+  AssertRejects('func @F, block join: register %2 may be used before it is assigned', '''
+    func @F(%0: i8): i64 {
+    entry:
+      condbr %0, yes, no
+    yes:
+      %2 = copy i64 1
+      br join
+    no:
+      br join
+    join:
+      ret i64 %2
+    }
+    ''');
+end;
+
+procedure TMirIrTests.TestAssignedOnBothPaths;
+begin
+  AssertEquals('', Errors('''
+    func @F(%0: i8): i64 {
+    entry:
+      condbr %0, yes, no
+    yes:
+      %2 = copy i64 1
+      br join
+    no:
+      %2 = copy i64 2
+      br join
+    join:
+      ret i64 %2
+    }
+    '''));
+end;
+
+procedure TMirIrTests.TestLoopCarriedRegister;
+begin
+  AssertEquals('', Errors('''
+    func @Sum(%0: i64): i64 {
+    entry:
+      %1 = copy i64 0
+      %2 = copy i64 0
+      br head
+    head:
+      %3 = icmp slt i64 %2, %0
+      condbr %3, body, done
+    body:
+      %1 = add i64 %1, %2
+      %2 = add i64 %2, 1
+      br head
+    done:
+      ret i64 %1
+    }
+    '''));
+end;
+
+initialization
+  RegisterTest(TMirIrTests);
+
+end.
