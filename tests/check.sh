@@ -92,6 +92,12 @@ echo "ok  ir: arguments passed by reference give the same output"
 ./tries.up > tries.up.out
 ./tries.mir > tries.mir.out
 cmp tries.up.out tries.mir.out
+"$UP" --source formats.pas --no-incremental --output formats.up
+"$MIR" --source formats.pas --output formats.mir --mir
+./formats.up > formats.up.out
+./formats.mir > formats.mir.out
+cmp formats.up.out formats.mir.out
+echo "ok  ir: Format gives the same output"
 echo "ok  ir: try/finally and try/except give the same output, temporaries and exception objects dying at the same moments"
 if [ "$1" = "--self" ]; then
   SRC=$OLDPWD/upstream/compiler/src/main/pascal

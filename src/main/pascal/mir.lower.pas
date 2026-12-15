@@ -142,6 +142,7 @@ type
                                     lowered, '' for none }
     FTempKinds: array of TMirArcKind;
     FExcSlots: Int;
+    FFormats: Int;
     FEnv: TMirEnv;                { not owned; may be nil }
     FAddrTaken: TStringList;      { not owned: the variables, in lower case,
                                     whose address a call takes }
@@ -207,6 +208,7 @@ type
     function LowerBinary(AExpr: TBinaryExpr): TMirOperand;
     function LowerFuncCall(ACall: TFuncCallExpr): TMirOperand;
     function LowerBuiltin(ACall: TFuncCallExpr; out AFresh: Boolean): TMirOperand;
+    function LowerFormat(ACall: TFuncCallExpr): TMirOperand;
     function StringOperand(AExpr: TASTExpr): TMirOperand;
     function FreshString(AReg: Int): TMirOperand;
     function LowerConcat(AExpr: TBinaryExpr): TMirOperand;
@@ -1303,6 +1305,77 @@ begin
   Result := FreshString(Result.Reg);
 end;
 
+{ Format(F, [A, B]): the runtime reads a block of (tag, value) pairs, tag 0
+  for an integer and 1 for a string.  The block is a slot of the frame; a
+  string element or a format string the expression owns is held until the
+  call returns. }
+function TLowering.LowerFormat(ACall: TFuncCallExpr): TMirOperand;
+var
+  Elems: TObjectList;
+  First, N, I, Mark, Tag: Int;
+  Fmt, V, Block: TMirOperand;
+  Arg: TASTExpr;
+  Slot: string;
+begin
+  if (ACall.Args.Count = 2) and (ACall.Args.Items[1] is TArrayLiteralExpr) then
+  begin
+    Elems := TArrayLiteralExpr(ACall.Args.Items[1]).Elements;
+    First := 0;
+  end
+  else
+  begin
+    Elems := ACall.Args;
+    First := 1;
+  end;
+  N := Elems.Count - First;
+  Mark := FHeld.Count;
+  Fmt := StringOperand(TASTExpr(ACall.Args.Items[0]));
+  if N = 0 then
+    Result := B.R(B.Call('_StringFormatN', mtPtr,
+      [Fmt, B.Imm(0, mtPtr), B.Imm(0, mtI64)]), mtPtr)
+  else
+  begin
+    Inc(FFormats);
+    Slot := 'fmt' + IntToStr(FFormats);
+    B.AddSlot(Slot, 16 * N, 8);
+    for I := 0 to N - 1 do
+    begin
+      Arg := TASTExpr(Elems.Items[First + I]);
+      if Arg.ResolvedType = nil then
+        Unsupported('Format argument of an unresolved type');
+      if Arg.ResolvedType.Kind = tyString then
+      begin
+        Tag := 1;
+        V := StringOperand(Arg);
+      end
+      else if Arg.ResolvedType.Kind = tyBoolean then
+      begin
+        Tag := 0;
+        V := LowerExpr(Arg);
+        if V.Typ <> mtI8 then
+          Unsupported('Format argument of another type');
+        V := B.R(B.Convert(moZExt, mtI64, V), mtI64);
+      end
+      else if KindOf(Arg.ResolvedType) = vkInt then
+      begin
+        Tag := 0;
+        V := LowerInt(Arg, 'Format argument');
+      end
+      else
+        Unsupported('Format argument of another type');
+      Block := B.R(B.SlotAddr(Slot), mtPtr);
+      if I > 0 then
+        Block := B.R(B.Binary(moAdd, mtPtr, Block, B.Imm(16 * I, mtPtr)), mtPtr);
+      B.Store(mtI64, B.Imm(Tag, mtI64), Block);
+      B.Store(V.Typ, V, B.R(B.Binary(moAdd, mtPtr, Dup(Block), B.Imm(8, mtPtr)), mtPtr));
+    end;
+    Result := B.R(B.Call('_StringFormatN', mtPtr,
+      [Fmt, B.R(B.SlotAddr(Slot), mtPtr), B.Imm(N, mtI64)]), mtPtr);
+  end;
+  DropTemps(Mark);
+  Result := FreshString(Result.Reg);
+end;
+
 function TLowering.LowerBuiltin(ACall: TFuncCallExpr; out AFresh: Boolean): TMirOperand;
 var
   Arg, Arg2, Arg3: TMirOperand;
@@ -1315,6 +1388,12 @@ begin
   Name := LowerCase(ACall.Name);
   ArgType := TASTExpr(ACall.Args.Items[0]).ResolvedType;
   Mark := FHeld.Count;
+  if (not ACall.IsTypeCast) and (Name = 'format') then
+  begin
+    Result := LowerFormat(ACall);
+    AFresh := True;
+    Exit;
+  end;
   if (not ACall.IsTypeCast) and (ACall.Args.Count = 2) and
      ((Name = 'sametext') or (Name = 'pos')) then
   begin
