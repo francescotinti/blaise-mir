@@ -212,6 +212,8 @@ type
     function LowerFuncCall(ACall: TFuncCallExpr): TMirOperand;
     function LowerBuiltin(ACall: TFuncCallExpr; out AFresh: Boolean): TMirOperand;
     function LowerFormat(ACall: TFuncCallExpr): TMirOperand;
+    function IsFieldPlace(AExpr: TASTExpr): Boolean;
+    function FieldPlace(AExpr: TASTExpr; const AWhat: string; out AField: TFieldInfo): TMirOperand;
     function LowerSubscript(AExpr: TStringSubscriptExpr): TMirOperand;
     function LowerIn(AExpr: TBinaryExpr): TMirOperand;
     function StringOperand(AExpr: TASTExpr): TMirOperand;
@@ -877,7 +879,17 @@ function TLowering.AddressArgument(AExpr: TASTExpr; AParam: TMethodParam;
 var
   Id: TIdentExpr;
   V: TLocal;
+  Field: TFieldInfo;
 begin
+  if IsFieldPlace(AExpr) then
+  begin
+    Result := FieldPlace(AExpr, 'argument passed by reference to ' + AName, Field);
+    if (Field.TypeDesc = nil) or (AParam.ResolvedType = nil) or
+       (Field.TypeDesc.Kind <> AParam.ResolvedType.Kind) or (KindOf(Field.TypeDesc) = vkNone) or
+       (ByteSizeOf(Field.TypeDesc) <> ByteSizeOf(AParam.ResolvedType)) then
+      Unsupported('argument passed by reference to ' + AName + ' as another type');
+    Exit;
+  end;
   if not (AExpr is TIdentExpr) then
     Unsupported('argument passed by reference to ' + AName + ' that is not a variable');
   Id := TIdentExpr(AExpr);
@@ -1060,14 +1072,15 @@ begin
   L := LowerExpr(AExpr.Left);
   if FOwned then
   begin
-    if (LT = nil) or (LT.Kind <> tyString) then
+    if (LT = nil) or ((LT.Kind <> tyString) and (LT.Kind <> tyClass)) then
       Unsupported('comparison of a call''s managed result');
     HoldTemp(L, LT);
   end;
   R := LowerExpr(AExpr.Right);
   if FOwned then
   begin
-    if (RT = nil) or (RT.Kind <> tyString) or (FHeld.Count > Mark + 1) then
+    if (RT = nil) or ((RT.Kind <> tyString) and (RT.Kind <> tyClass)) or
+       (FHeld.Count > Mark + 1) then
       Unsupported('comparison of a call''s managed result');
     HoldTemp(R, RT);
   end;
@@ -1113,6 +1126,9 @@ begin
     end;
   end;
   Result := B.R(B.Compare(moICmp, Cond, L, R), mtI8);
+  { an object a call returned for the comparison goes once it is made, the
+    left one first }
+  DropTemps(Mark);
 end;
 
 { and / or between Booleans: the right operand is evaluated only when the
@@ -1880,13 +1896,76 @@ begin
   WriteVar(V, Value, FOwned, 'assignment');
 end;
 
+{ A field written as a place to store into: F inside a method, or Obj.F. }
+function TLowering.IsFieldPlace(AExpr: TASTExpr): Boolean;
+begin
+  Result := ((AExpr is TIdentExpr) and TIdentExpr(AExpr).IsImplicitSelf) or
+    (AExpr is TFieldAccessExpr);
+end;
+
+{ The address of that field.  The object is one the routine borrows: a
+  variable, Self, or a field reached from them. }
+function TLowering.FieldPlace(AExpr: TASTExpr; const AWhat: string;
+  out AField: TFieldInfo): TMirOperand;
+var
+  FA: TFieldAccessExpr;
+  Recv: TMirOperand;
+  RecvType: TTypeDesc;
+  Base: TFieldInfo;
+begin
+  if AExpr is TIdentExpr then
+  begin
+    AField := TFieldInfo(TIdentExpr(AExpr).ImplicitFieldInfo);
+    if (AField = nil) or AField.IsWeak or AField.IsUnretained then
+      Unsupported(AWhat + ' of a field that is weak or unretained');
+    Exit(FieldAddr(SelfValue(), AField));
+  end;
+  FA := TFieldAccessExpr(AExpr);
+  if FA.IsConstant or FA.IsMethodCall or (FA.PropRead <> nil) or (FA.PropIndexExpr <> nil) or
+     (FA.FieldInfo = nil) or (not FA.IsClassAccess) then
+    Unsupported(AWhat + ' of a member that is not a field of a class instance');
+  AField := FA.FieldInfo;
+  if AField.IsWeak or AField.IsUnretained then
+    Unsupported(AWhat + ' of a field that is weak or unretained');
+  Base := nil;
+  if FA.IsImplicitSelf then
+    Base := FA.ImplicitBaseInfo;
+  Recv := LowerReceiver(FA.RecordName, FA.Base, Base, RecvType);
+  if (RecvType <> nil) and (RecvType.Kind <> tyClass) then
+    Unsupported('field of a value of type ' + RecvType.Name);
+  if FOwned then
+    Unsupported(AWhat + ' of a field of a call''s result');
+  Result := FieldAddr(Recv, AField);
+end;
+
 { Inc(V), Dec(V), with an optional step: the step is evaluated first. }
 procedure TLowering.LowerIncDec(ACall: TProcCall; AIsInc: Boolean);
 var
   V: TLocal;
-  Step, Old: TMirOperand;
+  Step, Old, Addr: TMirOperand;
+  Field: TFieldInfo;
   Op: TMirOp;
 begin
+  if (ACall.Args.Count >= 1) and (ACall.Args.Count <= 2) and (not ACall.IsPointerStepScaled) and
+     IsFieldPlace(TASTExpr(ACall.Args.Items[0])) then
+  begin
+    { a field: its address is taken before the step is evaluated, and the
+      store is at the field's width }
+    Addr := FieldPlace(TASTExpr(ACall.Args.Items[0]), 'Inc or Dec', Field);
+    if KindOf(Field.TypeDesc) <> vkInt then
+      Unsupported('Inc or Dec of a field that is not an integer');
+    if Addr.IsReg then
+      Addr := B.R(B.Copy(mtPtr, Addr), mtPtr);
+    if ACall.Args.Count = 2 then
+      Step := LowerInt(TASTExpr(ACall.Args.Items[1]), 'step')
+    else
+      Step := B.Imm(1, mtI64);
+    Old := LoadAt(Dup(Addr), Field.TypeDesc, 'field');
+    if AIsInc then Op := moAdd else Op := moSub;
+    StoreAt(Dup(Addr), Field.TypeDesc, B.R(B.Binary(Op, mtI64, Old, Step), mtI64), False,
+      False, 'Inc or Dec');
+    Exit;
+  end;
   if (ACall.Args.Count < 1) or (ACall.Args.Count > 2) or
      (not (TASTExpr(ACall.Args.Items[0]) is TIdentExpr)) or ACall.IsPointerStepScaled then
     Unsupported('Inc or Dec of something that is not a variable');
