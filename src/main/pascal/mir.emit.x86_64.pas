@@ -18,19 +18,27 @@ unit mir.emit.x86_64;
 
   A shift count is taken modulo 64, as the machine does.
 
-  Covered: the integer types and ptr, direct calls with up to six arguments.
-  Anything else raises EMirEmitUnsupported. }
+  A managed slot is zeroed in the prologue.  The frame owns the slots from
+  the label after that up to the label of the last block; both go into the
+  routine's record for the unwind table, with each slot's frame offset.
+
+  Covered: the integer types and ptr, direct calls with up to six arguments,
+  retain and release of strings and class references.  Anything else raises
+  EMirEmitUnsupported. }
 
 interface
 
 uses
-  Classes, SysUtils, mir.types, mir.instr;
+  Classes, SysUtils, mir.types, mir.instr, mir.unwind;
 
 type
   EMirEmitUnsupported = class(Exception);
 
-{ AId makes the function's local labels unique within the assembly file. }
-procedure EmitX86_64(AFunc: TMirFunction; AId: Int; ALines: TStringList);
+{ AId makes the function's local labels unique within the assembly file.
+  AUnwind receives what the frame owns; it may be nil for a function without
+  managed slots. }
+procedure EmitX86_64(AFunc: TMirFunction; AId: Int; ALines: TStringList;
+  AUnwind: TUnwRoutine = nil);
 
 implementation
 
@@ -40,6 +48,7 @@ type
     FFunc: TMirFunction;
     FId: Int;
     FOut: TStringList;
+    FUnwind: TUnwRoutine;
     FFrame: Int;
     FSlotOfs: array of Int;       { per slot: offset from rbp }
     procedure Unsupported(const AWhat: string);
@@ -54,9 +63,11 @@ type
     procedure EmitBinary(AInstr: TMirInstr);
     procedure EmitCompare(AInstr: TMirInstr);
     procedure EmitCall(AInstr: TMirInstr);
+    procedure EmitArc(AInstr: TMirInstr);
     procedure EmitInstr(AInstr: TMirInstr);
   public
-    constructor Create(AFunc: TMirFunction; AId: Int; ALines: TStringList);
+    constructor Create(AFunc: TMirFunction; AId: Int; ALines: TStringList;
+      AUnwind: TUnwRoutine);
     procedure Run;
   end;
 
@@ -73,11 +84,13 @@ begin
   end;
 end;
 
-constructor TEmitter.Create(AFunc: TMirFunction; AId: Int; ALines: TStringList);
+constructor TEmitter.Create(AFunc: TMirFunction; AId: Int; ALines: TStringList;
+  AUnwind: TUnwRoutine);
 begin
   FFunc := AFunc;
   FId := AId;
   FOut := ALines;
+  FUnwind := AUnwind;
 end;
 
 procedure TEmitter.Unsupported(const AWhat: string);
@@ -247,6 +260,23 @@ begin
   end;
 end;
 
+procedure TEmitter.EmitArc(AInstr: TMirInstr);
+var
+  Routine: string;
+begin
+  if AInstr.ArcKind = akString then
+    Routine := '_String'
+  else if AInstr.ArcKind = akClass then
+    Routine := '_Class'
+  else
+    Unsupported(MirOpName(AInstr.Op) + ' ' + MirArcKindName(AInstr.ArcKind));
+  LoadTo(AInstr.Arg(0), '%rdi');
+  if AInstr.Op = moRetain then
+    Ins('callq ' + Routine + 'AddRef')
+  else
+    Ins('callq ' + Routine + 'Release');
+end;
+
 procedure TEmitter.EmitInstr(AInstr: TMirInstr);
 var
   I: Int;
@@ -266,6 +296,8 @@ begin
         EmitCompare(AInstr);
       moCall:
         EmitCall(AInstr);
+      moRetain, moRelease:
+        EmitArc(AInstr);
       moSlotAddr:
         begin
           for I := 0 to FFunc.Slots.Count - 1 do
@@ -333,6 +365,7 @@ end;
 procedure TEmitter.Run;
 var
   I, J, Ofs: Int;
+  Managed: Boolean;
   S: TMirSlot;
   P: TMirParam;
   Blk: TMirBlock;
@@ -371,6 +404,29 @@ begin
     else
       Ins('movq ' + ArgReg(I) + ', ' + Home(P.Reg));
   end;
+  Managed := False;
+  for I := 0 to FFunc.Slots.Count - 1 do
+  begin
+    S := TMirSlot(FFunc.Slots.Items[I]);
+    if not S.Managed then
+      Continue;
+    if FUnwind = nil then
+      Unsupported('managed slots without a record for the unwind table');
+    Managed := True;
+    Ins('movq $0, ' + IntToStr(FSlotOfs[I]) + '(%rbp)');
+    if S.ArcKind = akString then
+      FUnwind.AddSlot(FSlotOfs[I], UNW_SHAPE_STRING)
+    else if S.ArcKind = akClass then
+      FUnwind.AddSlot(FSlotOfs[I], UNW_SHAPE_CLASS)
+    else
+      Unsupported('managed slot of kind ' + MirArcKindName(S.ArcKind));
+  end;
+  if Managed then
+  begin
+    FUnwind.CovLoLbl := '.Lmir' + IntToStr(FId) + '.cov';
+    FUnwind.CovHiLbl := LabelOf(FFunc.Block(FFunc.Blocks.Count - 1).Name);
+    FOut.Add(FUnwind.CovLoLbl + ':');
+  end;
   for I := 0 to FFunc.Blocks.Count - 1 do
   begin
     Blk := FFunc.Block(I);
@@ -380,11 +436,12 @@ begin
   end;
 end;
 
-procedure EmitX86_64(AFunc: TMirFunction; AId: Int; ALines: TStringList);
+procedure EmitX86_64(AFunc: TMirFunction; AId: Int; ALines: TStringList;
+  AUnwind: TUnwRoutine);
 var
   E: TEmitter;
 begin
-  E := TEmitter.Create(AFunc, AId, ALines);
+  E := TEmitter.Create(AFunc, AId, ALines, AUnwind);
   try
     E.Run();
   finally

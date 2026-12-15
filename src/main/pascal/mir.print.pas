@@ -104,7 +104,7 @@ function MirFunctionText(AFunc: TMirFunction): string;
 var
   L: TStringList;
   I, J: Int;
-  S: string;
+  S, Line: string;
   B: TMirBlock;
 begin
   L := TStringList.Create();
@@ -119,9 +119,14 @@ begin
     end;
     L.Add(S + '): ' + MirTypeName(AFunc.RetType) + ' {');
     for I := 0 to AFunc.Slots.Count - 1 do
-      L.Add('  slot $' + TMirSlot(AFunc.Slots.Items[I]).Name + ' ' +
+    begin
+      Line := '  slot $' + TMirSlot(AFunc.Slots.Items[I]).Name + ' ' +
         IntToStr(TMirSlot(AFunc.Slots.Items[I]).Size) + ' ' +
-        IntToStr(TMirSlot(AFunc.Slots.Items[I]).Align));
+        IntToStr(TMirSlot(AFunc.Slots.Items[I]).Align);
+      if TMirSlot(AFunc.Slots.Items[I]).Managed then
+        Line := Line + ' managed ' + MirArcKindName(TMirSlot(AFunc.Slots.Items[I]).ArcKind);
+      L.Add(Line);
+    end;
     for I := 0 to AFunc.Blocks.Count - 1 do
     begin
       B := AFunc.Block(I);

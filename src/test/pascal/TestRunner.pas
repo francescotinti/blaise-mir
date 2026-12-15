@@ -10,7 +10,8 @@ uses
   blaise.testing,
   blaise.testing.runner.text,
   Mir.Ir.Tests,
-  Mir.Lower.Tests;
+  Mir.Lower.Tests,
+  Mir.Splice.Tests;
 
 begin
   Halt(RunAll());

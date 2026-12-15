@@ -6,31 +6,31 @@
 }
 unit mir.splice;
 
-{ Routine-level view of the assembly text the upstream native backend emits,
-  and replacement of one routine's body.
+{ Finds the routines in the assembly text the upstream backend generates,
+  and replaces the body of chosen ones.
 
-  A routine is the block
+  Upstream emits a routine as
 
       .text
-      .globl Name          (or .weak Name; both lines may be absent)
+      .globl Name          (or .weak Name; absent for some internal routines)
       Name:
-        ...
+      .Lunw_s<k>:
+        ...body...
+      .Lunw_e<k+2>:
       .type Name, @function
 
-  The upstream unwind table (section blaise_unwind) names labels that live
-  inside routine bodies: the .Lunw_s label after the entry label and the
-  .Lunw_e label before the .type line of EVERY routine it lists, plus the
-  .Lunw_c and .Lexit labels and frame offsets of the managed slots.  A routine
-  whose .Lunw_e or .Lunw_c label the table references is marked
-  InUnwindTable; ReplaceBody refuses it, because a new body would have to
-  keep those labels and the same frame offsets.  For the others the
-  .Lunw_s and .Lunw_e lines are kept around the new body, since the table's
-  text base may be the first routine's .Lunw_s label. }
+  The exception unwind table (section blaise_unwind) refers to labels inside
+  routine bodies: the .Lunw_s label after the entry label and the .Lunw_e
+  label before the .type line of every routine it lists, plus labels and
+  frame offsets of what the frame owns.  The .Lunw_s and .Lunw_e lines are
+  therefore kept around a new body, and a routine the table lists
+  (InUnwindTable) can only be replaced together with its record in the
+  table: ReplaceRoutine takes the new record, ReplaceBody refuses. }
 
 interface
 
 uses
-  Classes, SysUtils, contnrs, Generics.Collections;
+  Classes, SysUtils, contnrs, Generics.Collections, mir.unwind;
 
 type
   ESpliceError = class(Exception);
@@ -41,8 +41,11 @@ type
     FirstLine: Int;          { the '.text' line }
     LabelLine: Int;          { the 'Name:' line }
     LastLine: Int;           { the '.type Name, @function' line }
+    StartLbl, EndLbl: string; { the .Lunw_s and .Lunw_e labels; '' when absent }
     InUnwindTable: Boolean;
+    Replaced: Boolean;
     NewBody: TStringList;    { owned; nil unless the body was replaced }
+    NewUnwind: TUnwRoutine;  { owned; nil when the new body owns nothing }
     destructor Destroy; override;
   end;
 
@@ -51,8 +54,11 @@ type
     FLines: TStringList;
     FRoutines: TObjectList;
     FByName: TDictionary<string, TAsmRoutine>;
+    FUnwind: TUnwBlock;                              { nil when there is no table }
+    FOldRecord: TDictionary<string, TUnwRoutine>;    { by start label; not owned }
+    FReplaced: Int;
     procedure Scan;
-    function UnwindRefs: TStringList;
+    procedure WriteUnwind(AOut: TStringList);
   public
     constructor Create(const AText: string);
     destructor Destroy; override;
@@ -61,8 +67,12 @@ type
     function Find(const AName: string): TAsmRoutine;
     { Replace everything between the entry label and the .type line with a
       copy of ABody, keeping the routine's .Lunw_s and .Lunw_e lines.  Takes
-      effect in Text. }
+      effect in Text.  Refuses a routine the unwind table lists. }
     procedure ReplaceBody(const AName: string; ABody: TStringList);
+    { The same, with the routine's new record for the unwind table; the
+      module takes ownership of AUnwind.  Its start and end labels are filled
+      in here. }
+    procedure ReplaceRoutine(const AName: string; ABody: TStringList; AUnwind: TUnwRoutine);
     function Text: string;
   end;
 
@@ -77,6 +87,7 @@ end;
 
 destructor TAsmRoutine.Destroy;
 begin
+  NewUnwind.Free();
   NewBody.Free();
   inherited Destroy();
 end;
@@ -87,104 +98,89 @@ begin
   FLines.Text := AText;
   FRoutines := TObjectList.Create(True);
   FByName := TDictionary<string, TAsmRoutine>.Create();
+  FOldRecord := TDictionary<string, TUnwRoutine>.Create();
   Scan();
 end;
 
 destructor TAsmModule.Destroy;
 begin
+  FOldRecord.Free();
+  FUnwind.Free();
   FByName.Free();
   FRoutines.Free();
   FLines.Free();
   inherited Destroy();
 end;
 
-{ Every label the unwind section mentions, one per entry. }
-function TAsmModule.UnwindRefs: TStringList;
-var
-  I, P, Q: Int;
-  InUnw: Boolean;
-  L: string;
-begin
-  Result := TStringList.Create();
-  InUnw := False;
-  for I := 0 to FLines.Count - 1 do
-  begin
-    L := Trim(FLines.Strings[I]);
-    if Copy(L, 0, 8) = '.section' then
-      InUnw := Pos('blaise_unwind', L) >= 0
-    else if (L = '.text') or (L = '.data') then
-      InUnw := False
-    else if InUnw then
-    begin
-      P := Pos('.L', L);
-      while P >= 0 do
-      begin
-        Q := P;
-        while (Q < Length(L)) and (Copy(L, Q, 1) <> ' ') do
-          Inc(Q);
-        Result.Add(Copy(L, P, Q - P));
-        L := Copy(L, Q, Length(L));
-        P := Pos('.L', L);
-      end;
-    end;
-  end;
-end;
-
 procedure TAsmModule.Scan;
 var
-  I, J, Prev: Int;
-  Name, L, Lbl: string;
+  I, J, Prev, Listed: Int;
+  Name, L: string;
   R: TAsmRoutine;
-  Refs: TStringList;
+  Rec: TUnwRoutine;
 begin
   FRoutines.Clear();
   FByName.Clear();
-  Refs := UnwindRefs();
-  Refs.Sorted := True;
-  try
-    { A routine ends at its '.type Name, @function' line; its entry label is
-      the nearest 'Name:' line above, after the previous routine's end. }
-    Prev := -1;
-    for I := 0 to FLines.Count - 1 do
+  FOldRecord.Clear();
+  for I := 0 to FLines.Count - 1 do
+  begin
+    L := FLines.Strings[I];
+    if (Copy(L, 0, 9) = #9'.section') and (Pos('blaise_unwind', L) >= 0) then
     begin
-      L := FLines.Strings[I];
-      if (Copy(L, 0, 6) <> '.type ') or
-         (Copy(L, Length(L) - 11, 11) <> ', @function') then
-        Continue;
-      Name := Copy(L, 6, Length(L) - 17);
-      J := I - 1;
-      while (J > Prev) and (FLines.Strings[J] <> Name + ':') do
-        Dec(J);
-      if J <= Prev then
-        raise ESpliceError.Create('No entry label for routine ' + Name);
-      R := TAsmRoutine.Create();
-      R.Name := Name;
-      R.LabelLine := J;
-      R.LastLine := I;
-      R.FirstLine := J;
-      if (J - 1 > Prev) and ((FLines.Strings[J - 1] = '.globl ' + Name) or
-         (FLines.Strings[J - 1] = '.weak ' + Name)) then
+      FUnwind := TUnwBlock.Create(FLines, I);
+      for J := 0 to FUnwind.Routines.Count - 1 do
       begin
-        R.FirstLine := J - 1;
-        if (J - 2 > Prev) and (FLines.Strings[J - 2] = '.text') then
-          R.FirstLine := J - 2;
+        Rec := TUnwRoutine(FUnwind.Routines.Items[J]);
+        FOldRecord.Add(Rec.StartLbl, Rec);
       end;
-      R.InUnwindTable := False;
-      for J := R.LabelLine + 1 to I - 1 do
-      begin
-        Lbl := FLines.Strings[J];
-        if IsLabelLine(Lbl, '.Lunw_e') or IsLabelLine(Lbl, '.Lunw_c') then
-          if Refs.IndexOf(Copy(Lbl, 0, Length(Lbl) - 1)) >= 0 then
-            R.InUnwindTable := True;
-      end;
-      FRoutines.Add(R);
-      if not FByName.ContainsKey(Name) then
-        FByName.Add(Name, R);
-      Prev := I;
+      Break;
     end;
-  finally
-    Refs.Free();
   end;
+  { A routine ends at its '.type Name, @function' line; its entry label is
+    the nearest 'Name:' line above, after the previous routine's end. }
+  Prev := -1;
+  Listed := 0;
+  for I := 0 to FLines.Count - 1 do
+  begin
+    L := FLines.Strings[I];
+    if (Copy(L, 0, 6) <> '.type ') or
+       (Copy(L, Length(L) - 11, 11) <> ', @function') then
+      Continue;
+    Name := Copy(L, 6, Length(L) - 17);
+    J := I - 1;
+    while (J > Prev) and (FLines.Strings[J] <> Name + ':') do
+      Dec(J);
+    if J <= Prev then
+      raise ESpliceError.Create('No entry label for routine ' + Name);
+    R := TAsmRoutine.Create();
+    R.Name := Name;
+    R.LabelLine := J;
+    R.LastLine := I;
+    R.FirstLine := J;
+    if (J - 1 > Prev) and ((FLines.Strings[J - 1] = '.globl ' + Name) or
+       (FLines.Strings[J - 1] = '.weak ' + Name)) then
+    begin
+      R.FirstLine := J - 1;
+      if (J - 2 > Prev) and (FLines.Strings[J - 2] = '.text') then
+        R.FirstLine := J - 2;
+    end;
+    L := FLines.Strings[R.LabelLine + 1];
+    if IsLabelLine(L, '.Lunw_s') then
+      R.StartLbl := Copy(L, 0, Length(L) - 1);
+    L := FLines.Strings[I - 1];
+    if IsLabelLine(L, '.Lunw_e') then
+      R.EndLbl := Copy(L, 0, Length(L) - 1);
+    R.InUnwindTable := (R.StartLbl <> '') and FOldRecord.ContainsKey(R.StartLbl);
+    if R.InUnwindTable then
+      Inc(Listed);
+    FRoutines.Add(R);
+    if not FByName.ContainsKey(Name) then
+      FByName.Add(Name, R);
+    Prev := I;
+  end;
+  if (FUnwind <> nil) and (Listed <> FUnwind.Routines.Count) then
+    raise ESpliceError.Create('The unwind table lists ' + IntToStr(FUnwind.Routines.Count) +
+      ' routines but only ' + IntToStr(Listed) + ' of them were found in the text');
 end;
 
 function TAsmModule.RoutineCount: Int;
@@ -212,40 +208,121 @@ begin
     raise ESpliceError.Create('No routine named ' + AName);
   if R.InUnwindTable then
     raise ESpliceError.Create('Routine ' + AName +
-      ' has managed frame slots in the unwind table; its body cannot be replaced yet');
+      ' has managed frame slots in the unwind table; its body cannot be replaced' +
+      ' without a new record for the table');
+  ReplaceRoutine(AName, ABody, nil);
+end;
+
+procedure TAsmModule.ReplaceRoutine(const AName: string; ABody: TStringList;
+  AUnwind: TUnwRoutine);
+var
+  R: TAsmRoutine;
+begin
+  R := Find(AName);
+  if R = nil then
+    raise ESpliceError.Create('No routine named ' + AName);
+  if (AUnwind <> nil) and AUnwind.IsEmpty() then
+  begin
+    AUnwind.Free();
+    AUnwind := nil;
+  end;
+  if (AUnwind <> nil) and ((R.StartLbl = '') or (R.EndLbl = '') or (FUnwind = nil)) then
+    raise ESpliceError.Create('Routine ' + AName +
+      ' has no place in the unwind table, and its new body owns managed values');
+  if AUnwind <> nil then
+  begin
+    AUnwind.StartLbl := R.StartLbl;
+    AUnwind.EndLbl := R.EndLbl;
+  end;
   if R.NewBody = nil then
     R.NewBody := TStringList.Create();
   R.NewBody.Clear();
   R.NewBody.AddStrings(ABody);
+  R.NewUnwind.Free();
+  R.NewUnwind := AUnwind;
+  if not R.Replaced then
+    Inc(FReplaced);
+  R.Replaced := True;
+end;
+
+{ The table again, each routine with the record of the body it now has.  The
+  routines are in the order of the text, which is the order of their start
+  addresses the runtime's search relies on. }
+procedure TAsmModule.WriteUnwind(AOut: TStringList);
+var
+  Records: TObjectList;
+  K: Int;
+  R: TAsmRoutine;
+  Rec: TUnwRoutine;
+begin
+  Records := TObjectList.Create(False);
+  try
+    for K := 0 to FRoutines.Count - 1 do
+    begin
+      R := TAsmRoutine(FRoutines.Items[K]);
+      if R.Replaced then
+      begin
+        if R.NewUnwind <> nil then
+          Records.Add(R.NewUnwind);
+      end
+      else if (R.StartLbl <> '') and FOldRecord.TryGetValue(R.StartLbl, Rec) then
+        Records.Add(Rec);
+    end;
+    FUnwind.Write(Records, AOut);
+  finally
+    Records.Free();
+  end;
 end;
 
 function TAsmModule.Text: string;
 var
   Fresh: TStringList;
-  I, J, K: Int;
+  I, K: Int;
   R: TAsmRoutine;
+  TableDone: Boolean;
+
+  procedure CopyUpTo(ALine: Int);
+  var
+    N: Int;
+  begin
+    for N := I to ALine do
+      Fresh.Add(FLines.Strings[N]);
+    I := ALine + 1;
+  end;
+
+  procedure Table;
+  begin
+    CopyUpTo(FUnwind.FirstLine - 1);
+    WriteUnwind(Fresh);
+    I := FUnwind.LastLine + 1;
+    TableDone := True;
+  end;
+
 begin
+  if FReplaced = 0 then
+    Exit(FLines.Text);
   Fresh := TStringList.Create();
   try
     I := 0;
+    TableDone := FUnwind = nil;
     for K := 0 to FRoutines.Count - 1 do
     begin
       R := TAsmRoutine(FRoutines.Items[K]);
-      if R.NewBody = nil then
+      if not R.Replaced then
         Continue;
-      for J := I to R.LabelLine do
-        Fresh.Add(FLines.Strings[J]);
-      if IsLabelLine(FLines.Strings[R.LabelLine + 1], '.Lunw_s') then
-        Fresh.Add(FLines.Strings[R.LabelLine + 1]);
+      if (not TableDone) and (FUnwind.FirstLine < R.FirstLine) then
+        Table();
+      CopyUpTo(R.LabelLine);
+      if R.StartLbl <> '' then
+        Fresh.Add(R.StartLbl + ':');
       Fresh.AddStrings(R.NewBody);
-      if IsLabelLine(FLines.Strings[R.LastLine - 1], '.Lunw_e') then
-        Fresh.Add(FLines.Strings[R.LastLine - 1]);
+      if R.EndLbl <> '' then
+        Fresh.Add(R.EndLbl + ':');
       I := R.LastLine;
     end;
-    if I = 0 then
-      Exit(FLines.Text);
-    for J := I to FLines.Count - 1 do
-      Fresh.Add(FLines.Strings[J]);
+    if not TableDone then
+      Table();
+    CopyUpTo(FLines.Count - 1);
     Result := Fresh.Text;
   finally
     Fresh.Free();

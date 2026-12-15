@@ -42,6 +42,9 @@ type
     procedure TestUseBeforeAssignmentOnOnePath;
     procedure TestAssignedOnBothPaths;
     procedure TestLoopCarriedRegister;
+    procedure TestManagedSlotRoundTrips;
+    procedure TestManagedSlotMustHoldOneReference;
+    procedure TestFunctionWithManagedSlotsReturnsFromItsLastBlock;
   end;
 
 implementation
@@ -456,6 +459,62 @@ begin
       ret i64 %1
     }
     '''));
+end;
+
+procedure TMirIrTests.TestManagedSlotRoundTrips;
+const
+  SRC = '''
+    func @Keep(%0: ptr): void {
+      slot $buf 16 8
+      slot $s 8 8 managed string
+      slot $o 8 8 managed class
+    entry:
+      retain string %0
+      %1 = slotaddr $s
+      store ptr %0, %1
+      br exit
+    exit:
+      %2 = slotaddr $s
+      %3 = load ptr, %2
+      release string %3
+      ret void
+    }
+    ''';
+var
+  M: TMirModule;
+begin
+  M := ParseMirModule(SRC);
+  AssertEquals(Norm(SRC), Norm(MirModuleText(M)));
+  AssertTrue('the slot is managed', M.Func(0).FindSlot('o').Managed);
+  AssertFalse('a plain slot is not', M.Func(0).FindSlot('buf').Managed);
+  AssertEquals('', Errors(SRC));
+  M.Free();
+end;
+
+procedure TMirIrTests.TestManagedSlotMustHoldOneReference;
+begin
+  AssertRejects('func @F: managed slot $s must be 8 bytes, aligned to 8', '''
+    func @F(): void {
+      slot $s 16 8 managed string
+    entry:
+      ret void
+    }
+    ''');
+end;
+
+procedure TMirIrTests.TestFunctionWithManagedSlotsReturnsFromItsLastBlock;
+begin
+  AssertRejects('func @F, block early: a function with managed slots returns only from its last block', '''
+    func @F(%0: i8): void {
+      slot $s 8 8 managed class
+    entry:
+      condbr %0, early, exit
+    early:
+      ret void
+    exit:
+      ret void
+    }
+    ''');
 end;
 
 initialization

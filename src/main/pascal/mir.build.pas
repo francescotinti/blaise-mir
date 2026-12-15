@@ -28,6 +28,8 @@ type
     function NewReg: Int;
     function AddParam(ATyp: TMirType): Int;
     procedure AddSlot(const AName: string; ASize, AAlign: Int);
+    { AIndex places the slot among the function's slots; -1 appends it. }
+    procedure AddManagedSlot(const AName: string; AKind: TMirArcKind; AIndex: Int = -1);
     { Start a new block and make it current. }
     procedure StartBlock(const AName: string);
 
@@ -97,6 +99,22 @@ begin
   S.Size := ASize;
   S.Align := AAlign;
   FFunc.Slots.Add(S);
+end;
+
+procedure TMirBuilder.AddManagedSlot(const AName: string; AKind: TMirArcKind; AIndex: Int);
+var
+  S: TMirSlot;
+begin
+  S := TMirSlot.Create();
+  S.Name := AName;
+  S.Size := 8;
+  S.Align := 8;
+  S.Managed := True;
+  S.ArcKind := AKind;
+  if AIndex < 0 then
+    FFunc.Slots.Add(S)
+  else
+    FFunc.Slots.Insert(AIndex, S);
 end;
 
 procedure TMirBuilder.StartBlock(const AName: string);

@@ -25,7 +25,11 @@ type
     procedure TestExitWithValueJumpsToTheSingleReturn;
     procedure TestBreakAndContinueTargetTheInnermostLoop;
     procedure TestProcedureCallAndVoidReturn;
-    procedure TestStringParameterIsRefused;
+    procedure TestByValueStringIsRetainedOnEntryAndReleasedOnExit;
+    procedure TestCallResultPassedOnIsKeptInASlotAcrossTheCall;
+    procedure TestStoringACallResultTakesOverItsReference;
+    procedure TestStoringNilReleasesWithoutRetaining;
+    procedure TestFloatParameterIsRefused;
     procedure TestConstParameterIsAValue;
     procedure TestDivisionChecksTheDivisor;
     procedure TestDivisionByANonZeroConstantNeedsNoCheck;
@@ -274,17 +278,177 @@ begin
     ''', 'Twice'));
 end;
 
-procedure TMirLowerTests.TestStringParameterIsRefused;
+procedure TMirLowerTests.TestByValueStringIsRetainedOnEntryAndReleasedOnExit;
 begin
-  AssertEquals('parameter S of managed type string', Refusal('''
+  AssertEquals(Trim('''
+    func @Keep(%0: ptr): void {
+      slot $l.l 8 8 managed string
+      slot $p.s 8 8 managed string
+    entry:
+      retain string %0
+      %1 = slotaddr $p.s
+      store ptr %0, %1
+      %2 = slotaddr $p.s
+      %3 = load ptr, %2
+      %4 = slotaddr $l.l
+      retain string %3
+      %5 = load ptr, %4
+      release string %5
+      store ptr %3, %4
+      br exit
+    exit:
+      %6 = slotaddr $l.l
+      %7 = load ptr, %6
+      release string %7
+      %8 = slotaddr $p.s
+      %9 = load ptr, %8
+      release string %9
+      ret void
+    }
+    '''), Lower('''
     program P;
-    function Len(S: string): Int;
+    type
+      TNode = class
+      end;
+    function MakeN(T: Int): TNode;
+    begin
+      Result := nil;
+    end;
+    procedure TakeN(const N: TNode);
+    begin
+    end;
+    procedure Keep(S: string);
+    var
+      L: string;
+    begin
+      L := S;
+    end;
+    begin
+    end.
+    ''', 'Keep'));
+end;
+
+procedure TMirLowerTests.TestCallResultPassedOnIsKeptInASlotAcrossTheCall;
+begin
+  AssertEquals(Trim('''
+    func @Hand(%0: i64): void {
+      slot $tmp1 8 8 managed class
+    entry:
+      %1 = call ptr @MakeN(i64 %0)
+      %2 = slotaddr $tmp1
+      store ptr %1, %2
+      call void @TakeN(ptr %1)
+      %3 = slotaddr $tmp1
+      %4 = load ptr, %3
+      store ptr 0, %3
+      release class %4
+      br exit
+    exit:
+      ret void
+    }
+    '''), Lower('''
+    program P;
+    type
+      TNode = class
+      end;
+    function MakeN(T: Int): TNode;
+    begin
+      Result := nil;
+    end;
+    procedure TakeN(const N: TNode);
+    begin
+    end;
+    procedure Hand(F: Int);
+    begin
+      TakeN(MakeN(F));
+    end;
+    begin
+    end.
+    ''', 'Hand'));
+end;
+
+procedure TMirLowerTests.TestStoringACallResultTakesOverItsReference;
+begin
+  AssertEquals(Trim('''
+    func @Fresh(%0: i64): ptr {
+      slot $result 8 8 managed class
+    entry:
+      %1 = call ptr @MakeN(i64 %0)
+      %2 = slotaddr $result
+      %3 = load ptr, %2
+      release class %3
+      store ptr %1, %2
+      br exit
+    exit:
+      %4 = slotaddr $result
+      %5 = load ptr, %4
+      ret ptr %5
+    }
+    '''), Lower('''
+    program P;
+    type
+      TNode = class
+      end;
+    function MakeN(T: Int): TNode;
+    begin
+      Result := nil;
+    end;
+    procedure TakeN(const N: TNode);
+    begin
+    end;
+    function Fresh(F: Int): TNode;
+    begin
+      Result := MakeN(F);
+    end;
+    begin
+    end.
+    ''', 'Fresh'));
+end;
+
+procedure TMirLowerTests.TestStoringNilReleasesWithoutRetaining;
+begin
+  AssertEquals(Trim('''
+    func @Clear(%0: ptr): void {
+    entry:
+      %1 = load ptr, %0
+      release class %1
+      store ptr 0, %0
+      br exit
+    exit:
+      ret void
+    }
+    '''), Lower('''
+    program P;
+    type
+      TNode = class
+      end;
+    function MakeN(T: Int): TNode;
+    begin
+      Result := nil;
+    end;
+    procedure TakeN(const N: TNode);
+    begin
+    end;
+    procedure Clear(var N: TNode);
+    begin
+      N := nil;
+    end;
+    begin
+    end.
+    ''', 'Clear'));
+end;
+
+procedure TMirLowerTests.TestFloatParameterIsRefused;
+begin
+  AssertEquals('parameter X of type Float64', Refusal('''
+    program P;
+    function Half(X: Float64): Int;
     begin
       Result := 0;
     end;
     begin
     end.
-    ''', 'Len'));
+    ''', 'Half'));
 end;
 
 procedure TMirLowerTests.TestConstParameterIsAValue;
