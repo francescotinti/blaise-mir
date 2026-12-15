@@ -463,3 +463,14 @@ Era a 3.649 righe contro il limite di 2.000 del §4.1. Ora sono cinque unità, u
 | `mir.lower` | `TLowering` | prologo della routine, `LowerRoutine` | 303 |
 
 Gli strati si chiamano a vicenda: i sette metodi che uno strato basso chiama in uno alto (`LowerExpr`, `StringOperand`, `FieldPlace` e simili) sono dichiarati astratti in `TLowerBase`. Verifica della divisione: l'IR di tutte le routine del compilatore, stampato prima e dopo, è identico byte per byte.
+
+## 21. Quale totale per la copertura (16 dicembre 2026)
+
+Le percentuali della sezione 11 sono calcolate su tutte le routine del compilatore, 3194 al pin attuale. Tra le 429 rimaste a upstream, **59 sono dichiarazioni esterne**: rimandano a codice scritto altrove e non hanno un corpo. L'IR non potrà mai generarle, quindi quel totale è gonfiato.
+
+| Totale | Routine | Coperte oggi | 90% vuol dire |
+|---|---|---|---|
+| Tutte (serie storica della sezione 11) | 3194 | 2765 (86,6%) | 2875 |
+| Solo quelle con un corpo | 3135 | 2765 (88,2%) | 2822 |
+
+**Regola da qui in avanti:** si riportano sempre entrambi i numeri. Il traguardo della tappa 3 è il 90% delle routine con un corpo (2822), perché è l'unico totale che l'IR può raggiungere; la serie storica resta accanto, così i numeri passati restano confrontabili. Accanto a entrambi va il numero delle routine eseguite dalle verifiche (sezione 17).
