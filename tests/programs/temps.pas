@@ -3,10 +3,14 @@ program Temps;
 { When a temporary object dies: a call's result used as a receiver, as an
   argument, in a condition.  The destructor prints, so the moment shows. }
 
+uses
+  SysUtils;
+
 type
   TT = class
   public
     FN: Int;
+    FLabel: string;
     constructor Create(AN: Int);
     destructor Destroy; override;
     function Me: TT;
@@ -54,6 +58,7 @@ end;
 function Mk(N: Int): TT;
 begin
   Result := TT.Create(N);
+  Result.FLabel := 'label ' + IntToStr(N);
 end;
 
 function Val(T: TT): Int;
@@ -145,6 +150,23 @@ begin
   Note(-20);
 end;
 
+{ The field outlives the temporary it is read from. }
+function LabelOfTemporary(N: Int): string;
+begin
+  Result := Mk(N).FLabel;
+  Note(-24);
+end;
+
+function LabelLength(N: Int): Int;
+var
+  S: string;
+begin
+  S := Mk(N).Me().FLabel;
+  Result := Length(S) + Length(Mk(N + 1).FLabel);
+  if Mk(N).FLabel = S then
+    Result := Result + 100;
+end;
+
 function Early(K: Int): Int;
 begin
   if Mk(21).N() = K then
@@ -171,6 +193,8 @@ begin
   T := Mk(99);
   FieldStore(T);
   WriteLn(T.FN);
+  WriteLn(LabelOfTemporary(24), '|', LabelOfTemporary(1000), '|');
+  WriteLn(LabelLength(25), ' ', LabelLength(99));
   WriteLn(Early(21));
   WriteLn(Early(0));
 end.
