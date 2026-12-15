@@ -69,6 +69,12 @@ echo "ok  ir: string literals, Length, string equality, casts and is give the sa
 ./order.mir > order.mir.out
 cmp order.up.out order.mir.out
 echo "ok  ir: receiver, arguments and indexed properties are evaluated in the same order"
+"$UP" --source ctor.pas --no-incremental --output ctor.up
+"$MIR" --source ctor.pas --output ctor.mir --mir
+./ctor.up > ctor.up.out
+./ctor.mir > ctor.mir.out
+cmp ctor.up.out ctor.mir.out
+echo "ok  ir: constructor calls, Free and raise give the same output, also when a constructor raises"
 if [ "$1" = "--self" ]; then
   SRC=$OLDPWD/upstream/compiler/src/main/pascal
   STD=$OLDPWD/upstream/stdlib/src/main/pascal
