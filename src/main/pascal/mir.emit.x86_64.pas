@@ -10,11 +10,13 @@ unit mir.emit.x86_64;
   convention), as the lines between the routine's entry label and its .type
   line.
 
-  There is no register allocation yet: every IR register has an 8-byte home
-  in the frame and each instruction loads its operands into rax/rcx, works
-  there, and stores the result.  A value narrower than 64 bits is kept
-  zero-extended in its home.  This is the simplest correct selection;
-  allocation comes with the optimisation stage.
+  There is no register allocation yet: every IR register lives in an 8-byte
+  cell of the frame and each instruction loads its operands into rax/rcx,
+  works there, and stores the result.  A value narrower than 64 bits is kept
+  zero-extended in its cell.  Registers that are dead share cells (see
+  mir.homes), so the frame does not grow with the routine's length.  This is
+  the simplest correct selection; allocation to machine registers comes with
+  the optimisation stage.
 
   A shift count is taken modulo 64, as the machine does.
 
@@ -29,7 +31,7 @@ unit mir.emit.x86_64;
 interface
 
 uses
-  Classes, SysUtils, mir.types, mir.instr, mir.unwind;
+  Classes, SysUtils, mir.types, mir.instr, mir.unwind, mir.homes;
 
 type
   EMirEmitUnsupported = class(Exception);
@@ -53,6 +55,7 @@ type
     FUnwind: TUnwRoutine;
     FFrame: Int;
     FSlotOfs: array of Int;       { per slot: offset from rbp }
+    FHomes: TMirHomes;            { owned: the cell of each register }
     FMarkers: Int;
   public
     FDebugLines: TStringList;     { not owned; nil when no one asked }
@@ -111,7 +114,9 @@ end;
 
 function TEmitter.Home(AReg: Int): string;
 begin
-  Result := IntToStr(-8 * (AReg + 1)) + '(%rbp)';
+  if FHomes.Cell[AReg] < 0 then
+    Unsupported('register %' + IntToStr(AReg) + ', which nothing defines');
+  Result := IntToStr(-8 * (FHomes.Cell[AReg] + 1)) + '(%rbp)';
 end;
 
 function TEmitter.LabelOf(const ABlock: string): string;
@@ -443,7 +448,8 @@ var
   P: TMirParam;
   Blk: TMirBlock;
 begin
-  Ofs := 8 * FFunc.RegCount;
+  FHomes := TMirHomes.Create(FFunc);
+  Ofs := 8 * FHomes.Count;
   SetLength(FSlotOfs, FFunc.Slots.Count);
   for I := 0 to FFunc.Slots.Count - 1 do
   begin

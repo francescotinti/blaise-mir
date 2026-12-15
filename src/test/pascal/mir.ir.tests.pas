@@ -18,7 +18,12 @@ type
   private
     function Errors(const ASource: string): string;
     procedure AssertRejects(const AExpected, ASource: string);
+    function Cells(const ASource: string): string;
   published
+    procedure TestRegistersDeadInTheirBlockShareCells;
+    procedure TestRegisterReadInAnotherBlockKeepsItsCell;
+    procedure TestRegisterAssignedTwiceKeepsItsCell;
+    procedure TestResultNeverSharesACellWithItsOperands;
     procedure TestBuilderPrintsFib;
     procedure TestEveryInstructionRoundTrips;
     procedure TestCommentsAndBlankLinesAreSkipped;
@@ -55,7 +60,7 @@ implementation
 
 uses
   SysUtils, Classes, mir.types, mir.instr, mir.build, mir.print, mir.parse,
-  mir.verify;
+  mir.verify, mir.homes;
 
 const
   FIB = '''
@@ -527,6 +532,85 @@ begin
   AssertEquals(Norm(SRC), Norm(MirModuleText(M)));
   AssertEquals('', Errors(SRC));
   M.Free();
+end;
+
+{ The cell of each register of the first function, then the count: '0 1 1 / 2'. }
+function TMirIrTests.Cells(const ASource: string): string;
+var
+  M: TMirModule;
+  H: TMirHomes;
+  I: Int;
+begin
+  M := ParseMirModule(ASource);
+  H := TMirHomes.Create(M.Func(0));
+  Result := '';
+  for I := 0 to M.Func(0).RegCount - 1 do
+    Result := Result + IntToStr(H.Cell[I]) + ' ';
+  Result := Result + '/ ' + IntToStr(H.Count);
+  H.Free();
+  M.Free();
+end;
+
+procedure TMirIrTests.TestRegistersDeadInTheirBlockShareCells;
+begin
+  { the parameter has its own cell; each step's value dies at the next }
+  AssertEquals('0 1 2 1 2 / 3', Cells('''
+    func @F(%0: i64): i64 {
+    entry:
+      %1 = add i64 %0, 1
+      %2 = add i64 %1, 1
+      %3 = add i64 %2, 1
+      %4 = add i64 %3, 1
+      ret i64 %4
+    }
+    '''));
+end;
+
+procedure TMirIrTests.TestRegisterReadInAnotherBlockKeepsItsCell;
+begin
+  { %1 is read in 'next': it cannot share.  %2 and %3 are local to their
+    blocks and take the same pool cell. }
+  AssertEquals('0 1 2 2 / 3', Cells('''
+    func @F(%0: i64): i64 {
+    entry:
+      %1 = add i64 %0, 1
+      %2 = add i64 %0, 2
+      call void @Use(i64 %2)
+      br next
+    next:
+      %3 = add i64 %1, 3
+      ret i64 %3
+    }
+    '''));
+end;
+
+procedure TMirIrTests.TestRegisterAssignedTwiceKeepsItsCell;
+begin
+  AssertEquals('0 1 2 / 3', Cells('''
+    func @F(%0: i64): i64 {
+    entry:
+      %1 = copy i64 0
+      %2 = add i64 %1, %0
+      %1 = add i64 %2, 1
+      ret i64 %1
+    }
+    '''));
+end;
+
+procedure TMirIrTests.TestResultNeverSharesACellWithItsOperands;
+begin
+  { %1 and %2 are both read for the last time by the instruction that
+    defines %3: %3 takes a third cell, and only then are theirs free }
+  AssertEquals('0 1 2 3 2 / 4', Cells('''
+    func @F(%0: i64): i64 {
+    entry:
+      %1 = add i64 %0, 1
+      %2 = add i64 %0, 2
+      %3 = add i64 %1, %2
+      %4 = add i64 %3, %3
+      ret i64 %4
+    }
+    '''));
 end;
 
 procedure TMirIrTests.TestLineMarkerRoundTrips;
