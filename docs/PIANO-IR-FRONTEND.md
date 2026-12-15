@@ -272,6 +272,7 @@ Stato in `~/IdeaProjects/blaise-mir` al commit `6d64f54`: 64 test di unità verd
 | Variabili globali: lettura, scrittura, `Inc`/`Dec`, per riferimento, campi (sezione 14) | 2501 su 3193 (78%) |
 | `Free` su campi di altri oggetti e parametri `var`, risultato di chiamata in un campo non trattenuto, metodi su parametri `var`, `SizeOf`, routine di percorso e file | 2586 su 3193 (81%) |
 | Array che sono campi: elementi letti e scritti con i controlli sui limiti, `Length`/`High`/`Low`, `SetLength` (sezione 15) | 2639 su 3193 (83%) |
+| Puntatori: `PChar`, aritmetica, `P^` letto e scritto, cast tra puntatori, `Inc`/`Dec`, `OrdAt` | 2688 su 3193 (84%) |
 
 Il denominatore è passato da 890 a 3193 quando i metodi delle classi sono diventati candidati. A ogni incremento il compilatore di upstream costruito con `--mir` ricompila se stesso in modo identico, byte per byte, al compilatore costruito da upstream.
 

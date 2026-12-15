@@ -39,6 +39,9 @@ unit mir.lower;
       the runtime's path and file routines over one string;
     * arrays that are fields, dynamic or static: elements read and written
       with upstream's range checks, Length, High and Low, SetLength;
+    * pointers: arithmetic in bytes (the semantic pass scales a typed
+      pointer's step), P^ read and written for a plain pointed type, casts
+      between pointer types, Inc and Dec, OrdAt;
     * module-level variables whose label is certain: read, written, stepped
       with Inc and Dec, passed by reference, and their fields;
     * constructor calls, Free on a local or a field of Self, raise;
@@ -280,7 +283,7 @@ begin
       Result := vkInt;
     tyBoolean:
       Result := vkBool;
-    tyPointer, tyNil, tyClass, tyString:
+    tyPointer, tyPChar, tyNil, tyClass, tyString:
       Result := vkPtr;
   end;
 end;
@@ -1373,6 +1376,20 @@ begin
   R := LowerExpr(AExpr.Right);
   if (L.Typ = mtI8) and (R.Typ = mtI8) and (AExpr.Op = boXor) then
     Exit(B.R(B.Binary(moXor, mtI8, L, R), mtI8));
+  if (L.Typ = mtPtr) and (R.Typ = mtI64) and ((AExpr.Op = boAdd) or (AExpr.Op = boSub)) and
+     (AExpr.ResolvedType <> nil) and (AExpr.ResolvedType.Kind in [tyPointer, tyPChar]) and
+     (AExpr.Left.ResolvedType <> nil) and (AExpr.Left.ResolvedType.Kind in [tyPointer, tyPChar]) then
+  begin
+    { a pointer moved by a count of bytes: the semantic pass has already
+      scaled the step of a typed pointer }
+    if R.IsReg then
+      R := B.R(B.Convert(moBitcast, mtPtr, R), mtPtr)
+    else
+      R := B.Imm(R.Value, mtPtr);
+    if AExpr.Op = boAdd then
+      Exit(B.R(B.Binary(moAdd, mtPtr, L, R), mtPtr));
+    Exit(B.R(B.Binary(moSub, mtPtr, L, R), mtPtr));
+  end;
   if (L.Typ <> mtI64) or (R.Typ <> mtI64) or (KindOf(AExpr.ResolvedType) <> vkInt) then
     Unsupported('arithmetic on a non-integer');
   Narrow32 := Is32BitType(AExpr.ResolvedType);
@@ -1733,6 +1750,16 @@ begin
     AFresh := True;
     Exit;
   end;
+  if (not ACall.IsTypeCast) and (ACall.Args.Count = 2) and (Name = 'ordat') and
+     (ArgType <> nil) and (ArgType.Kind = tyString) then
+  begin
+    { the byte at an index, or what the runtime answers outside the string }
+    Arg := StringOperand(TASTExpr(ACall.Args.Items[0]));
+    Arg2 := LowerInt(TASTExpr(ACall.Args.Items[1]), 'OrdAt');
+    Result := B.R(B.Call('_OrdAt', mtI64, [Arg, Arg2]), mtI64);
+    DropTemps(Mark);
+    Exit;
+  end;
   if IsIndexCheck(ACall) and (ACall.Args.Count = 3) and
      (ACall.Args.Items[1] is TIntLiteral) and (ACall.Args.Items[2] is TIntLiteral) then
   begin
@@ -1871,8 +1898,8 @@ begin
   begin
     { a cast between integer types re-extends the value from the target }
     if (ArgType <> nil) and (ACall.ResolvedType <> nil) and
-       (ArgType.Kind in [tyClass, tyPointer, tyNil]) and
-       (ACall.ResolvedType.Kind in [tyClass, tyPointer]) then
+       (ArgType.Kind in [tyClass, tyPointer, tyPChar, tyNil]) and
+       (ACall.ResolvedType.Kind in [tyClass, tyPointer, tyPChar]) then
     begin
       { between class references and pointers the value is the same }
       Result := LowerExpr(TASTExpr(ACall.Args.Items[0]));
@@ -1893,8 +1920,12 @@ begin
     Result := B.R(B.Call('_StringLength', mtI64, [Arg]), mtI64);
     DropTemps(Mark);
   end
+  else if SameText(ACall.Name, 'PChar') and (ArgType <> nil) and
+          (ArgType.Kind in [tyPointer, tyPChar, tyNil]) then
+    { of a pointer, the same address }
+    Result := LowerExpr(TASTExpr(ACall.Args.Items[0]))
   else if SameText(ACall.Name, 'Pointer') and (ArgType <> nil) and
-          (ArgType.Kind in [tyClass, tyPointer, tyNil]) then
+          (ArgType.Kind in [tyClass, tyPointer, tyPChar, tyNil, tyString]) then
   begin
     Result := LowerExpr(TASTExpr(ACall.Args.Items[0]));
     if FOwned then
@@ -2067,6 +2098,19 @@ begin
     Result := LowerIn(TBinaryExpr(AExpr))
   else if AExpr is TStringSubscriptExpr then
     Result := LowerSubscript(TStringSubscriptExpr(AExpr))
+  else if AExpr is TDerefExpr then
+  begin
+    { P^: what a typed pointer points at, read at its type's width.  Nothing
+      counted is read this way. }
+    if (TDerefExpr(AExpr).Expr.ResolvedType = nil) or
+       (TDerefExpr(AExpr).Expr.ResolvedType.Kind <> tyPointer) or (AExpr.ResolvedType = nil) or
+       IsManaged(AExpr.ResolvedType) then
+      Unsupported('dereference of something that is not a pointer to a plain value');
+    Inner := LowerExpr(TDerefExpr(AExpr).Expr);
+    if FOwned or (Inner.Typ <> mtPtr) then
+      Unsupported('dereference of a call''s result');
+    Result := LoadAt(Inner, AExpr.ResolvedType, 'dereference');
+  end
   else if AExpr is TBinaryExpr then
     Result := LowerBinary(TBinaryExpr(AExpr))
   else if AExpr is TNotExpr then
@@ -2454,6 +2498,37 @@ begin
     StoreAt(Dup(Addr), PlaceType, B.R(B.Binary(Op, mtI64, Old, Step), mtI64), False,
       False, 'Inc or Dec');
     Exit;
+  end;
+  if (ACall.Args.Count >= 1) and (ACall.Args.Count <= 2) and
+     (TASTExpr(ACall.Args.Items[0]) is TIdentExpr) and
+     (not TIdentExpr(ACall.Args.Items[0]).IsGlobal) and
+     (not TIdentExpr(ACall.Args.Items[0]).IsImplicitSelf) then
+  begin
+    V := FindVar(TIdentExpr(ACall.Args.Items[0]).Name);
+    if (V <> nil) and (V.Desc <> nil) and (V.Desc.Kind in [tyPointer, tyPChar]) then
+    begin
+      { a pointer stepped by bytes: a typed pointer's step arrives scaled.
+        With no step given it is one byte, which is right only for a pointer
+        to bytes or to nothing in particular. }
+      if ACall.Args.Count = 2 then
+        Step := LowerInt(TASTExpr(ACall.Args.Items[1]), 'step')
+      else
+      begin
+        if ACall.IsPointerStepScaled or ((V.Desc.Kind = tyPointer) and
+           (TPointerTypeDesc(V.Desc).BaseType <> nil) and
+           (TPointerTypeDesc(V.Desc).BaseType.ByteSize() <> 1)) then
+          Unsupported('Inc or Dec of a typed pointer with no step');
+        Step := B.Imm(1, mtI64);
+      end;
+      if Step.IsReg then
+        Step := B.R(B.Convert(moBitcast, mtPtr, Step), mtPtr)
+      else
+        Step := B.Imm(Step.Value, mtPtr);
+      Old := ReadVar(V);
+      if AIsInc then Op := moAdd else Op := moSub;
+      WriteVar(V, B.R(B.Binary(Op, mtPtr, Old, Step), mtPtr), False, 'Inc or Dec');
+      Exit;
+    end;
   end;
   if (ACall.Args.Count < 1) or (ACall.Args.Count > 2) or
      (not (TASTExpr(ACall.Args.Items[0]) is TIdentExpr)) or ACall.IsPointerStepScaled then
@@ -2892,7 +2967,7 @@ end;
 procedure TLowering.LowerStmt(AStmt: TASTStmt);
 var
   ThenL, ElseL, Join, Head, Body, Done: string;
-  Cond: TMirOperand;
+  Cond, Addr: TMirOperand;
   Call: TProcCall;
   MS: TMethodCallStmt;
   Base: TFieldInfo;
@@ -3051,6 +3126,21 @@ begin
   end
   else if AStmt is TStaticSubscriptAssign then
     StoreElement(nil, TStaticSubscriptAssign(AStmt))
+  else if AStmt is TPointerWriteStmt then
+  begin
+    { P^ := V: the value, then the pointer, stored at the pointed type's
+      width.  Nothing counted and no whole record is written this way. }
+    if (TPointerWriteStmt(AStmt).BaseTy = nil) or IsManaged(TPointerWriteStmt(AStmt).BaseTy) or
+       (TPointerWriteStmt(AStmt).BaseTy.Kind = tyRecord) then
+      Unsupported('write through a pointer to something that is not a plain value');
+    Cond := LowerExpr(TPointerWriteStmt(AStmt).ValExpr);
+    if FOwned then
+      Unsupported('write of a call''s result through a pointer');
+    Addr := LowerExpr(TPointerWriteStmt(AStmt).PtrExpr);
+    if FOwned or (Addr.Typ <> mtPtr) then
+      Unsupported('write through something that is not a pointer');
+    StoreAt(Addr, TPointerWriteStmt(AStmt).BaseTy, Cond, False, False, 'write through a pointer');
+  end
   else if AStmt is TRaiseStmt then
     LowerRaise(TRaiseStmt(AStmt))
   else if AStmt is TTryFinallyStmt then
