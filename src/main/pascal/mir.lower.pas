@@ -61,7 +61,7 @@ unit mir.lower;
 interface
 
 uses
-  Classes, SysUtils, contnrs, uAST, uSymbolTable, blaise.codegen,
+  Classes, SysUtils, contnrs, uAST, uSymbolTable, blaise.codegen, blaise.codegen.arcshapes,
   mir.types, mir.instr, mir.build;
 
 type
@@ -111,6 +111,8 @@ type
   TLowering = class
   private
     FDecl: TMethodDecl;
+    FAppendReach: TStringList;    { locals something besides their slot can
+                                    reach, by upstream's rule }
     FFunc: TMirFunction;
     B: TMirBuilder;
     FVarNames: TStringList;       { lower-case; index parallels FVars }
@@ -346,6 +348,9 @@ end;
 constructor TLowering.Create(ADecl: TMethodDecl);
 begin
   FDecl := ADecl;
+  FAppendReach := TStringList.Create();
+  FAppendReach.CaseSensitive := False;
+  CollectReachableLocals(ADecl, FAppendReach);
   FVarNames := TStringList.Create();
   FVars := TObjectList.Create(True);
   FBreakTo := TStringList.Create();
@@ -364,6 +369,7 @@ end;
 destructor TLowering.Destroy;
 begin
   FNoArgs.Free();
+  FAppendReach.Free();
   FHandlerVars.Free();
   FTryPool.Free();
   FTries.Free();
@@ -1867,6 +1873,8 @@ var
   Value: TMirOperand;
   Field: TFieldInfo;
   Owned: Boolean;
+  Tail: TASTExpr;
+  Mark: Int;
 begin
   if AStmt.SetterCall <> nil then
   begin
@@ -1892,6 +1900,19 @@ begin
     Unsupported('assignment to ' + AStmt.Name + ', which is not a local');
   if AStmt.IsUnretainedLhs then
     Unsupported('assignment to an unretained variable');
+  Tail := InPlaceAppendTail(AStmt, FAppendReach);
+  if (Tail <> nil) and (V.Slot <> '') and (not V.ByRef) and (V.Desc <> nil) and
+     (V.Desc.Kind = tyString) and (Copy(V.Slot, 0, 2) <> 'p.') then
+  begin
+    { S := S + X on a string only its slot reaches: the runtime grows S in
+      place when the slot holds the only reference, as upstream has it do.
+      Concatenating instead copies the whole string at every step. }
+    Mark := FHeld.Count;
+    Value := StringOperand(Tail);
+    B.Call('_StringAppend', mtVoid, [B.R(B.SlotAddr(V.Slot), mtPtr), Value]);
+    DropTemps(Mark);
+    Exit;
+  end;
   Value := LowerExpr(AStmt.Expr);
   WriteVar(V, Value, FOwned, 'assignment');
 end;
