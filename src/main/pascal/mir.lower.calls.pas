@@ -23,6 +23,10 @@ type
     function LowerIndirectCall(AProc: TObject; const AName: string; AGlobal: Boolean;
       AArgs: TObjectList): TMirOperand;
     function MethodPtrArgument(AExpr: TASTExpr; const AName: string): TMirOperand;
+    function IntfVar(AExpr: TASTExpr; const AName, AWhat: string): TLocal;
+    function LowerIntfCall(const AObjName: string; AObjExpr: TASTExpr; AIsGlobal: Boolean;
+      AIntf: TTypeDesc; const AMethod: string; AArgs: TObjectList;
+      ARet: TTypeDesc): TMirOperand;
     function AddressArgument(AExpr: TASTExpr; AParam: TMethodParam; const AName: string): TMirOperand;
     function LowerCall(ADecl: TMethodDecl; AArgs: TObjectList; const AName: string;
       ASelf: TMirOperand = nil; AVirtual: Boolean = False): TMirOperand;
@@ -192,6 +196,104 @@ begin
     if Ret <> mtVoid then
       Result := Narrow(B.R(Reg, Ret), PT.ReturnType);
     FCallOwned := IsManaged(PT.ReturnType);
+  finally
+    Ops.Free();
+  end;
+end;
+
+{ The variable of this routine that holds an interface value in the frame:
+  a local, or a parameter taken by value.  Such a variable keeps the object
+  alive by itself, which is why a call through it needs no reference of its
+  own (upstream's RecvNameIsHeld). }
+function TLowerCalls.IntfVar(AExpr: TASTExpr; const AName, AWhat: string): TLocal;
+var
+  N: string;
+begin
+  N := AName;
+  if AExpr <> nil then
+  begin
+    if not ((AExpr is TIdentExpr) and (not TIdentExpr(AExpr).IsGlobal) and
+            (not TIdentExpr(AExpr).IsImplicitSelf)) then
+      Unsupported(AWhat + ' that is not a variable of this routine');
+    N := TIdentExpr(AExpr).Name;
+  end;
+  Result := FindVar(N);
+  if (Result = nil) or (not IsIntf(Result.Desc)) or (Result.Fields = '') or
+     not Result.ByRef then
+    Unsupported(AWhat + ' that is not a variable of this routine');
+end;
+
+{ Recv.Method(Args) where Recv is an interface: the routine's address is
+  read from the table the value carries, at the method's place in the
+  interface, and the object goes as the receiver.  The arguments are
+  evaluated first and the two words read after them, as upstream has it.
+  nil for a procedure. }
+function TLowerCalls.LowerIntfCall(const AObjName: string; AObjExpr: TASTExpr;
+  AIsGlobal: Boolean; AIntf: TTypeDesc; const AMethod: string; AArgs: TObjectList;
+  ARet: TTypeDesc): TMirOperand;
+var
+  Intf: TInterfaceTypeDesc;
+  Params, Ops: TObjectList;
+  P: TIntfParamInfo;
+  V: TLocal;
+  I, Idx, Mark, N, Obj, Tab, Fn, Reg: Int;
+  Op: TMirOperand;
+  Ret: TMirType;
+begin
+  Result := nil;
+  if FRecDestReg >= 0 then
+    Unsupported('record assigned from a call through an interface');
+  if AIsGlobal or not (AIntf is TInterfaceTypeDesc) then
+    Unsupported('interface call ' + AMethod + ' on something that is not a variable of this routine');
+  Intf := TInterfaceTypeDesc(AIntf);
+  V := IntfVar(AObjExpr, AObjName, 'interface call ' + AMethod + ' on something');
+  Idx := Intf.MethodIndex(AMethod);
+  if Idx < 0 then
+    Unsupported('interface call to unknown method ' + AMethod);
+  Params := Intf.MethodParams(Idx);
+  N := 0;
+  if AArgs <> nil then
+    N := AArgs.Count;
+  if ((Params = nil) and (N > 0)) or ((Params <> nil) and (Params.Count <> N)) then
+    Unsupported('interface call ' + AMethod + ' whose parameters are not known');
+  if N > 5 then
+    Unsupported('interface call ' + AMethod + ' with arguments on the stack');
+  Ret := mtVoid;
+  if ARet <> nil then
+  begin
+    if (KindOf(ARet) = vkNone) or (KindOf(ARet) = vkFloat) then
+      Unsupported('interface call ' + AMethod + ' with a result of type ' + ARet.Name);
+    Ret := OwnedType(ARet, 'result');
+  end;
+  Ops := TObjectList.Create(False);
+  Mark := FHeld.Count;
+  try
+    for I := 0 to N - 1 do
+    begin
+      P := TIntfParamInfo(Params.Items[I]);
+      if P.IsVar or P.IsOpenArray or (P.TypeDesc = nil) or (KindOf(P.TypeDesc) = vkNone) or
+         (KindOf(P.TypeDesc) = vkFloat) then
+        Unsupported('argument of a kind not covered in the interface call ' + AMethod);
+      Op := LowerExpr(TASTExpr(AArgs.Items[I]));
+      if Op.Typ <> ValueType(P.TypeDesc, 'argument') then
+        Unsupported('argument conversion in the interface call ' + AMethod);
+      if FOwned then
+        HoldTemp(Op, TASTExpr(AArgs.Items[I]).ResolvedType);
+      Ops.Add(Op);
+    end;
+    Obj := B.Load(mtPtr, B.R(V.Reg, mtPtr));
+    Tab := B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(V.Reg, mtPtr), B.Imm(8, mtPtr)), mtPtr));
+    if Idx = 0 then
+      Fn := B.Load(mtPtr, B.R(Tab, mtPtr))
+    else
+      Fn := B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(Tab, mtPtr), B.Imm(Idx * 8, mtPtr)), mtPtr));
+    Ops.Insert(0, B.R(Obj, mtPtr));
+    Reg := B.CallIndList(B.R(Fn, mtPtr), Ret, Ops);
+    DropTemps(Mark);
+    if Ret <> mtVoid then
+      Result := Narrow(B.R(Reg, Ret), ARet);
+    FCallOwned := IsManaged(ARet);
+    FCallFresh := False;
   finally
     Ops.Free();
   end;
@@ -374,15 +476,18 @@ var
   I, Reg, Mark, VT, Fn: Int;
   Op: TMirOperand;
   Want, Ret: TMirType;
-  RecRet, RecSret: Boolean;
-  Dest: Int;
+  RecRet, RecSret, IntfRet: Boolean;
+  Dest, IDest: Int;
   Slot: string;
+  IV: TLocal;
 begin
   Result := nil;
   { taken before anything else is lowered: an argument's own call must not
     find it }
   Dest := FRecDestReg;
   FRecDestReg := -1;
+  IDest := FIntfDestReg;
+  FIntfDestReg := -1;
   if ADecl = nil then
     Unsupported('call to built-in or unresolved routine ' + AName);
   CheckSignature(ADecl, True);
@@ -417,6 +522,17 @@ begin
   end
   else if Dest >= 0 then
     Unsupported('record assigned from a call that does not return one');
+  IntfRet := IsIntf(ADecl.ResolvedReturnType);
+  if IntfRet <> (IDest >= 0) then
+    Unsupported('interface result of ' + AName + ' that is not assigned to a variable');
+  if IntfRet then
+  begin
+    { the two words the callee writes, cleared before the arguments are
+      evaluated, as upstream has it }
+    B.Store(mtPtr, B.Imm(0, mtPtr), B.R(IDest, mtPtr));
+    B.Store(mtPtr, B.Imm(0, mtPtr),
+      B.R(B.Binary(moAdd, mtPtr, B.R(IDest, mtPtr), B.Imm(8, mtPtr)), mtPtr));
+  end;
   Ops := TObjectList.Create(False);
   Mark := FHeld.Count;
   try
@@ -425,6 +541,8 @@ begin
         Ops.Add(CaptureAddress(ADecl.CapturedVars.Strings[I], AName));
     if RecSret then
       Ops.Add(B.R(Dest, mtPtr));
+    if IntfRet then
+      Ops.Add(B.R(IDest, mtPtr));
     if ASelf <> nil then
       Ops.Add(ASelf);
     for I := 0 to AArgs.Count - 1 do
@@ -441,6 +559,20 @@ begin
         Ops.Add(MethodPtrArgument(TASTExpr(AArgs.Items[I]), AName));
         Continue;
       end;
+      if IsIntf(TMethodParam(ADecl.Params.Items[I]).ResolvedType) then
+      begin
+        { the two words of a variable of this routine, lent for the call:
+          the callee takes its own reference }
+        if not IsIntf(TASTExpr(AArgs.Items[I]).ResolvedType) then
+          Unsupported('argument to ' + AName + ' converted to an interface');
+        if Ops.Count > 4 then
+          Unsupported('interface argument to ' + AName + ' that may be passed on the stack');
+        IV := IntfVar(TASTExpr(AArgs.Items[I]), '', 'interface argument to ' + AName);
+        Ops.Add(B.R(B.Load(mtPtr, B.R(IV.Reg, mtPtr)), mtPtr));
+        Ops.Add(B.R(B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(IV.Reg, mtPtr),
+          B.Imm(8, mtPtr)), mtPtr)), mtPtr));
+        Continue;
+      end;
       Op := LowerValueOf(TASTExpr(AArgs.Items[I]), TMethodParam(ADecl.Params.Items[I]).ResolvedType);
       Want := ValueType(TMethodParam(ADecl.Params.Items[I]).ResolvedType, 'argument');
       if Op.Typ <> Want then
@@ -452,7 +584,7 @@ begin
     Ret := mtVoid;
     if RecRet and not RecSret then
       Ret := mtI64
-    else if (ADecl.ResolvedReturnType <> nil) and not RecRet then
+    else if (ADecl.ResolvedReturnType <> nil) and (not RecRet) and not IntfRet then
       Ret := OwnedType(ADecl.ResolvedReturnType, 'result');
     if AVirtual then
     begin
@@ -466,7 +598,10 @@ begin
     if RecRet and not RecSret then
       B.Store(mtI64, B.R(Reg, mtI64), B.R(Dest, mtPtr));
     DropTemps(Mark);
-    if RecRet then
+    if IntfRet then
+      { the address of the two words, for the assignment that asked }
+      Result := B.R(IDest, mtPtr)
+    else if RecRet then
       { a record's value is its address }
       Result := B.R(Dest, mtPtr)
     else if Ret <> mtVoid then

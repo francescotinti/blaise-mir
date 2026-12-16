@@ -114,6 +114,17 @@ begin
     B.Call('_ClassRelease', mtVoid, [Keep]);
 end;
 
+{ Whether AExpr is a call to a routine of the program that returns an
+  interface. }
+function IsIntfCall(AExpr: TASTExpr): Boolean;
+begin
+  Result := False;
+  if (AExpr is TFuncCallExpr) and (TFuncCallExpr(AExpr).ResolvedDecl <> nil) then
+    Result := IsIntf(TMethodDecl(TFuncCallExpr(AExpr).ResolvedDecl).ResolvedReturnType)
+  else if (AExpr is TMethodCallExpr) and (TMethodCallExpr(AExpr).ResolvedMethod <> nil) then
+    Result := IsIntf(TMethodDecl(TMethodCallExpr(AExpr).ResolvedMethod).ResolvedReturnType);
+end;
+
 procedure TLowerStmt.LowerAssignment(AStmt: TAssignment);
 var
   V: TLocal;
@@ -122,6 +133,7 @@ var
   Owned: Boolean;
   Tail: TASTExpr;
   Mark: Int;
+  Sym: string;
 begin
   if AStmt.SetterCall <> nil then
   begin
@@ -192,6 +204,61 @@ begin
     Unsupported('assignment to ' + AStmt.Name + ', which is not a local');
   if AStmt.IsUnretainedLhs then
     Unsupported('assignment to an unretained variable');
+  if IsIntf(V.Desc) then
+  begin
+    { an object given to an interface variable: the first word takes it as
+      a variable of the object's class would, the second the table of the
+      methods that class answers the interface with }
+    if not V.ByRef then
+      Unsupported('assignment to an interface that is not a variable of this routine');
+    if AStmt.Expr is TNilLiteral then
+    begin
+      B.Release(akClass, B.R(B.Load(mtPtr, B.R(V.Reg, mtPtr)), mtPtr));
+      B.Store(mtPtr, B.Imm(0, mtPtr), B.R(V.Reg, mtPtr));
+      B.Store(mtPtr, B.Imm(0, mtPtr),
+        B.R(B.Binary(moAdd, mtPtr, B.R(V.Reg, mtPtr), B.Imm(8, mtPtr)), mtPtr));
+      Exit;
+    end;
+    if IsIntfCall(AStmt.Expr) then
+    begin
+      { the call writes two words of the frame, which it finds clear and
+        fills with a reference of the caller's; the variable gives up what
+        it held and takes them.  The frame does not own them meanwhile: a
+        call that raises leaves them as upstream's does. }
+      if V.Fields = '' then
+        Unsupported('interface result given the result of a call');
+      Sym := 'it.' + IntToStr(B.NewReg());
+      B.AddSlot(Sym, 16, 8);
+      Mark := B.SlotAddr(Sym);
+      FIntfDestReg := Mark;
+      Value := LowerExpr(AStmt.Expr);
+      if (FIntfDestReg >= 0) or (not Value.IsReg) or (Value.Reg <> Mark) then
+      begin
+        FIntfDestReg := -1;
+        Unsupported('interface variable given a call of a kind not covered');
+      end;
+      B.Release(akClass, B.R(B.Load(mtPtr, B.R(V.Reg, mtPtr)), mtPtr));
+      B.Store(mtPtr, B.R(B.Load(mtPtr, B.R(Mark, mtPtr)), mtPtr), B.R(V.Reg, mtPtr));
+      B.Store(mtPtr, B.R(B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(Mark, mtPtr),
+        B.Imm(8, mtPtr)), mtPtr)), mtPtr),
+        B.R(B.Binary(moAdd, mtPtr, B.R(V.Reg, mtPtr), B.Imm(8, mtPtr)), mtPtr));
+      Exit;
+    end;
+    if (AStmt.Expr.ResolvedType = nil) or (AStmt.Expr.ResolvedType.Kind <> tyClass) then
+      Unsupported('interface variable given something that is not an object');
+    Sym := '';
+    if FEnv <> nil then
+      Sym := FEnv.ItabHook(FFunc.Name);
+    if Sym = '' then
+      Unsupported('interface variable whose table of methods is not certain');
+    Value := LowerExpr(AStmt.Expr);
+    Owned := FOwned;
+    StoreAt(B.R(V.Reg, mtPtr), AStmt.Expr.ResolvedType, Value, Owned, False,
+      'assignment to an interface variable');
+    B.Store(mtPtr, B.R(B.SymAddr(Sym), mtPtr),
+      B.R(B.Binary(moAdd, mtPtr, B.R(V.Reg, mtPtr), B.Imm(8, mtPtr)), mtPtr));
+    Exit;
+  end;
   Tail := InPlaceAppendTail(AStmt, FAppendReach);
   if (Tail <> nil) and (V.Slot <> '') and (not V.ByRef) and (V.Desc <> nil) and
      (V.Desc.Kind = tyString) and (Copy(V.Slot, 0, 2) <> 'p.') then
@@ -1328,7 +1395,17 @@ begin
     if (MS.LoweredCall <> nil) or MS.IsBuiltinToString or MS.IsMetaclassDispatch or
        MS.IsProcFieldCall then
       Unsupported('method call ' + MS.Name + ' of a kind not covered');
-    if MS.IsStaticCall then
+    if (MS.ResolvedClassType <> nil) and (MS.ResolvedClassType.Kind = tyInterface) then
+    begin
+      if MS.IsImplicitSelf then
+        Unsupported('interface call on a field');
+      Cond := LowerIntfCall(MS.ObjectName, MS.ObjExpr, MS.IsGlobal or MS.IsVarParam,
+        MS.ResolvedClassType, MS.Name, MS.Args, MS.ResolvedReturnTypeDesc);
+      { the reference a function returns is dropped }
+      if (Cond <> nil) and IsManaged(MS.ResolvedReturnTypeDesc) then
+        B.Release(ArcKindOf(MS.ResolvedReturnTypeDesc), Cond);
+    end
+    else if MS.IsStaticCall then
     begin
       if (MS.ResolvedMethod = nil) or (not TMethodDecl(MS.ResolvedMethod).IsStatic) then
         Unsupported('class-level member');

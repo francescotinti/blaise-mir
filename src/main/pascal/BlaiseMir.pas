@@ -157,6 +157,7 @@ type
     function HasSymbol(const AName: string): Boolean; override;
     function GlobalLabel(const AName: string): string; override;
     function ElemHook(const ARoutine: string): string; override;
+    function ItabHook(const ARoutine: string): string; override;
     function ThreadLabel(const AName: string): string; override;
   private
     function LabelOf(const AName: string; AThread: Boolean): string;
@@ -232,6 +233,13 @@ end;
 function TAsmEnv.ElemHook(const ARoutine: string): string;
 begin
   Result := Module.OnlySymbolIn(ARoutine, '__DynElems_');
+end;
+
+{ The table's name joins the class's and the interface's as upstream's
+  backend spells them: read from the body it made, not spelled again. }
+function TAsmEnv.ItabHook(const ARoutine: string): string;
+begin
+  Result := Module.OnlySymbolIn(ARoutine, 'itab_');
 end;
 
 function TAsmEnv.HasSymbol(const AName: string): Boolean;

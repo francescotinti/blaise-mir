@@ -72,7 +72,13 @@ begin
      ((AExpr.PropRead = nil) or (AExpr.PropReadDecl = nil) or AExpr.IsCharAccess or
       AExpr.IsArrayAccess or (AExpr.LoweredSubscript <> nil)) then
     Unsupported('indexed member that is not a property with a getter');
-  if AExpr.IsInterfaceCall then Unsupported('interface call');
+  if AExpr.IsInterfaceCall then
+  begin
+    if AExpr.PropIndexExpr <> nil then
+      Unsupported('indexed interface property');
+    Exit(LowerIntfCall(AExpr.RecordName, AExpr.Base, AExpr.IsGlobal or AExpr.IsVarParam or
+      AExpr.IsImplicitSelf, AExpr.ResolvedClassType, AExpr.FieldName, nil, AExpr.ResolvedType));
+  end;
   if AExpr.IsClassVarRead and (AExpr.ClassVarEmitName <> '') and (AExpr.ResolvedType <> nil) and
      (FEnv <> nil) and FEnv.HasSymbol(AExpr.ClassVarEmitName) then
     { a static variable is a global under the label the semantic pass gave }
@@ -160,9 +166,27 @@ var
   Cond: TMirCond;
   Unsigned: Boolean;
   Mark: Int;
+  IV: TLocal;
 begin
   LT := AExpr.Left.ResolvedType;
   RT := AExpr.Right.ResolvedType;
+  if (AExpr.Op in [boEQ, boNE]) and
+     ((IsIntf(LT) and (AExpr.Right is TNilLiteral)) or
+      (IsIntf(RT) and (AExpr.Left is TNilLiteral))) then
+  begin
+    { an interface variable against nil: its first word, the object }
+    if AExpr.Right is TNilLiteral then
+      IV := IntfVar(AExpr.Left, '', 'interface compared')
+    else
+      IV := IntfVar(AExpr.Right, '', 'interface compared');
+    if AExpr.Op = boEQ then
+      Cond := mcEq
+    else
+      Cond := mcNe;
+    FOwned := False;
+    Exit(B.R(B.Compare(moICmp, Cond, B.R(B.Load(mtPtr, B.R(IV.Reg, mtPtr)), mtPtr),
+      B.Imm(0, mtPtr)), mtI8));
+  end;
   if ((LT <> nil) and LT.IsFloat()) or ((RT <> nil) and RT.IsFloat()) then
   begin
     { as floats, an integer side converted }
@@ -791,7 +815,10 @@ begin
     if (MC.LoweredCall <> nil) or MC.IsBuiltinToString or
        MC.IsBuiltinInheritsFrom or MC.IsProcFieldCall then
       Unsupported('method call ' + MC.Name + ' of a kind not covered');
-    if MC.IsStaticCall then
+    if (MC.ResolvedClassType <> nil) and (MC.ResolvedClassType.Kind = tyInterface) then
+      Result := LowerIntfCall(MC.ObjectName, MC.ObjExpr, MC.IsGlobal or MC.IsVarParam,
+        MC.ResolvedClassType, MC.Name, MC.Args, MC.ResolvedType)
+    else if MC.IsStaticCall then
     begin
       { TypeName.Method(): a routine with no receiver }
       if (MC.ResolvedMethod = nil) or MC.IsConstructorCall or

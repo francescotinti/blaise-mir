@@ -59,6 +59,7 @@ type
     procedure TestFloatsTravelInTheFloatRegisters;
     procedure TestFloatComparisonIsFalseForANaN;
     procedure TestReleaseOfNilMakesNoCall;
+    procedure TestInterfaceCallGoesThroughItsTable;
   end;
 
 implementation
@@ -1356,6 +1357,51 @@ begin
   AssertTrue('the label comes after the call: ' + T,
     Pos('callq _StringRelease', T) < Pos('.Lmirz4_1:', T));
   L.Free();
+  F.Free();
+end;
+
+procedure TMirLowerTests.TestInterfaceCallGoesThroughItsTable;
+var
+  A: TAnalysed;
+  F: TMirFunction;
+  T: string;
+begin
+  A := TAnalysed.Create('''
+    program P;
+    type
+      IShape = interface
+        function Area(): Int64;
+        procedure Grow(N: Int64);
+      end;
+    procedure GrowBy(S: IShape; N: Int64);
+    begin
+      S.Grow(N);
+    end;
+    function None(): IShape;
+    begin
+      Result := nil;
+    end;
+    begin
+    end.
+    ''');
+  F := LowerRoutine(A.Routine('GrowBy'));
+  T := MirFunctionText(F);
+  { the two words arrive in two registers and are kept in the frame, with a
+    reference to the object until the routine leaves }
+  AssertContains('func @GrowBy(%0: ptr, %1: ptr, %2: i64): void', T);
+  AssertContains('slot $i.s 16 8 fields class 0', T);
+  AssertContains('retain class %0', T);
+  { Grow is the interface's second method: the second entry of the table }
+  AssertContains('add ptr %7, 8', T);
+  AssertContains('calli void %9(ptr %5, i64 %2)', T);
+  F.Free();
+  F := LowerRoutine(A.Routine('None'));
+  T := MirFunctionText(F);
+  { the result is two words of the caller's, reached through a pointer
+    that comes first; nil gives up the object they held }
+  AssertContains('func @None(%0: ptr): void', T);
+  AssertContains('release class', T);
+  AssertContains('store ptr 0, %0', T);
   F.Free();
 end;
 

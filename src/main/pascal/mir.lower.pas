@@ -102,7 +102,7 @@ var
   P: TMethodParam;
   D: TVarDecl;
   Ret, T: TMirType;
-  RecRet, RecSret: Boolean;
+  RecRet, RecSret, IntfRet: Boolean;
   SretReg: Int;
   Body: TBlock;
   V: TLocal;
@@ -119,6 +119,7 @@ begin
   Ret := mtVoid;
   RecRet := False;
   RecSret := False;
+  IntfRet := False;
   SretReg := -1;
   if (FDecl.ResolvedReturnType <> nil) and (FDecl.ResolvedReturnType.Kind = tyRecord) then
   begin
@@ -127,6 +128,8 @@ begin
     if not RecSret then
       Ret := mtI64;
   end
+  else if IsIntf(FDecl.ResolvedReturnType) then
+    IntfRet := True
   else if FDecl.ResolvedReturnType <> nil then
     Ret := OwnedType(FDecl.ResolvedReturnType, 'result');
   FRecLive.Clear();
@@ -135,7 +138,7 @@ begin
   try
     B := TMirBuilder.Create(FFunc);
     { the caller's buffer for a record result comes first of all }
-    if RecSret then
+    if RecSret or IntfRet then
       SretReg := B.AddParam(mtPtr);
     { a static method has no receiver }
     if (FDecl.OwnerTypeName <> '') and (not FDecl.IsStatic) then
@@ -148,12 +151,18 @@ begin
       else if IsMethodPtr(P.ResolvedType) then
         { the address of the caller's two words }
         AddVar(P.ParamName, B.AddParam(mtPtr), P.ResolvedType, False)
+      else if IsIntf(P.ResolvedType) then
+      begin
+        { the object, and then the table of its methods }
+        V := AddVar(P.ParamName, B.AddParam(mtPtr), P.ResolvedType, False);
+        V.Itab := B.AddParam(mtPtr);
+      end
       else
         AddVar(P.ParamName, B.AddParam(ValueType(P.ResolvedType, 'parameter')),
           P.ResolvedType, False);
     end;
     Params := FVars.Count;
-    if (Ret <> mtVoid) or RecRet then
+    if (Ret <> mtVoid) or RecRet or IntfRet then
       AddVar('Result', -1, FDecl.ResolvedReturnType, False);
     for I := 0 to Body.Decls.Count - 1 do
     begin
@@ -161,7 +170,7 @@ begin
       if D.IsGlobal or D.IsThreadVar or D.IsBlockScoped or (D.InitConst <> nil) or
          D.IsWeak or D.IsUnretained then
         Unsupported('local declaration that is not a plain variable');
-      if not IsPlainStaticArray(D.ResolvedType) then
+      if (not IsPlainStaticArray(D.ResolvedType)) and not IsIntf(D.ResolvedType) then
         OwnedType(D.ResolvedType, 'local');
       for J := 0 to D.Names.Count - 1 do
         AddVar(D.Names.Strings[J], -1, D.ResolvedType, False);
@@ -197,6 +206,21 @@ begin
     for I := 0 to Params - 1 do
     begin
       V := TLocal(FVars.Items[I]);
+      if IsIntf(V.Desc) then
+      begin
+        { the routine keeps the two words in a block of its own, and a
+          reference to the object until it leaves, as upstream's does }
+        V.Fields := MirArcKindName(akClass) + ' 0';
+        B.AddRecordSlot('i.' + FVarNames.Strings[I], 16, V.Fields);
+        J := B.SlotAddr('i.' + FVarNames.Strings[I]);
+        B.Store(mtPtr, B.R(V.Reg, mtPtr), B.R(J, mtPtr));
+        B.Store(mtPtr, B.R(V.Itab, mtPtr),
+          B.R(B.Binary(moAdd, mtPtr, B.R(J, mtPtr), B.Imm(8, mtPtr)), mtPtr));
+        B.Retain(akClass, B.R(V.Reg, mtPtr));
+        V.Reg := J;
+        V.ByRef := True;
+        Continue;
+      end;
       if (V.Desc <> nil) and (V.Desc.Kind = tyRecord) and (not V.ByRef) and
          not IsPlainRecord(V.Desc) then
       begin
@@ -281,6 +305,27 @@ begin
           V.Reg := B.SlotAddr('r.result');
           B.Store(mtI64, B.Imm(0, mtI64), B.R(V.Reg, mtPtr));
         end;
+        Continue;
+      end;
+      if IntfRet and (FVarNames.Strings[I] = 'result') then
+      begin
+        { the caller's two words, which the caller cleared and which this
+          routine does not own }
+        V.ByRef := True;
+        V.Reg := SretReg;
+        Continue;
+      end;
+      if IsIntf(V.Desc) then
+      begin
+        { two words of the frame, nil when the routine starts; the frame
+          owns the reference to the object they come to hold }
+        V.Fields := MirArcKindName(akClass) + ' 0';
+        B.AddRecordSlot('i.' + FVarNames.Strings[I], 16, V.Fields);
+        V.Reg := B.SlotAddr('i.' + FVarNames.Strings[I]);
+        V.ByRef := True;
+        B.Store(mtPtr, B.Imm(0, mtPtr), B.R(V.Reg, mtPtr));
+        B.Store(mtPtr, B.Imm(0, mtPtr),
+          B.R(B.Binary(moAdd, mtPtr, B.R(V.Reg, mtPtr), B.Imm(8, mtPtr)), mtPtr));
         Continue;
       end;
       if (V.Desc <> nil) and (V.Desc.Kind = tyRecord) and not IsPlainRecord(V.Desc) then
