@@ -884,3 +884,11 @@ Programma di prova: `builtins4.pas` (stessa uscita e stessi blocchi allocati e l
 Gli array aperti toccano una quarantina di punti del backend di upstream (passaggio, `High`, iterazione, inoltro): per 5 routine è il gruppo con il rapporto peggiore fra lavoro e risultato.
 
 Verifiche: `unit.sh` 89 test; `check.sh --self` (45 programmi, auto-ricompilazione identica, stessi blocchi allocati e liberati); `suite.sh` (1210 e 6369 test, stesso resoconto); `workloads.sh` (33 esecuzioni identiche).
+
+## 40. Stato della tappa 5 dopo le sezioni 38 e 39 (16 dicembre 2026)
+
+I due criteri d'uscita sono soddisfatti: Fibonacci sotto FPC `-O2` (§32) e meno chiamate a `_StringRelease` (−27%, §38).
+
+Restano come miglioramenti facoltativi, non come criteri: SSA, linear scan vero, cancellazione delle coppie retain/release (misurata al §38: non rende senza un'analisi fra blocchi) ed eliminazione dei controlli sui limiti. Di questi ultimi l'IR dell'intero compilatore ne contiene 834 (chiamate a `_Raise_RangeError`), ognuno fatto di due confronti e due salti; per toglierne uno bisogna dimostrare che l'indice sta sotto la lunghezza, cioè legare il limite del ciclo alla lunghezza letta: senza SSA è un'analisi delicata, e non è stata iniziata.
+
+Le tappe che restano hanno ciascuna un ostacolo esterno: la 4 (arm64) richiede un emulatore su questa macchina, la 6 (emissione binaria diretta) un'API dell'assembler che upstream non espone.
