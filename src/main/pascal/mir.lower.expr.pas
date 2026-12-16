@@ -638,10 +638,18 @@ begin
        (TIsExpr(AExpr).ResolvedTargetType.Kind <> tyClass) then
       Unsupported('is with a target that is not a class');
     Inner := LowerExpr(TIsExpr(AExpr).Obj);
-    if FOwned or (Inner.Typ <> mtPtr) then
+    Owned := FOwned;
+    if (Inner.Typ <> mtPtr) or (Owned and not Inner.IsReg) or
+       (Owned <> ((TIsExpr(AExpr).Obj.ResolvedType <> nil) and
+         (TIsExpr(AExpr).Obj.ResolvedType.Kind = tyClass) and
+         ArcExprOwnsRef(TIsExpr(AExpr).Obj))) then
       Unsupported('is on a call''s result');
     Result := B.R(B.Call('_IsInstance', mtI8,
       [Inner, TypeInfoOf(TIsExpr(AExpr).ResolvedTargetType)]), mtI8);
+    { an object a call handed over only to be tested is given up }
+    if Owned then
+      B.Release(akClass, B.R(Inner.Reg, mtPtr));
+    Owned := False;
   end
   else if AExpr is TNilLiteral then
     Result := B.Imm(0, mtPtr)

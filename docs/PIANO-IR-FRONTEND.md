@@ -675,3 +675,41 @@ Il 90% è ora superato su entrambi i totali della sezione 21.
 **Programmi di prova nuovi**, tutti nel ciclo di `check.sh` (uscita e conteggi dell'heap uguali a upstream): `globals2`, `externals`, `frees2`, `addresses`, `nested`, `builtins2`, `recresults`.
 
 **Cosa resta (200 routine, di cui 59 senza corpo):** risultati di tipo record con campi contati (27), record per valore con campi contati (25) e record locali con campi contati (7), che hanno lo stesso prerequisito (copia e rilascio campo per campo, e una forma nuova nella tabella di unwind); virgola mobile (circa 20); array statici locali; parametri di tipo procedura; interfacce come valori.
+
+## 30. Record con campi contati: da 2994 a 3049 routine (16 dicembre 2026)
+
+Era il prerequisito comune a tre categorie di rifiuti: risultati di tipo record con campi contati (27 routine), parametri per valore (25), locali (7).
+
+**Disegno.** Upstream descrive un record del frame nella tabella di unwind con una voce di tipo "aggregato" che punta a una routine di rilascio generata per quel tipo. Qui non serve: un record del frame è descritto **campo per campo**, ogni stringa, oggetto o array dinamico come una voce normale all'offset in cui si trova. Il runtime rilascia le stesse cose, e non c'è nulla da aggiungere alla tabella dei puntatori di upstream. Nell'IR uno slot può dichiarare `fields string 0 class 8`; l'emettitore azzera quelle parole nel prologo e scrive le voci, il verificatore controlla che stiano nello slot.
+
+**Regole, lette dall'assembly di upstream e riprodotte:**
+
+- **Locale:** azzerato all'ingresso; all'uscita si rilascia ogni campo, nell'ordine dei campi.
+- **Parametro per valore:** la routine lavora su una copia; dopo la copia prende un riferimento in più a ogni campo e li rilascia all'uscita. Un parametro `const` è il record del chiamante, preso in prestito.
+- **Copia intera `A := B`:** un riferimento in più a ciò che tiene `B`, uno in meno a ciò che teneva `A`, poi i byte.
+- **Risultato:** sempre nel buffer del chiamante, che ne resta il proprietario (la routine chiamata non lo dichiara nella propria tabella). In `V := F(...)` senza argomenti che possano leggere `V`, il chiamante rilascia i campi di `V`, la azzera e passa il suo indirizzo. Altrimenti, e quando la destinazione è un campo, il risultato arriva in un blocco del frame e i suoi byte, riferimenti compresi, passano alla destinazione.
+- **Risultato usato come valore** (`Join(Make(a, b))`, `Make(a, b).Name`): un blocco del frame che l'istruzione rilascia e azzera quando finisce; la routine lo fa all'uscita per le istruzioni interrotte da un'eccezione gestita altrove.
+
+**Un difetto di upstream, lasciato a upstream.** Un `Break`, `Continue`, `Exit` o `raise` che esce da un'istruzione che tiene ancora un record restituito da una chiamata (tipicamente nella condizione di un `if`) non lo rilascia mai: upstream perde un blocco a ogni passaggio. Misurato con `heapcount.sh` su quattro programmi minimi. Riprodurre la perdita non avrebbe senso e comportarsi meglio violerebbe la regola del comportamento identico, quindi quelle routine restano di upstream (`Skips` in `mrecords.pas` lo documenta: perde un blocco in entrambe le build). È un candidato per una segnalazione a upstream.
+
+**Non coperto:** record annidati o array di dimensione fissa con contenuto contato, campi interfaccia, deboli o closure.
+
+**Verifica:** `mrecords.pas` (locali, parametri, copie, risultati in variabili, campi, globali e parametri `var`, eccezioni attraverso i frame, uso come valore in cicli) con uscita e conteggi dell'heap uguali a upstream; due test unitari sugli slot di record.
+
+## 31. Cast, `is`, `Free` e byte tramite puntatore: da 3049 a 3072 routine (16 dicembre 2026)
+
+Quattro rifiuti piccoli, ciascuno risolto leggendo cosa fa upstream:
+
+- **Cast di un oggetto restituito da una chiamata** (`TFoo(Lista.Get(I))`): è lo stesso oggetto con il riferimento che la chiamata ha consegnato, ma upstream lo vede così solo quando il cast è scritto con il nome della classe stessa (`ArcExprOwnsRef`); con un altro nome non lo rilascia mai, e quel caso resta rifiutato.
+- **`is` su un oggetto restituito da una chiamata:** il riferimento viene rilasciato dopo il test, come fa upstream.
+- **`Free` su un elemento di array dinamico di oggetti** (rilascio e azzeramento all'indirizzo dell'elemento, con il controllo dell'indice) **e sul risultato di una proprietà indicizzata** (il riferimento consegnato dal getter).
+- **`P[K] := Chr(N)` e `P[K] := 'x'` tramite `PChar`:** il byte è scritto direttamente, senza creare una stringa.
+
+Programma di prova: `casts2.pas`.
+
+| | Routine dall'IR | Su 3135 con un corpo | Su 3194 |
+|---|---|---|---|
+| Dopo i record con campi contati | 3049 | 97,3% | 95,5% |
+| Dopo questa sezione | 3072 | 98,0% | 96,2% |
+
+**Cosa resta (122 routine, di cui 59 senza corpo):** virgola mobile (circa 15), parametri e locali di tipo procedura (circa 15), puntatori a valori contati (11), interfacce (5), array aperti (5), `for in` (2), più casi singoli.

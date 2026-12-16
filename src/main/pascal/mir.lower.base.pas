@@ -50,6 +50,8 @@ type
     ByRef: Boolean;
     Slot: string;        { the managed slot that holds the value; '' for none }
     IsConst: Boolean;    { a const parameter kept in the frame: never written }
+    Fields: string;      { for a record of the frame's with counted fields:
+                           their kinds and offsets, as TMirSlot.Fields }
   end;
 
   TLowerBase = class
@@ -89,6 +91,12 @@ type
                                     record-returning call writes its result
                                     to; -1 for a place of the frame's own }
     FRecTemps: Int;
+    FCastOwned: Boolean;          { the cast just lowered carries the
+                                    reference its operand's call handed over }
+    FRecLive: TStringList;        { the blocks of the frame that hold a record
+                                    a call returned and the statement being
+                                    lowered uses, as 'slot|size|fields' }
+    FRecAll: TStringList;         { every such block of the routine }
     FTries: TObjectList;          { the try statements open here, outermost
                                     first; not owning }
     FTryPool: TObjectList;        { owns every TTryCtx }
@@ -114,6 +122,12 @@ type
     function OwnedType(AType: TTypeDesc; const AWhat: string): TMirType;
     procedure CheckSignature(ADecl: TMethodDecl; AIsCallee: Boolean);
     function RecordResultBySret(AType: TTypeDesc): Boolean;
+    function RecordFields(AType: TTypeDesc): string;
+    procedure RetainFields(const AFields: string; AAddr: Int);
+    procedure ReleaseFields(const AFields: string; AAddr: Int);
+    function NewRecordTemp(AType: TTypeDesc): Int;
+    procedure DropRecordTemp(const AEntry: string);
+    procedure FlushRecordTemps(AMark: Int);
     function NewLabel(const ABase: string): string;
     procedure StartBlock(const AName: string);
     procedure Jump(const ATarget: string);
@@ -324,6 +338,8 @@ constructor TLowerBase.Create(ADecl: TMethodDecl);
 begin
   FDecl := ADecl;
   FAppendReach := TStringList.Create();
+  FRecLive := TStringList.Create();
+  FRecAll := TStringList.Create();
   FAppendReach.CaseSensitive := False;
   CollectReachableLocals(ADecl, FAppendReach);
   FVarNames := TStringList.Create();
@@ -356,6 +372,8 @@ begin
   FFreeFmt.Free();
   FFreeExc.Free();
   FAppendReach.Free();
+  FRecLive.Free();
+  FRecAll.Free();
   FHandlerVars.Free();
   FTryPool.Free();
   FTries.Free();
@@ -462,6 +480,119 @@ begin
   end;
 end;
 
+{ The counted fields of a record, in the order upstream's backend walks
+  them (EmitRecordFieldReleases): '' for a record that has none.  Only
+  strings, objects and dynamic arrays that are fields of the record itself:
+  a nested record or a fixed array with counted content, an interface, a
+  closure or a weak field leaves the routine to upstream. }
+function TLowerBase.RecordFields(AType: TTypeDesc): string;
+var
+  I: Int;
+  F: TFieldInfo;
+  RT: TRecordTypeDesc;
+begin
+  Result := '';
+  if (AType = nil) or (AType.Kind <> tyRecord) then
+    Unsupported('fields of something that is not a record');
+  RT := TRecordTypeDesc(AType);
+  for I := 0 to RT.Fields.Count - 1 do
+  begin
+    F := TFieldInfo(RT.Fields.Items[I]);
+    if F.TypeDesc = nil then
+      Continue;
+    if not ArcTypeHasManagedContent(F.TypeDesc) then
+      Continue;
+    if (not IsManaged(F.TypeDesc)) or F.IsWeak or ArcTypeIsRefClosure(F.TypeDesc) then
+      Unsupported('record ' + AType.Name + ', whose field ' + F.Name +
+        ' is counted in a way that is not handled');
+    if F.IsUnretained then
+      Continue;
+    if (F.Offset mod 8) <> 0 then
+      Unsupported('record ' + AType.Name + ' with a counted field off a word boundary');
+    if Result <> '' then
+      Result := Result + ' ';
+    Result := Result + MirArcKindName(ArcKindOf(F.TypeDesc)) + ' ' + IntToStr(F.Offset);
+  end;
+end;
+
+{ One more reference to each counted field of the record at AAddr. }
+procedure TLowerBase.RetainFields(const AFields: string; AAddr: Int);
+var
+  I, Ofs: Int;
+  K: TMirArcKind;
+begin
+  for I := 0 to MirFieldCount(AFields) - 1 do
+  begin
+    MirFieldAt(AFields, I, K, Ofs);
+    B.Retain(K, B.R(B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(AAddr, mtPtr),
+      B.Imm(Ofs, mtPtr)), mtPtr)), mtPtr));
+  end;
+end;
+
+{ One reference fewer.  The fields keep what they held: the caller clears
+  or overwrites the record, or is leaving the frame. }
+procedure TLowerBase.ReleaseFields(const AFields: string; AAddr: Int);
+var
+  I, Ofs: Int;
+  K: TMirArcKind;
+begin
+  for I := 0 to MirFieldCount(AFields) - 1 do
+  begin
+    MirFieldAt(AFields, I, K, Ofs);
+    B.Release(K, B.R(B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(AAddr, mtPtr),
+      B.Imm(Ofs, mtPtr)), mtPtr)), mtPtr));
+  end;
+end;
+
+{ A block of the frame for a record with counted fields that a call
+  returns and an expression uses.  The frame owns what the block holds: the
+  unwind table lists its fields, the statement that used it gives them up
+  when it ends, and the routine does on its way out for a statement that
+  jumped away.  Gives the register with the block's address. }
+function TLowerBase.NewRecordTemp(AType: TTypeDesc): Int;
+var
+  Slot, Fields, Entry: string;
+  Size: Int;
+begin
+  Fields := RecordFields(AType);
+  Size := ((AType.RawSize() + 7) div 8) * 8;
+  Inc(FRecTemps);
+  Slot := 'rt' + IntToStr(FRecTemps);
+  B.AddRecordSlot(Slot, Size, Fields);
+  Entry := Slot + '|' + IntToStr(Size) + '|' + Fields;
+  FRecLive.Add(Entry);
+  FRecAll.Add(Entry);
+  Result := B.SlotAddr(Slot);
+end;
+
+{ Gives up what a block holds and clears it. }
+procedure TLowerBase.DropRecordTemp(const AEntry: string);
+var
+  P, Q, Addr: Int;
+  Rest: string;
+begin
+  P := Pos('|', AEntry);
+  Rest := Copy(AEntry, P + 1, Length(AEntry));
+  Q := Pos('|', Rest);
+  Addr := B.SlotAddr(Copy(AEntry, 0, P));
+  ReleaseFields(Copy(Rest, Q + 1, Length(Rest)), Addr);
+  B.Call('memset', mtVoid, [B.R(Addr, mtPtr), B.Imm(0, mtI64),
+    B.Imm(StrToInt(Copy(Rest, 0, Q)), mtI64)]);
+end;
+
+{ The end of a statement: the blocks it filled since AMark.  After a jump
+  away nothing can be added here; the routine's way out sees to them. }
+procedure TLowerBase.FlushRecordTemps(AMark: Int);
+var
+  I: Int;
+begin
+  if FOpen then
+    for I := AMark to FRecLive.Count - 1 do
+      DropRecordTemp(FRecLive.Strings[I]);
+  while FRecLive.Count > AMark do
+    FRecLive.Delete(FRecLive.Count - 1);
+end;
+
 { How a record comes back, as upstream's backend has it: through a buffer
   whose address the caller passes ahead of every other argument (True), or
   as the eight bytes of the record in the result register (False).  Only a
@@ -472,8 +603,9 @@ var
   C: TRecReturnClass;
 begin
   Result := True;
+  { with counted fields it comes through the caller's buffer, always }
   if not IsPlainRecord(AType) then
-    Unsupported('result of record type ' + AType.Name + ', which has managed fields');
+    RecordFields(AType);
   C := RecretClassify(TRecordTypeDesc(AType));
   if C = rcSret then
     Exit(True);
@@ -626,8 +758,17 @@ begin
     Unsupported(AWhat + ' with a conversion from ' + MirTypeName(AValue.Typ) +
       ' to ' + MirTypeName(Want));
   if (AType.Kind = tyRecord) and not IsPlainRecord(AType) then
-    { its strings and objects would have to be retained one by one }
-    Unsupported(AWhat + ' of a whole record with managed fields');
+  begin
+    { upstream's order: a reference more to what the source holds, one
+      fewer to what the destination held, then the bytes.  Both addresses
+      are used more than once. }
+    if (not AValue.IsReg) or (not AAddr.IsReg) then
+      Unsupported(AWhat + ' of a whole record at a constant address');
+    RetainFields(RecordFields(AType), AValue.Reg);
+    ReleaseFields(RecordFields(AType), AAddr.Reg);
+    B.Call('memcpy', mtVoid, [AAddr, AValue, B.Imm(AType.RawSize(), mtI64)]);
+    Exit;
+  end;
   if IsPlainRecord(AType) then
   begin
     { AValue is the address of the record to copy }

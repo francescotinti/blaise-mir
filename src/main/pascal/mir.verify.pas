@@ -459,7 +459,8 @@ end;
   only from its last block: the frame owns its slots up to there. }
 procedure TVerifier.CheckManagedSlots;
 var
-  I, J: Int;
+  I, J, Ofs: Int;
+  K: TMirArcKind;
   S: TMirSlot;
   Any: Boolean;
   B: TMirBlock;
@@ -475,6 +476,20 @@ begin
         Err('managed slot $' + S.Name + ' must be 8 bytes, aligned to 8');
       if not (S.ArcKind in [akString, akClass, akDynArray]) then
         Err('managed slot $' + S.Name + ' of a kind that is not supported');
+      if S.Fields <> '' then
+        Err('slot $' + S.Name + ' is one reference or a record of them, not both');
+    end;
+    if S.Fields <> '' then
+    begin
+      Any := True;
+      if S.Align <> 8 then
+        Err('record slot $' + S.Name + ' must be aligned to 8');
+      for J := 0 to MirFieldCount(S.Fields) - 1 do
+        if (not MirFieldAt(S.Fields, J, K, Ofs)) or (Ofs < 0) or (Ofs mod 8 <> 0) or
+           (Ofs + 8 > S.Size) or not (K in [akString, akClass, akDynArray]) then
+          Err('record slot $' + S.Name + ' lists a reference it cannot hold');
+      if MirFieldCount(S.Fields) = 0 then
+        Err('record slot $' + S.Name + ' lists no reference');
     end;
   end;
   if not Any then

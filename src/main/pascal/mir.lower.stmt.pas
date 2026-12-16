@@ -19,6 +19,7 @@ type
     function IsRecordCall(AExpr: TASTExpr): Boolean;
     function CallAliasesDest(AExpr: TASTExpr; const AName: string; AIsGlobal: Boolean): Boolean;
     procedure CallInto(AAddr: TMirOperand; ACall: TASTExpr);
+    procedure CallViaTemp(AAddr: TMirOperand; AType: TTypeDesc; ACall: TASTExpr);
     procedure LowerWrite(ACall: TProcCall; ANewline: Boolean);
     procedure LowerIncDec(ACall: TProcCall; AIsInc: Boolean);
     procedure LowerFor(AStmt: TForStmt);
@@ -35,6 +36,7 @@ type
     procedure LowerRaise(AStmt: TRaiseStmt);
     procedure LowerStmts(AStmts: TObjectList);
     procedure LowerStmt(AStmt: TASTStmt);
+    procedure LowerOneStmt(AStmt: TASTStmt);
   end;
 
 implementation
@@ -110,6 +112,11 @@ begin
     Field := TFieldInfo(AStmt.ImplicitSelfField);
     if Field.IsWeak then
       Unsupported('weak field ' + Field.Name);
+    if IsRecordCall(AStmt.Expr) and not IsPlainRecord(Field.TypeDesc) then
+    begin
+      CallViaTemp(FieldAddr(SelfValue(), Field), Field.TypeDesc, AStmt.Expr);
+      Exit;
+    end;
     Value := LowerExpr(AStmt.Expr);
     Owned := FOwned;
     StoreAt(FieldAddr(SelfValue(), Field), Field.TypeDesc, Value, Owned,
@@ -122,6 +129,11 @@ begin
     if IsRecordCall(AStmt.Expr) and not CallAliasesDest(AStmt.Expr, AStmt.Name, True) then
     begin
       CallInto(GlobalAddr(AStmt.Name), AStmt.Expr);
+      Exit;
+    end;
+    if IsRecordCall(AStmt.Expr) and not IsPlainRecord(AStmt.ResolvedLhsType) then
+    begin
+      CallViaTemp(GlobalAddr(AStmt.Name), AStmt.ResolvedLhsType, AStmt.Expr);
       Exit;
     end;
     { the value first, then the store, with a field's rules }
@@ -156,8 +168,41 @@ begin
     CallInto(B.R(V.Reg, mtPtr), AStmt.Expr);
     Exit;
   end;
+  if IsRecordCall(AStmt.Expr) and V.ByRef and (V.Slot = '') and (V.Desc <> nil) and
+     (V.Desc.Kind = tyRecord) and (not V.IsConst) and not IsPlainRecord(V.Desc) then
+  begin
+    CallViaTemp(B.R(V.Reg, mtPtr), V.Desc, AStmt.Expr);
+    Exit;
+  end;
   Value := LowerExpr(AStmt.Expr);
   WriteVar(V, Value, FOwned, 'assignment');
+end;
+
+{ Place := Call(...) for a record with counted fields when the call may
+  read the place, or the place is a field: the call fills a block of the
+  frame, cleared, whose references the frame owns while it holds them; then
+  the place gives up what it held and takes the block's bytes, references
+  included, and the block is cleared again. }
+procedure TLowerStmt.CallViaTemp(AAddr: TMirOperand; AType: TTypeDesc; ACall: TASTExpr);
+var
+  Value: TMirOperand;
+  Slot, Fields: string;
+  T: Int;
+begin
+  if not AAddr.IsReg then
+    Unsupported('record assigned from a call at a constant address');
+  Fields := RecordFields(AType);
+  Inc(FRecTemps);
+  Slot := 'rt' + IntToStr(FRecTemps);
+  B.AddRecordSlot(Slot, ((AType.RawSize() + 7) div 8) * 8, Fields);
+  T := B.SlotAddr(Slot);
+  FRecDestReg := T;
+  Value := LowerExpr(ACall);
+  if (FRecDestReg >= 0) or (not Value.IsReg) or (Value.Reg <> T) then
+    Unsupported('record assigned from a call that is not a plain call');
+  ReleaseFields(Fields, AAddr.Reg);
+  B.Call('memcpy', mtVoid, [AAddr, B.R(T, mtPtr), B.Imm(AType.RawSize(), mtI64)]);
+  B.Call('memset', mtVoid, [B.R(T, mtPtr), B.Imm(0, mtI64), B.Imm(AType.RawSize(), mtI64)]);
 end;
 
 { A call to a routine of the program whose result is a record. }
@@ -263,7 +308,18 @@ begin
     begin
       { a byte through a raw pointer: the index, the byte, then the pointer }
       Idx := LowerInt(ASub.IndexExpr, 'PChar index');
-      Value := LowerInt(ASub.ValueExpr, 'byte stored through a PChar');
+      { Chr(N) and a one-character literal are the byte itself here, as
+        upstream stores them: no string is made }
+      if (ASub.ValueExpr is TFuncCallExpr) and
+         IsBuiltinCall(TFuncCallExpr(ASub.ValueExpr), 'Chr') and
+         (TFuncCallExpr(ASub.ValueExpr).Args.Count = 1) then
+        Value := LowerInt(TASTExpr(TFuncCallExpr(ASub.ValueExpr).Args.Items[0]),
+          'byte stored through a PChar')
+      else if (ASub.ValueExpr is TStringLiteral) and
+              (Length(TStringLiteral(ASub.ValueExpr).Value) = 1) then
+        Value := B.Imm(Ord(TStringLiteral(ASub.ValueExpr).Value[0]), mtI64)
+      else
+        Value := LowerInt(ASub.ValueExpr, 'byte stored through a PChar');
       if Value.IsReg then
         Value := B.R(B.Convert(moTrunc, mtI8, Value), mtI8)
       else
@@ -873,6 +929,8 @@ end;
   then clears it. }
 procedure TLowerStmt.LowerFree(AStmt: TMethodCallStmt);
 var
+  Sub: TStringSubscriptExpr;
+  Arr: TTypeDesc;
   V: TLocal;
   Addr: TMirOperand;
   T: Int;
@@ -892,7 +950,12 @@ begin
     B.Store(mtPtr, B.Imm(0, mtPtr), Dup(Addr));
     Exit;
   end;
-  if (AStmt.ObjExpr <> nil) and (not AStmt.IsImplicitSelf) and IsFieldPlace(AStmt.ObjExpr) then
+  if (AStmt.ObjExpr <> nil) and (not AStmt.IsImplicitSelf) and IsFieldPlace(AStmt.ObjExpr) and
+     not ((AStmt.ObjExpr is TFieldAccessExpr) and
+          (TFieldAccessExpr(AStmt.ObjExpr).IsMethodCall or
+           (TFieldAccessExpr(AStmt.ObjExpr).PropRead <> nil) or
+           (TFieldAccessExpr(AStmt.ObjExpr).PropIndexExpr <> nil) or
+           (TFieldAccessExpr(AStmt.ObjExpr).LoweredSubscript <> nil))) then
   begin
     { a field of some object: the same release and clear, at its address }
     Addr := FieldPlace(AStmt.ObjExpr, 'Free', Field);
@@ -907,8 +970,25 @@ begin
       Unsupported('Free of a field that does not own a class instance');
     Addr := FieldAddr(SelfValue(), AStmt.ImplicitBaseInfo);
   end
+  else if (AStmt.ObjExpr is TStringSubscriptExpr) and
+          (TStringSubscriptExpr(AStmt.ObjExpr).IndexExpr <> nil) and
+          (TStringSubscriptExpr(AStmt.ObjExpr).StrExpr.ResolvedType <> nil) and
+          (TStringSubscriptExpr(AStmt.ObjExpr).StrExpr.ResolvedType.Kind = tyDynArray) then
+  begin
+    { an element of a dynamic array of objects: the same release and clear,
+      at the element's address, its index checked }
+    Sub := TStringSubscriptExpr(AStmt.ObjExpr);
+    if (ElemTypeOf(Sub.StrExpr.ResolvedType) = nil) or
+       (ElemTypeOf(Sub.StrExpr.ResolvedType).Kind <> tyClass) then
+      Unsupported('Free of an array element that is not a class instance');
+    if ExprMayCall(Sub.IndexExpr) then
+      Unsupported('array index that may call');
+    Addr := ArrayStorage(Sub.StrExpr, Arr);
+    Addr := ElemAddr(Addr, Arr, LowerInt(Sub.IndexExpr, 'array index'));
+  end
   else if (AStmt.ObjExpr <> nil) and ((AStmt.ObjExpr is TMethodCallExpr) or
-          (AStmt.ObjExpr is TFuncCallExpr) or (AStmt.ObjExpr is TFieldAccessExpr)) then
+          (AStmt.ObjExpr is TFuncCallExpr) or (AStmt.ObjExpr is TFieldAccessExpr) or
+          (AStmt.ObjExpr is TStringSubscriptExpr)) then
   begin
     { what a call or a getter hands over: a reference this statement owns
       and no variable to clear.  Free drops that reference. }
@@ -995,7 +1075,23 @@ begin
     LowerStmt(TASTStmt(AStmts.Items[I]));
 end;
 
+{ A statement, and then what the records its calls returned hold: a
+  statement gives up the blocks it filled when it ends.  Upstream does the
+  same but for one case, kept out: a Break, Continue, Exit or raise that
+  leaves a statement which still holds such a record never releases it. }
 procedure TLowerStmt.LowerStmt(AStmt: TASTStmt);
+var
+  Mark: Int;
+begin
+  Mark := FRecLive.Count;
+  if (Mark > 0) and ((AStmt is TBreakStmt) or (AStmt is TContinueStmt) or
+     (AStmt is TExitStmt) or (AStmt is TRaiseStmt)) then
+    Unsupported('jump out of a statement that holds a record a call returned');
+  LowerOneStmt(AStmt);
+  FlushRecordTemps(Mark);
+end;
+
+procedure TLowerStmt.LowerOneStmt(AStmt: TASTStmt);
 var
   ThenL, ElseL, Join, Head, Body, Done: string;
   Cond, Addr: TMirOperand;

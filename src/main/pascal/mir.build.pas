@@ -30,6 +30,9 @@ type
     procedure AddSlot(const AName: string; ASize, AAlign: Int);
     { AIndex places the slot among the function's slots; -1 appends it. }
     procedure AddManagedSlot(const AName: string; AKind: TMirArcKind; AIndex: Int = -1);
+    { A record of the frame's whose references (AFields, as TMirSlot.Fields
+      has them) the frame owns. }
+    procedure AddRecordSlot(const AName: string; ASize: Int; const AFields: string);
     { Start a new block and make it current. }
     procedure StartBlock(const AName: string);
 
@@ -101,6 +104,18 @@ begin
   S.Name := AName;
   S.Size := ASize;
   S.Align := AAlign;
+  FFunc.Slots.Add(S);
+end;
+
+procedure TMirBuilder.AddRecordSlot(const AName: string; ASize: Int; const AFields: string);
+var
+  S: TMirSlot;
+begin
+  S := TMirSlot.Create();
+  S.Name := AName;
+  S.Size := ASize;
+  S.Align := 8;
+  S.Fields := AFields;
   FFunc.Slots.Add(S);
 end;
 

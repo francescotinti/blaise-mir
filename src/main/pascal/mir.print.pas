@@ -129,6 +129,8 @@ begin
         IntToStr(TMirSlot(AFunc.Slots.Items[I]).Align);
       if TMirSlot(AFunc.Slots.Items[I]).Managed then
         Line := Line + ' managed ' + MirArcKindName(TMirSlot(AFunc.Slots.Items[I]).ArcKind);
+      if TMirSlot(AFunc.Slots.Items[I]).Fields <> '' then
+        Line := Line + ' fields ' + TMirSlot(AFunc.Slots.Items[I]).Fields;
       L.Add(Line);
     end;
     for I := 0 to AFunc.Blocks.Count - 1 do

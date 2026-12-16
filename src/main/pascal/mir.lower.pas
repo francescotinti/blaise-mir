@@ -129,6 +129,8 @@ begin
   end
   else if FDecl.ResolvedReturnType <> nil then
     Ret := OwnedType(FDecl.ResolvedReturnType, 'result');
+  FRecLive.Clear();
+  FRecAll.Clear();
   FFunc := TMirFunction.Create(MirRoutineSymbol(FDecl), Ret);
   try
     B := TMirBuilder.Create(FFunc);
@@ -193,7 +195,16 @@ begin
       V := TLocal(FVars.Items[I]);
       if (V.Desc <> nil) and (V.Desc.Kind = tyRecord) and (not V.ByRef) and
          not IsPlainRecord(V.Desc) then
-        Unsupported('parameter by value of a record with managed fields');
+      begin
+        if TMethodParam(FDecl.Params.Items[I]).IsConstParam then
+        begin
+          { the caller's record, borrowed with what it holds }
+          V.ByRef := True;
+          V.IsConst := True;
+        end
+        else
+          V.Fields := RecordFields(V.Desc);
+      end;
       if (V.Desc <> nil) and (V.Desc.Kind = tyRecord) then
       begin
         { a record arrives as an address.  By value or const, the routine
@@ -201,10 +212,17 @@ begin
           on the caller's. }
         if not V.ByRef then
         begin
-          B.AddSlot('r.' + FVarNames.Strings[I], ((V.Desc.RawSize() + 7) div 8) * 8, 8);
+          if V.Fields <> '' then
+            B.AddRecordSlot('r.' + FVarNames.Strings[I],
+              ((V.Desc.RawSize() + 7) div 8) * 8, V.Fields)
+          else
+            B.AddSlot('r.' + FVarNames.Strings[I], ((V.Desc.RawSize() + 7) div 8) * 8, 8);
           J := B.SlotAddr('r.' + FVarNames.Strings[I]);
           B.Call('memcpy', mtVoid, [B.R(J, mtPtr), B.R(V.Reg, mtPtr),
             B.Imm(V.Desc.RawSize(), mtI64)]);
+          { the copy holds references of its own, released on the way out }
+          if V.Fields <> '' then
+            RetainFields(V.Fields, J);
           V.Reg := J;
           V.ByRef := True;
         end;
@@ -250,8 +268,17 @@ begin
         Continue;
       end;
       if (V.Desc <> nil) and (V.Desc.Kind = tyRecord) and not IsPlainRecord(V.Desc) then
-        Unsupported('local record with managed fields');
-      if IsPlainRecord(V.Desc) then
+      begin
+        { as a plain one, and the frame owns what its fields come to hold }
+        V.Fields := RecordFields(V.Desc);
+        B.AddRecordSlot('r.' + FVarNames.Strings[I],
+          ((V.Desc.RawSize() + 7) div 8) * 8, V.Fields);
+        V.Reg := B.SlotAddr('r.' + FVarNames.Strings[I]);
+        V.ByRef := True;
+        B.Call('memset', mtVoid, [B.R(V.Reg, mtPtr), B.Imm(0, mtI64),
+          B.Imm(V.Desc.RawSize(), mtI64)]);
+      end
+      else if IsPlainRecord(V.Desc) then
       begin
         { a record local is a block of the frame, zero when the routine
           starts, reached through its address }
@@ -311,13 +338,20 @@ begin
       V := TLocal(FVars.Items[I]);
       if (V.Slot <> '') and (V.Slot <> 'result') then
         B.Release(ArcKindOf(V.Desc), SlotValue(V.Slot));
+      if V.Fields <> '' then
+        ReleaseFields(V.Fields, V.Reg);
     end;
     for I := 0 to Params - 1 do
     begin
       V := TLocal(FVars.Items[I]);
       if V.Slot <> '' then
         B.Release(ArcKindOf(V.Desc), SlotValue(V.Slot));
+      if V.Fields <> '' then
+        ReleaseFields(V.Fields, V.Reg);
     end;
+    { what a statement that jumped away left in the blocks it filled }
+    for I := 0 to FRecAll.Count - 1 do
+      DropRecordTemp(FRecAll.Strings[I]);
     if RecRet and not RecSret then
       B.Ret(mtI64, B.R(B.Load(mtI64, B.R(FindVar('Result').Reg, mtPtr)), mtI64))
     else if Ret = mtVoid then

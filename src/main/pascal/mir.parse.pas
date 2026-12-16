@@ -277,12 +277,23 @@ begin
   S.Name := ParseName('$');
   S.Size := Int(ParseInt(Next()));
   S.Align := Int(ParseInt(Next()));
-  if not AtEnd() then
+  if (not AtEnd()) and (Peek() = 'managed') then
   begin
     Expect('managed');
     S.Managed := True;
     if not ParseMirArcKind(Next(), S.ArcKind) then
       Error('unknown kind of managed slot');
+  end;
+  if not AtEnd() then
+  begin
+    Expect('fields');
+    while not AtEnd() do
+    begin
+      if S.Fields <> '' then
+        S.Fields := S.Fields + ' ';
+      S.Fields := S.Fields + Next();
+      S.Fields := S.Fields + ' ' + IntToStr(ParseInt(Next()));
+    end;
   end;
   ExpectEnd();
 end;
