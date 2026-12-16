@@ -59,6 +59,8 @@ type
     FUses: array of Int;          { how many times each register is read }
     FNext: string;                { the block emitted after this one, '' for none }
     FInRax: Int;                  { the register whose value rax holds, or -1 }
+    FPendReg: Int;                { a transient register not computed yet, or -1 }
+    FPend: string;                { the address expression that is its value }
     FMarkers: Int;
   public
     FDebugLines: TStringList;     { not owned; nil when no one asked }
@@ -69,6 +71,7 @@ type
     function LabelOf(const ABlock: string): string;
     procedure CheckType(ATyp: TMirType);
     procedure LoadTo(AOperand: TMirOperand; const AReg: string);
+    procedure EmitFastPath;
     function Direct(AOperand: TMirOperand): string;
     procedure Jump(const ATarget: string);
     procedure Keep(ADest: Int);
@@ -132,8 +135,10 @@ begin
     1: Result := '%r12';
     2: Result := '%r13';
     3: Result := '%r14';
+    4: Result := '%r15';
+    5: Result := '%r10';
   else
-    Result := '%r15';
+    Result := '%r11';
   end;
 end;
 
@@ -172,6 +177,15 @@ end;
 procedure TEmitter.LoadTo(AOperand: TMirOperand; const AReg: string);
 begin
   CheckType(AOperand.Typ);
+  if AOperand.IsReg and (AOperand.Reg = FPendReg) then
+  begin
+    { a sum not computed yet: computed where it is wanted }
+    Ins('leaq ' + FPend + ', ' + AReg);
+    FPendReg := -1;
+    if AReg = '%rax' then
+      FInRax := AOperand.Reg;
+    Exit;
+  end;
   if AReg = '%rax' then
   begin
     if AOperand.IsReg and (FInRax = AOperand.Reg) then
@@ -362,10 +376,32 @@ procedure TEmitter.EmitBinary(AInstr: TMirInstr);
 var
   Src: string;
   A, B: TMirOperand;
+  D: Int64;
 begin
   CheckType(AInstr.Typ);
   A := AInstr.Arg(0);
   B := AInstr.Arg(1);
+  if (AInstr.Op in [moAdd, moSub]) and (AInstr.Typ in [mtI64, mtPtr]) and (AInstr.Dest >= 0) and
+     A.IsReg and (A.Typ in [mtI64, mtPtr]) and InMachine(A.Reg) and (FInRax <> A.Reg) and
+     (not B.IsReg) and (B.Value > -2147483647) and (B.Value < 2147483647) then
+  begin
+    { a machine register and a constant: one instruction, the register left
+      as it is.  A result only the next instruction reads waits, so that it
+      is computed straight into the register that instruction wants it in. }
+    D := B.Value;
+    if AInstr.Op = moSub then
+      D := -D;
+    FInRax := -1;
+    if FHomes.Transient[AInstr.Dest] then
+    begin
+      FPend := IntToStr(D) + '(' + Home(A.Reg) + ')';
+      FPendReg := AInstr.Dest;
+      Exit;
+    end;
+    Ins('leaq ' + IntToStr(D) + '(' + Home(A.Reg) + '), %rax');
+    StoreDest(AInstr);
+    Exit;
+  end;
   { when the order does not matter, the operand at hand goes first }
   if (AInstr.Op in [moAdd, moMul, moAnd, moOr, moXor]) and B.IsReg and (FInRax = B.Reg) and
      not (A.IsReg and (A.Reg = B.Reg)) then
@@ -739,6 +775,189 @@ begin
     FInRax := -1;
 end;
 
+{ A routine that begins by testing its arguments and, one way, returns an
+  argument or a constant: that way needs no frame and no saved register.
+  It is emitted ahead of the routine, which follows whole and takes the
+  other way; the test is made again there, and gives the same answer.
+
+  The values are followed from the entry: a register is an argument, a
+  constant, or unknown.  Copies, jumps and line markers are stepped over;
+  one comparison of an argument with an argument or a constant, read by the
+  branch after it, is the test; anything else ends the attempt. }
+procedure TEmitter.EmitFastPath;
+var
+  Kind, Kind2: array of Int;     { 0 unknown, 1 an argument, 2 a constant }
+  Val, Val2: array of Int64;     { which argument, or the constant }
+  N, R, B, J, Steps, Way, RetKind: Int;
+  RetVal: Int64;
+  Blk: TMirBlock;
+  X, Cmp, Br: TMirInstr;
+  P: TMirParam;
+  Left, Right, Start: string;
+  Found, Stop: Boolean;
+
+  procedure Sym(AOp: TMirOperand; out AKind: Int; out AVal: Int64);
+  begin
+    AKind := 0;
+    AVal := 0;
+    if AOp.IsReg then
+    begin
+      AKind := Kind2[AOp.Reg];
+      AVal := Val2[AOp.Reg];
+    end
+    else if MirIsInt(AOp.Typ) or (AOp.Typ = mtPtr) then
+    begin
+      AKind := 2;
+      AVal := AOp.Value;
+    end;
+  end;
+
+  function BlockIndex(const AName: string): Int;
+  var
+    Q: Int;
+  begin
+    Result := -1;
+    for Q := 0 to FFunc.Blocks.Count - 1 do
+      if FFunc.Block(Q).Name = AName then
+        Exit(Q);
+  end;
+
+  { Steps from the start of block AStart to the first instruction that is
+    not a copy, a jump or a line marker; B and J say where it is. }
+  procedure Walk(AStart: Int);
+  var
+    K: Int;
+    V: Int64;
+  begin
+    B := AStart;
+    J := 0;
+    X := nil;
+    while (B >= 0) and (Steps < 64) do
+    begin
+      Blk := FFunc.Block(B);
+      if J >= Blk.Instrs.Count then
+        Exit;
+      X := Blk.Instr(J);
+      Inc(Steps);
+      if X.Op = moLine then
+        Inc(J)
+      else if (X.Op = moCopy) and (X.Dest >= 0) then
+      begin
+        Sym(X.Arg(0), K, V);
+        if (K = 1) and not (X.Typ in [mtI64, mtPtr]) then
+          K := 0;
+        Kind2[X.Dest] := K;
+        Val2[X.Dest] := V;
+        Inc(J);
+      end
+      else if X.Op = moBr then
+      begin
+        B := BlockIndex(X.Target);
+        J := 0;
+      end
+      else
+        Exit;
+      X := nil;
+    end;
+    X := nil;
+  end;
+
+begin
+  N := FFunc.RegCount;
+  SetLength(Kind, N);
+  SetLength(Val, N);
+  SetLength(Kind2, N);
+  SetLength(Val2, N);
+  for R := 0 to N - 1 do
+  begin
+    Kind2[R] := 0;
+    Val2[R] := 0;
+  end;
+  for R := 0 to FFunc.Params.Count - 1 do
+  begin
+    P := TMirParam(FFunc.Params.Items[R]);
+    if (R < 6) and (P.Typ in [mtI64, mtPtr]) then
+    begin
+      Kind2[P.Reg] := 1;
+      Val2[P.Reg] := R;
+    end;
+  end;
+  Steps := 0;
+  Walk(0);
+  if (X = nil) or (X.Op <> moICmp) or (X.Dest < 0) or (FUses[X.Dest] <> 1) or
+     (J + 1 >= Blk.Instrs.Count) then
+    Exit;
+  Cmp := X;
+  Br := Blk.Instr(J + 1);
+  if (Br.Op <> moCondBr) or (not Br.Arg(0).IsReg) or (Br.Arg(0).Reg <> Cmp.Dest) then
+    Exit;
+  if not (Cmp.Arg(0).Typ in [mtI64, mtPtr]) or not (Cmp.Arg(1).Typ in [mtI64, mtPtr]) then
+    Exit;
+  Sym(Cmp.Arg(0), R, RetVal);
+  if R <> 1 then
+    Exit;
+  Left := ArgReg(RetVal);
+  Sym(Cmp.Arg(1), R, RetVal);
+  if R = 1 then
+    Right := ArgReg(RetVal)
+  else if (R = 2) and (RetVal >= -2147483648) and (RetVal <= 2147483647) then
+    Right := '$' + IntToStr(RetVal)
+  else
+    Exit;
+  for R := 0 to N - 1 do
+  begin
+    Kind[R] := Kind2[R];
+    Val[R] := Val2[R];
+  end;
+  Found := False;
+  Stop := False;
+  Way := 0;
+  while (Way < 2) and (not Found) and (not Stop) do
+  begin
+    for R := 0 to N - 1 do
+    begin
+      Kind2[R] := Kind[R];
+      Val2[R] := Val[R];
+    end;
+    Steps := 0;
+    if Way = 0 then
+      Walk(BlockIndex(Br.Target))
+    else
+      Walk(BlockIndex(Br.ElseTarget));
+    if (X <> nil) and (X.Op = moRet) then
+    begin
+      RetKind := -1;       { nothing to return }
+      RetVal := 0;
+      if X.Args.Count > 0 then
+        Sym(X.Arg(0), RetKind, RetVal);
+      if (RetKind <> 0) and
+         not ((RetKind = 1) and not (X.Arg(0).Typ in [mtI64, mtPtr])) then
+        Found := True;
+    end;
+    if not Found then
+      Inc(Way);
+  end;
+  if not Found then
+    Exit;
+  Start := '.Lmir' + IntToStr(FId) + '.whole';
+  Ins('cmpq ' + Right + ', ' + Left);
+  if Way = 0 then
+    Ins('j' + CondCode(Opposite(Cmp.Cond)) + ' ' + Start)
+  else
+    Ins('j' + CondCode(Cmp.Cond) + ' ' + Start);
+  if RetKind = 1 then
+    Ins('movq ' + ArgReg(RetVal) + ', %rax')
+  else if RetKind = 2 then
+  begin
+    if (RetVal >= -2147483648) and (RetVal <= 2147483647) then
+      Ins('movq $' + IntToStr(RetVal) + ', %rax')
+    else
+      Ins('movabsq $' + IntToStr(RetVal) + ', %rax');
+  end;
+  Ins('ret');
+  FOut.Add(Start + ':');
+end;
+
 procedure TEmitter.Run;
 var
   I, J, K, Ofs: Int;
@@ -751,6 +970,7 @@ var
 begin
   FHomes := TMirHomes.Create(FFunc);
   FInRax := -1;
+  FPendReg := -1;
   FNext := '';
   SetLength(FUses, FFunc.RegCount);
   for I := 0 to FFunc.RegCount - 1 do
@@ -780,6 +1000,10 @@ begin
   end;
   FFrame := ((Ofs + 15) div 16) * 16;
 
+  { not when lines are marked for a debugger: a breakpoint on a line of the
+    short way would not be reached }
+  if MirHomesPromote and (FDebugLines = nil) then
+    EmitFastPath();
   Ins('pushq %rbp');
   Ins('movq %rsp, %rbp');
   if FFrame > 0 then
@@ -869,6 +1093,32 @@ begin
     while J < Blk.Instrs.Count do
     begin
       Ins1 := Blk.Instr(J);
+      if FPendReg >= 0 then
+      begin
+        { the sum the last instruction left for this one }
+        if (Ins1.Op = moCopy) and (Ins1.Typ in [mtI64, mtPtr]) and (Ins1.Dest >= 0) and
+           Ins1.Arg(0).IsReg and (Ins1.Arg(0).Reg = FPendReg) and
+           (not FHomes.Transient[Ins1.Dest]) and InMachine(Ins1.Dest) then
+        begin
+          Ins('leaq ' + FPend + ', ' + Home(Ins1.Dest));
+          if FInRax = Ins1.Dest then
+            FInRax := -1;
+          FPendReg := -1;
+          J := J + 1;
+          Continue;
+        end;
+        K := 0;
+        if Ins1.Op = moCall then
+          for Ofs := 0 to Ins1.Args.Count - 1 do
+            if (Ofs < 6) and Ins1.Arg(Ofs).IsReg and (Ins1.Arg(Ofs).Reg = FPendReg) then
+              K := 1;
+        if K = 0 then
+        begin
+          Ins('leaq ' + FPend + ', %rax');
+          FInRax := FPendReg;
+          FPendReg := -1;
+        end;
+      end;
       if (Ins1.Op in [moAdd, moSub, moAnd, moOr, moXor]) and (Ins1.Dest >= 0) and
          FHomes.Transient[Ins1.Dest] and (Ins1.Typ in [mtI64, mtPtr]) then
       begin

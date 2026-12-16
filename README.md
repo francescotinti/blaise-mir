@@ -55,7 +55,7 @@ The plan this follows, the state of each stage and the design notes (try regions
 
 ## Registers
 
-The cells a routine uses most live in the machine registers a call preserves (`rbx`, `r12` to `r15`); in a routine with a `try` only values that live in one block do. `--mir-no-registers` keeps everything in the frame, to isolate a fault. Compiling the compiler takes 21.65 s of CPU with the IR routines against 21.39 s for upstream (24.20 s with everything in the frame).
+The cells a routine uses most live in machine registers: those a call preserves (`rbx`, `r12` to `r15`), and for a cell that holds nothing across a call `r10` and `r11`, which need no saving (`mir.live` works out which registers are live where). In a routine with a `try` only values that live in one block are promoted. A routine that starts by testing an argument and returns an argument or a constant one way gets that way ahead of its frame. `--mir-no-registers` keeps everything in the frame, to isolate a fault. Compiling the compiler takes 18.7 s of CPU with the IR routines against 22.5 s for upstream.
 
 ## How much of the IR's code the checks run
 
