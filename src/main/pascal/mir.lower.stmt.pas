@@ -144,6 +144,7 @@ var
   V: TLocal;
   Value: TMirOperand;
   Field: TFieldInfo;
+  ArrT: TTypeDesc;
   Owned: Boolean;
   Tail: TASTExpr;
   Mark: Int;
@@ -193,9 +194,20 @@ begin
       CallInto(GlobalAddr(AStmt.Name), AStmt.Expr);
       Exit;
     end;
-    if IsRecordCall(AStmt.Expr) and not IsPlainRecord(AStmt.ResolvedLhsType) then
+    if IsRecordCall(AStmt.Expr) and (AStmt.ResolvedLhsType.Kind = tyRecord) and
+       not IsPlainRecord(AStmt.ResolvedLhsType) then
     begin
       CallViaTemp(GlobalAddr(AStmt.Name), AStmt.ResolvedLhsType, AStmt.Expr);
+      Exit;
+    end;
+    if IsPlainStaticArray(AStmt.ResolvedLhsType) and (not IsRecordCall(AStmt.Expr)) and
+       IsPlainStaticArray(AStmt.Expr.ResolvedType) and
+       (AStmt.Expr.ResolvedType.RawSize() = AStmt.ResolvedLhsType.RawSize()) then
+    begin
+      { a whole fixed array: its bytes }
+      Value := ArrayStorage(AStmt.Expr, ArrT);
+      B.Call('memcpy', mtVoid, [GlobalAddr(AStmt.Name), Value,
+        B.Imm(AStmt.ResolvedLhsType.RawSize(), mtI64)]);
       Exit;
     end;
     { the value first, then the store, with a field's rules }
@@ -299,10 +311,19 @@ begin
     Exit;
   end;
   if IsRecordCall(AStmt.Expr) and V.ByRef and (V.Slot = '') and (V.Desc <> nil) and
-     (V.Desc.Kind = tyRecord) and (not V.IsConst) and
+     ((V.Desc.Kind = tyRecord) or IsPlainStaticArray(V.Desc)) and (not V.IsConst) and
      not CallAliasesDest(AStmt.Expr, AStmt.Name, False) then
   begin
     CallInto(B.R(V.Reg, mtPtr), AStmt.Expr);
+    Exit;
+  end;
+  if IsPlainStaticArray(V.Desc) and V.ByRef and (V.Slot = '') and (not V.IsConst) and
+     (not IsRecordCall(AStmt.Expr)) and IsPlainStaticArray(AStmt.Expr.ResolvedType) and
+     (AStmt.Expr.ResolvedType.RawSize() = V.Desc.RawSize()) then
+  begin
+    { a whole fixed array: its bytes }
+    Value := ArrayStorage(AStmt.Expr, ArrT);
+    B.Call('memcpy', mtVoid, [B.R(V.Reg, mtPtr), Value, B.Imm(V.Desc.RawSize(), mtI64)]);
     Exit;
   end;
   if IsRecordCall(AStmt.Expr) and V.ByRef and (V.Slot = '') and (V.Desc <> nil) and
@@ -345,7 +366,8 @@ end;
 { A call to a routine of the program whose result is a record. }
 function TLowerStmt.IsRecordCall(AExpr: TASTExpr): Boolean;
 begin
-  Result := (AExpr.ResolvedType <> nil) and (AExpr.ResolvedType.Kind = tyRecord) and
+  Result := (AExpr.ResolvedType <> nil) and
+    ((AExpr.ResolvedType.Kind = tyRecord) or IsPlainStaticArray(AExpr.ResolvedType)) and
     (((AExpr is TFuncCallExpr) and (TFuncCallExpr(AExpr).ResolvedDecl <> nil) and
       (not TFuncCallExpr(AExpr).IsTypeCast)) or
      ((AExpr is TMethodCallExpr) and (TMethodCallExpr(AExpr).ResolvedMethod <> nil)));

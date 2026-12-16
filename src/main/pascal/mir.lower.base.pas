@@ -716,6 +716,11 @@ begin
           Unsupported('open-array parameter ' + P.ParamName + ' beside a float');
       Continue;
     end;
+    { an array of fixed size with nothing counted in it goes by its
+      address whatever the mode; the routine called copies one it takes by
+      value or const, as it does a record }
+    if IsPlainStaticArray(P.ResolvedType) then
+      Continue;
     if P.IsVarParam or P.IsOutParam then
       OwnedType(P.ResolvedType, 'var parameter ' + P.ParamName)
     else if P.IsConstParam or AIsCallee then
@@ -738,6 +743,13 @@ begin
       if ADecl.IsExternal then
         Unsupported('result of record type from external routine ' + ADecl.Name);
       RecordResultBySret(ADecl.ResolvedReturnType);
+    end
+    else if IsPlainStaticArray(ADecl.ResolvedReturnType) then
+    begin
+      { written through a buffer of the caller's, as a record is; how a
+        small one comes back has not been looked at }
+      if ADecl.IsExternal or (ADecl.ResolvedReturnType.RawSize() <= 16) then
+        Unsupported('result of type ' + ADecl.ResolvedReturnType.Name);
     end
     else
       OwnedType(ADecl.ResolvedReturnType, 'result');

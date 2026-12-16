@@ -1175,3 +1175,13 @@ Programmi di prova: `incelem`, `openarr6`. Catena completa verde (70 programmi).
 Nelle due suite: da 1000 (conteggio vero) a 671 routine rimaste a upstream.
 
 Programmi di prova: `recmethods`, `genrecs`. Catena completa verde (72 programmi).
+
+## 57. Array a dimensione fissa come parametri e risultati; record temporanei resi alla chiamata (16 dicembre 2026)
+
+- **Array fissi senza nulla di contato.** Viaggiano come i record: per indirizzo in ogni modo di passaggio; chi li riceve per valore o `const` ne fa una copia nel frame; un risultato si scrive nel posto che il chiamante passa per primo, azzerato prima che gli argomenti siano valutati. `A := B` fra array interi copia i byte. Un risultato di 16 byte o meno resta a upstream: non ho guardato come torna.
+- **Un record restituito dalla chiamata di un argomento** è reso quando la chiamata che lo usa ritorna, come fa upstream, e non alla fine dell'istruzione: `if P(Get(I)) then Exit` non lascia più nulla in sospeso all'uscita.
+- **Le routine scritte in assembly** (`assembler; nostackframe`, 82 nella libreria standard) sono contate a parte nel resoconto: non c'è nulla da generare, il testo resta com'è.
+
+Nelle due suite: 500 routine rimaste a upstream (462 + 38).
+
+Programma di prova: `fixedarr`. Catena completa verde (73 programmi).

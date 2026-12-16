@@ -141,6 +141,12 @@ begin
     if not RecSret then
       Ret := mtI64;
   end
+  else if IsPlainStaticArray(FDecl.ResolvedReturnType) then
+  begin
+    { a fixed array comes back as a record does: in the caller's buffer }
+    RecRet := True;
+    RecSret := True;
+  end
   else if IsIntf(FDecl.ResolvedReturnType) then
     IntfRet := True
   else if FDecl.ResolvedReturnType <> nil then
@@ -192,6 +198,9 @@ begin
         V := AddVar(P.ParamName, B.AddParam(mtPtr), P.ResolvedType, False);
         V.Itab := B.AddParam(mtPtr);
       end
+      else if IsPlainStaticArray(P.ResolvedType) then
+        { the address of the caller's array; copied below }
+        AddVar(P.ParamName, B.AddParam(mtPtr), P.ResolvedType, False)
       else
         AddVar(P.ParamName, B.AddParam(ValueType(P.ResolvedType, 'parameter')),
           P.ResolvedType, False);
@@ -369,6 +378,17 @@ begin
           V.Reg := J;
           V.ByRef := True;
         end;
+      end
+      else if IsPlainStaticArray(V.Desc) and (not V.ByRef) then
+      begin
+        { a fixed array by value or const: the routine works on a copy of
+          its own, as upstream's does }
+        B.AddSlot('a.' + FVarNames.Strings[I], ((V.Desc.RawSize() + 7) div 8) * 8, 8);
+        J := B.SlotAddr('a.' + FVarNames.Strings[I]);
+        B.Call('memcpy', mtVoid, [B.R(J, mtPtr), B.R(V.Reg, mtPtr),
+          B.Imm(V.Desc.RawSize(), mtI64)]);
+        V.Reg := J;
+        V.ByRef := True;
       end
       else if (V.Slot = '') and (not V.ByRef) and (V.Desc <> nil) and (V.Desc.Kind = tyDynArray) then
       begin

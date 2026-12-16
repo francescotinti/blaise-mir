@@ -142,6 +142,7 @@ var
   MirFrom, MirUpTo, MirSeen: Int;   { --mir-range: the routines, counted in
                                       the order met, the IR may take }
   MirDone, MirSkipped: Int;
+  MirHandAsm: Int;                  { routines written in assembly: copied as they are }
   MirDebugLines: TStringList;       { with --debug-opdf: 'routine|label=line'
                                       for each line marker the IR emitted }
 
@@ -293,6 +294,15 @@ begin
   if ADecl.Body.ProcDecls <> nil then
     for K := 0 to ADecl.Body.ProcDecls.Count - 1 do
       MirRoutine(TMethodDecl(ADecl.Body.ProcDecls.Items[K]), AModule, ACPU);
+  if ADecl.NoStackFrame then
+  begin
+    { written in assembly, frame and all: there is nothing to generate,
+      and the text stays as it is }
+    Inc(MirHandAsm);
+    if MirReport then
+      WriteLn(StdErr, 'asm   ', Shown);
+    Exit;
+  end;
   Inc(MirSeen);
   if (MirSeen <= MirFrom) or (MirSeen > MirUpTo) then
     Exit;
@@ -462,6 +472,7 @@ begin
   MirSeen := 0;
   MirDone := 0;
   MirSkipped := 0;
+  MirHandAsm := 0;
   SourceFile := '';
   OutputFile := '';
   EmitAsm := False;
@@ -704,7 +715,8 @@ begin
           end;
         end;
       WriteLn(StdErr, Module.RoutineCount(), ' routine(s) in the assembly: ', K,
-        ' made by the backend, ', J, ' others the walk did not meet');
+        ' made by the backend, ', MirHandAsm, ' written in assembly, ', J,
+        ' others the walk did not meet');
       WriteLn(StdErr, MirDone, ' routine(s) through the IR, ', MirSkipped, ' kept from upstream');
     end;
   end;
