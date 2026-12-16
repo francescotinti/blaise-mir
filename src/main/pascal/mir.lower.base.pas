@@ -607,9 +607,10 @@ var
   I, J: Int;
   P: TMethodParam;
 begin
-  if (ADecl.OwnerTypeName <> '') and
-     (ADecl.IsRecordMethod or ADecl.IsOperator) then
-    Unsupported('record or static method ' + ADecl.OwnerTypeName + '.' + ADecl.Name);
+  { a record's method takes the record's address as its Self; an operator
+    is called by a name of upstream's own }
+  if (ADecl.OwnerTypeName <> '') and ADecl.IsOperator then
+    Unsupported('operator of ' + ADecl.OwnerTypeName);
   if (ADecl.TypeParams <> nil) or (ADecl.OwnerTypeParams <> nil) then
     Unsupported('generic routine ' + ADecl.Name);
   { A routine written elsewhere is called like any other on this target,

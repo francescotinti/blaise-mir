@@ -418,7 +418,12 @@ begin
       Cls := TClassTypeDef(TTypeDecl(ABlock.TypeDecls.Items[I]).Def);
       for J := 0 to Cls.Methods.Count - 1 do
         MirRoutine(TMethodDecl(Cls.Methods.Items[J]), AModule, ACPU);
-    end;
+    end
+    else if TTypeDecl(ABlock.TypeDecls.Items[I]).Def is TRecordTypeDef then
+      { and of the records }
+      for J := 0 to TRecordTypeDef(TTypeDecl(ABlock.TypeDecls.Items[I]).Def).Methods.Count - 1 do
+        MirRoutine(TMethodDecl(TRecordTypeDef(TTypeDecl(ABlock.TypeDecls.Items[I]).Def).Methods.Items[J]),
+          AModule, ACPU);
 end;
 
 var
@@ -679,7 +684,29 @@ begin
     MirInstances(Prog.GenericInstances, Prog.GenericRecordInstances,
       Prog.GenericMethodInstances, Module, Opts.Target.CPU);
     if MirReport then
+    begin
+      { what the assembly holds that the walk never met: the count above is
+        of the routines met, and this says what it leaves out }
+      J := 0;
+      K := 0;
+      for I := 0 to Module.RoutineCount() - 1 do
+        if (not Module.Routine(I).Replaced) and
+           (MirWalked.IndexOf(Module.Routine(I).Name) < 0) then
+        begin
+          Rec := Module.Routine(I).Name;
+          if (Copy(Rec, 0, 14) = '_FieldCleanup_') or (Copy(Rec, 0, 11) = '__DynElems_') or
+             (Copy(Rec, 0, 5) = 'itab_') or (Rec = 'main') then
+            Inc(K)
+          else
+          begin
+            Inc(J);
+            WriteLn(StdErr, 'unmet ', Rec);
+          end;
+        end;
+      WriteLn(StdErr, Module.RoutineCount(), ' routine(s) in the assembly: ', K,
+        ' made by the backend, ', J, ' others the walk did not meet');
       WriteLn(StdErr, MirDone, ' routine(s) through the IR, ', MirSkipped, ' kept from upstream');
+    end;
   end;
   try
     for I := 0 to ReplaceNames.Count - 1 do

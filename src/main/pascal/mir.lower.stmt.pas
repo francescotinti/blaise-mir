@@ -1629,11 +1629,12 @@ begin
   begin
     { P^ := V: the value, then the pointer, stored at the pointed type's
       width.  A string, an object or an array is stored as into a field:
-      the place takes a reference and gives up the one it had.  No whole
-      record is written this way. }
+      the place takes a reference and gives up the one it had.  A whole
+      record is copied as into a variable: what its counted fields hold
+      gains a reference, what the place's held loses one, then the bytes. }
     if (TPointerWriteStmt(AStmt).BaseTy = nil) or
-       (TPointerWriteStmt(AStmt).BaseTy.Kind = tyRecord) or
-       (KindOf(TPointerWriteStmt(AStmt).BaseTy) = vkNone) then
+       ((TPointerWriteStmt(AStmt).BaseTy.Kind <> tyRecord) and
+        (KindOf(TPointerWriteStmt(AStmt).BaseTy) = vkNone)) then
       Unsupported('write through a pointer to something that is not a plain value');
     Cond := LowerValueOf(TPointerWriteStmt(AStmt).ValExpr, TPointerWriteStmt(AStmt).BaseTy);
     Own := FOwned;

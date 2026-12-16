@@ -1038,7 +1038,7 @@ begin
       from a field is. }
     if (TDerefExpr(AExpr).Expr.ResolvedType = nil) or
        (TDerefExpr(AExpr).Expr.ResolvedType.Kind <> tyPointer) or (AExpr.ResolvedType = nil) or
-       (KindOf(AExpr.ResolvedType) = vkNone) then
+       ((AExpr.ResolvedType.Kind <> tyRecord) and (KindOf(AExpr.ResolvedType) = vkNone)) then
       Unsupported('dereference of something that is not a pointer to a plain value');
     Inner := LowerExpr(TDerefExpr(AExpr).Expr);
     if FOwned or (Inner.Typ <> mtPtr) then

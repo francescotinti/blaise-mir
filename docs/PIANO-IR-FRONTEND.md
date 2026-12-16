@@ -1163,3 +1163,15 @@ Programma di prova: `nestedsib`. Catena completa verde.
 `blaise-mir` compilato con `--mir`: **4743 routine su 4743**. Il compilatore: 4375 su 4375. Nelle due suite restano 895 routine a upstream (857 nella libreria standard, 38 in quella del compilatore), 82 delle quali in assembly scritto a mano.
 
 Programmi di prova: `incelem`, `openarr6`. Catena completa verde (70 programmi).
+
+## 56. Il conteggio vero, i metodi dei record, i record attraverso puntatori e closure (16 dicembre 2026)
+
+**Il conteggio era ancora ottimista.** La visita non incontrava i metodi dei record non generici: non erano né «dall'IR» né «tenuti», semplicemente assenti. Il resoconto ora parte dall'assembly di upstream: conta ogni routine che contiene, e dice quante la visita non ha incontrato (`unmet`), separando quelle che il backend inventa (`_FieldCleanup_*`, `__DynElems_*`, `itab_*`, `main`). Sul compilatore: 4743 routine nell'assembly = 4375 dall'IR + 349 del backend + 19 (inizializzazione e chiusura delle unità, chiusura del programma). Il «4375 su 4375» regge. Nella libreria standard no: i metodi dei record erano 212.
+
+- **Metodi dei record.** `Self` è l'indirizzo del record; con un risultato record il posto del risultato viene prima di `Self`; un metodo `static` non ha `Self`. La chiamata passa l'indirizzo del record: una locale, un parametro, un campo, una globale.
+- **Record attraverso un puntatore** (`P^ := V`, `V := P^`, è il `TList<T>` di un record con campi contati): la copia di sempre, un riferimento in più a ciò che la sorgente tiene, uno in meno a ciò che teneva la destinazione, poi i byte.
+- **Record passato a una closure**: va il suo indirizzo, chi è chiamato lo copia.
+
+Nelle due suite: da 1000 (conteggio vero) a 671 routine rimaste a upstream.
+
+Programmi di prova: `recmethods`, `genrecs`. Catena completa verde (72 programmi).
