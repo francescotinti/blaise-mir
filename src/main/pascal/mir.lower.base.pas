@@ -83,6 +83,12 @@ type
                                     the statement, or its condition, is done }
     FStmtKinds: array of TMirArcKind;
     FSelfReg: Int;                { -1 outside a method }
+    FSelfSlot: string;            { the frame slot that holds Self, when a
+                                    nested routine is handed its address }
+    FRecDestReg: Int;             { the register with the address the next
+                                    record-returning call writes its result
+                                    to; -1 for a place of the frame's own }
+    FRecTemps: Int;
     FTries: TObjectList;          { the try statements open here, outermost
                                     first; not owning }
     FTryPool: TObjectList;        { owns every TTryCtx }
@@ -107,6 +113,7 @@ type
     function ValueType(AType: TTypeDesc; const AWhat: string): TMirType;
     function OwnedType(AType: TTypeDesc; const AWhat: string): TMirType;
     procedure CheckSignature(ADecl: TMethodDecl; AIsCallee: Boolean);
+    function RecordResultBySret(AType: TTypeDesc): Boolean;
     function NewLabel(const ABase: string): string;
     procedure StartBlock(const AName: string);
     procedure Jump(const ATarget: string);
@@ -335,6 +342,7 @@ begin
   FFreeFmt := TStringList.Create();
   FFreeExc := TStringList.Create();
   FSelfReg := -1;
+  FRecDestReg := -1;
   FLabels := 0;
   FOpen := False;
 end;
@@ -400,10 +408,32 @@ begin
     Unsupported('record or static method ' + ADecl.OwnerTypeName + '.' + ADecl.Name);
   if (ADecl.TypeParams <> nil) or (ADecl.OwnerTypeParams <> nil) then
     Unsupported('generic routine ' + ADecl.Name);
-  if ADecl.IsVarArgs or ADecl.IsExternal then
+  { A routine written elsewhere is called like any other on this target,
+    by the name it is bound to, when it takes and returns plain values: a
+    record by value would travel as the C convention says, and a counted
+    result would come with an ownership nobody stated. }
+  if ADecl.IsVarArgs or (ADecl.IsExternal and not AIsCallee) then
     Unsupported('external routine ' + ADecl.Name);
-  if (ADecl.EnclosingDecl <> nil) or ADecl.IsAnonThunk or
-     ((ADecl.CapturedVars <> nil) and (ADecl.CapturedVars.Count > 0)) then
+  if ADecl.IsExternal then
+  begin
+    for I := 0 to ADecl.Params.Count - 1 do
+    begin
+      P := TMethodParam(ADecl.Params.Items[I]);
+      if (P.ResolvedType = nil) or
+         ((P.ResolvedType.Kind = tyRecord) and not (P.IsVarParam or P.IsOutParam)) then
+        Unsupported('external routine ' + ADecl.Name);
+    end;
+    if (ADecl.ResolvedReturnType <> nil) and IsManaged(ADecl.ResolvedReturnType) then
+      Unsupported('external routine ' + ADecl.Name);
+  end;
+  { A routine declared inside this one is called with the addresses of the
+    variables it uses ahead of its arguments (LowerCall).  Its own body, and
+    anything deeper or with a closure's environment, stays upstream's. }
+  if ((ADecl.EnclosingDecl <> nil) or ADecl.IsAnonThunk or
+      ((ADecl.CapturedVars <> nil) and (ADecl.CapturedVars.Count > 0))) and
+     not (AIsCallee and (ADecl.EnclosingDecl = FDecl) and (FDecl <> nil) and
+          (not ADecl.IsAnonThunk) and (ADecl.OwnerTypeName = '') and
+          ((ADecl.EnvCaptured = nil) or (ADecl.EnvCaptured.Count = 0))) then
     Unsupported('nested routine or closure ' + ADecl.Name);
   for I := 0 to ADecl.Params.Count - 1 do
   begin
@@ -422,9 +452,34 @@ begin
   if ADecl.ResolvedReturnType <> nil then
   begin
     if ADecl.ResolvedReturnType.Kind = tyRecord then
-      Unsupported('result of record type ' + ADecl.ResolvedReturnType.Name);
-    OwnedType(ADecl.ResolvedReturnType, 'result');
+    begin
+      if ADecl.IsExternal then
+        Unsupported('result of record type from external routine ' + ADecl.Name);
+      RecordResultBySret(ADecl.ResolvedReturnType);
+    end
+    else
+      OwnedType(ADecl.ResolvedReturnType, 'result');
   end;
+end;
+
+{ How a record comes back, as upstream's backend has it: through a buffer
+  whose address the caller passes ahead of every other argument (True), or
+  as the eight bytes of the record in the result register (False).  Only a
+  record with nothing counted in it; the two-register and floating-point
+  classes are not handled. }
+function TLowerBase.RecordResultBySret(AType: TTypeDesc): Boolean;
+var
+  C: TRecReturnClass;
+begin
+  Result := True;
+  if not IsPlainRecord(AType) then
+    Unsupported('result of record type ' + AType.Name + ', which has managed fields');
+  C := RecretClassify(TRecordTypeDesc(AType));
+  if C = rcSret then
+    Exit(True);
+  if (C = rcInt1) and (AType.RawSize() = 8) then
+    Exit(False);
+  Unsupported('result of record type ' + AType.Name + ', returned in registers');
 end;
 
 function TLowerBase.NewLabel(const ABase: string): string;

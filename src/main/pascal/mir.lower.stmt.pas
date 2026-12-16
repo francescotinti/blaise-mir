@@ -16,6 +16,9 @@ type
     procedure LowerAssignment(AStmt: TAssignment);
     procedure StoreElement(AField: TFieldAssignment; ASub: TStaticSubscriptAssign);
     procedure LowerSetLength(ACall: TProcCall);
+    function IsRecordCall(AExpr: TASTExpr): Boolean;
+    function CallAliasesDest(AExpr: TASTExpr; const AName: string; AIsGlobal: Boolean): Boolean;
+    procedure CallInto(AAddr: TMirOperand; ACall: TASTExpr);
     procedure LowerWrite(ACall: TProcCall; ANewline: Boolean);
     procedure LowerIncDec(ACall: TProcCall; AIsInc: Boolean);
     procedure LowerFor(AStmt: TForStmt);
@@ -116,6 +119,11 @@ begin
   if AStmt.IsGlobal and (not AStmt.IsThreadVar) and (AStmt.QualifierUnit = '') and
      (not AStmt.IsUnretainedLhs) and (AStmt.ResolvedLhsType <> nil) then
   begin
+    if IsRecordCall(AStmt.Expr) and not CallAliasesDest(AStmt.Expr, AStmt.Name, True) then
+    begin
+      CallInto(GlobalAddr(AStmt.Name), AStmt.Expr);
+      Exit;
+    end;
     { the value first, then the store, with a field's rules }
     Value := LowerExpr(AStmt.Expr);
     Owned := FOwned;
@@ -141,8 +149,73 @@ begin
     DropTemps(Mark);
     Exit;
   end;
+  if IsRecordCall(AStmt.Expr) and V.ByRef and (V.Slot = '') and (V.Desc <> nil) and
+     (V.Desc.Kind = tyRecord) and (not V.IsConst) and
+     not CallAliasesDest(AStmt.Expr, AStmt.Name, False) then
+  begin
+    CallInto(B.R(V.Reg, mtPtr), AStmt.Expr);
+    Exit;
+  end;
   Value := LowerExpr(AStmt.Expr);
   WriteVar(V, Value, FOwned, 'assignment');
+end;
+
+{ A call to a routine of the program whose result is a record. }
+function TLowerStmt.IsRecordCall(AExpr: TASTExpr): Boolean;
+begin
+  Result := (AExpr.ResolvedType <> nil) and (AExpr.ResolvedType.Kind = tyRecord) and
+    (((AExpr is TFuncCallExpr) and (TFuncCallExpr(AExpr).ResolvedDecl <> nil) and
+      (not TFuncCallExpr(AExpr).IsTypeCast)) or
+     ((AExpr is TMethodCallExpr) and (TMethodCallExpr(AExpr).ResolvedMethod <> nil)));
+end;
+
+{ Upstream's own test (CallAliasesDestVar) for a call that may read the
+  variable it is assigned to: any argument that is not a literal or another
+  variable's bare name.  Such a call writes a block of the frame, copied to
+  the variable afterwards; the names are compared as written, as upstream
+  compares them. }
+function TLowerStmt.CallAliasesDest(AExpr: TASTExpr; const AName: string;
+  AIsGlobal: Boolean): Boolean;
+var
+  Args: TObjectList;
+  I: Int;
+  Arg: TASTExpr;
+begin
+  Result := False;
+  Args := nil;
+  if AExpr is TFuncCallExpr then
+    Args := TFuncCallExpr(AExpr).Args
+  else if AExpr is TMethodCallExpr then
+    Args := TMethodCallExpr(AExpr).Args;
+  if Args = nil then
+    Exit;
+  for I := 0 to Args.Count - 1 do
+  begin
+    Arg := TASTExpr(Args.Items[I]);
+    if (Arg is TIntLiteral) or (Arg is TFloatLiteral) or (Arg is TStringLiteral) or
+       (Arg is TNilLiteral) then
+      Continue;
+    if Arg is TIdentExpr then
+    begin
+      if TIdentExpr(Arg).Name <> AName then Continue;
+      if TIdentExpr(Arg).IsGlobal <> AIsGlobal then Continue;
+      Exit(True);
+    end;
+    Exit(True);
+  end;
+end;
+
+{ Variable := Call(...) for a record: the call writes the variable itself,
+  as upstream's does, not a copy made afterwards.  The routine is left to
+  upstream when it was not that call that took the variable's address. }
+procedure TLowerStmt.CallInto(AAddr: TMirOperand; ACall: TASTExpr);
+var
+  Value: TMirOperand;
+begin
+  FRecDestReg := AAddr.Reg;
+  Value := LowerExpr(ACall);
+  if (FRecDestReg >= 0) or (not Value.IsReg) or (Value.Reg <> AAddr.Reg) then
+    Unsupported('record assigned from a call that is not a plain call');
 end;
 
 { Arr[I] := V for an array that is a field.  Upstream's order differs by
@@ -805,8 +878,20 @@ var
   T: Int;
   Field: TFieldInfo;
 begin
-  if AStmt.IsGlobal or (AStmt.Args.Count <> 0) then
+  if AStmt.Args.Count <> 0 then
     Unsupported('Free of something that is not a local or a field of Self');
+  if AStmt.IsGlobal then
+  begin
+    { a module-level variable that holds an object: the same release and clear }
+    if (AStmt.ObjExpr <> nil) or AStmt.IsImplicitSelf or (AStmt.ResolvedClassType = nil) or
+       (AStmt.ResolvedClassType.Kind <> tyClass) then
+      Unsupported('Free of something that is not a local or a field of Self');
+    Addr := GlobalAddr(AStmt.ObjectName);
+    T := B.Load(mtPtr, Addr);
+    B.Release(akClass, B.R(T, mtPtr));
+    B.Store(mtPtr, B.Imm(0, mtPtr), Dup(Addr));
+    Exit;
+  end;
   if (AStmt.ObjExpr <> nil) and (not AStmt.IsImplicitSelf) and IsFieldPlace(AStmt.ObjExpr) then
   begin
     { a field of some object: the same release and clear, at its address }
@@ -821,6 +906,19 @@ begin
        (AStmt.ImplicitBaseInfo.TypeDesc.Kind <> tyClass) then
       Unsupported('Free of a field that does not own a class instance');
     Addr := FieldAddr(SelfValue(), AStmt.ImplicitBaseInfo);
+  end
+  else if (AStmt.ObjExpr <> nil) and ((AStmt.ObjExpr is TMethodCallExpr) or
+          (AStmt.ObjExpr is TFuncCallExpr) or (AStmt.ObjExpr is TFieldAccessExpr)) then
+  begin
+    { what a call or a getter hands over: a reference this statement owns
+      and no variable to clear.  Free drops that reference. }
+    if (AStmt.ObjExpr.ResolvedType = nil) or (AStmt.ObjExpr.ResolvedType.Kind <> tyClass) then
+      Unsupported('Free of something that is not a local or a field of Self');
+    Addr := LowerExpr(AStmt.ObjExpr);
+    if not FOwned then
+      Unsupported('Free of a value this routine does not own');
+    B.Release(akClass, Addr);
+    Exit;
   end
   else
   begin
@@ -1028,6 +1126,9 @@ begin
       LowerWrite(Call, True)
     else if IsBuiltinCall(Call, 'Write') then
       LowerWrite(Call, False)
+    else if (Call.ResolvedDecl = nil) and (not Call.ResolvesToUserRoutine) and
+            LowerBuiltinProc(Call) then
+      { done }
     else if Call.IsImplicitSelfMethod and (Call.ResolvedDecl <> nil) then
       DiscardResult(LowerCall(TMethodDecl(Call.ResolvedDecl), Call.Args, Call.Name,
         SelfValue(), TMethodDecl(Call.ResolvedDecl).VTableSlot >= 0),
@@ -1044,7 +1145,8 @@ begin
   begin
     MS := TMethodCallStmt(AStmt);
     if MS.IsConstructorCall then Unsupported('constructor call');
-    if MS.IsGlobal then Unsupported('member of a global variable');
+    if MS.IsGlobal and (MS.IsStaticCall or MS.IsImplicitSelf) then
+      Unsupported('member of a global variable');
     if (MS.LoweredCall <> nil) or MS.IsBuiltinToString or MS.IsMetaclassDispatch or
        MS.IsProcFieldCall then
       Unsupported('method call ' + MS.Name + ' of a kind not covered');
@@ -1063,7 +1165,7 @@ begin
       if MS.IsImplicitSelf then
         Base := MS.ImplicitBaseInfo;
       Cond := LowerMemberCall(MS.ObjectName, MS.ObjExpr, Base, TMethodDecl(MS.ResolvedMethod),
-        MS.Args, MS.Name);
+        MS.Args, MS.Name, MS.ResolvedClassType, MS.IsGlobal);
       DiscardResult(Cond, TMethodDecl(MS.ResolvedMethod));
     end;
   end
