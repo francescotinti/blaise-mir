@@ -102,6 +102,8 @@ var
   P: TMethodParam;
   D: TVarDecl;
   Ret, T: TMirType;
+  RecRet, RecSret: Boolean;
+  SretReg: Int;
   Body: TBlock;
   V: TLocal;
 begin
@@ -111,17 +113,28 @@ begin
     Unsupported('routine without an ordinary body');
   if (FDecl.EnvCaptured <> nil) and (FDecl.EnvCaptured.Count > 0) then
     Unsupported('routine whose locals a closure captures');
-  if Body.ProcDecls.Count > 0 then
-    Unsupported('routine with nested routines');
   if Body.TypeDecls.Count > 0 then
     Unsupported('routine with local types');
 
   Ret := mtVoid;
-  if FDecl.ResolvedReturnType <> nil then
+  RecRet := False;
+  RecSret := False;
+  SretReg := -1;
+  if (FDecl.ResolvedReturnType <> nil) and (FDecl.ResolvedReturnType.Kind = tyRecord) then
+  begin
+    RecRet := True;
+    RecSret := RecordResultBySret(FDecl.ResolvedReturnType);
+    if not RecSret then
+      Ret := mtI64;
+  end
+  else if FDecl.ResolvedReturnType <> nil then
     Ret := OwnedType(FDecl.ResolvedReturnType, 'result');
   FFunc := TMirFunction.Create(MirRoutineSymbol(FDecl), Ret);
   try
     B := TMirBuilder.Create(FFunc);
+    { the caller's buffer for a record result comes first of all }
+    if RecSret then
+      SretReg := B.AddParam(mtPtr);
     { a static method has no receiver }
     if (FDecl.OwnerTypeName <> '') and (not FDecl.IsStatic) then
       FSelfReg := B.AddParam(mtPtr);    { borrowed: the caller keeps it alive }
@@ -135,7 +148,7 @@ begin
           P.ResolvedType, False);
     end;
     Params := FVars.Count;
-    if Ret <> mtVoid then
+    if (Ret <> mtVoid) or RecRet then
       AddVar('Result', -1, FDecl.ResolvedReturnType, False);
     for I := 0 to Body.Decls.Count - 1 do
     begin
@@ -220,6 +233,22 @@ begin
     for I := Params to FVars.Count - 1 do
     begin
       V := TLocal(FVars.Items[I]);
+      if RecRet and (FVarNames.Strings[I] = 'result') then
+      begin
+        V.ByRef := True;
+        if RecSret then
+          { the caller's buffer, which the caller cleared }
+          V.Reg := SretReg
+        else
+        begin
+          { eight bytes of the frame, clear, that go back in the result
+            register }
+          B.AddSlot('r.result', 8, 8);
+          V.Reg := B.SlotAddr('r.result');
+          B.Store(mtI64, B.Imm(0, mtI64), B.R(V.Reg, mtPtr));
+        end;
+        Continue;
+      end;
       if (V.Desc <> nil) and (V.Desc.Kind = tyRecord) and not IsPlainRecord(V.Desc) then
         Unsupported('local record with managed fields');
       if IsPlainRecord(V.Desc) then
@@ -248,7 +277,17 @@ begin
            (FAddrTaken.IndexOf(FVarNames.Strings[I]) >= 0) then
         begin
           if (I < Params) and IsManaged(V.Desc) then
-            Continue;     { a const reference: AddressArgument refuses it }
+          begin
+            { a const reference a nested routine reads: a place in the frame
+              that owns nothing, and that nothing here may write }
+            B.AddSlot('a.' + FVarNames.Strings[I], 8, 8);
+            J := B.SlotAddr('a.' + FVarNames.Strings[I]);
+            B.Store(mtPtr, B.R(V.Reg, mtPtr), B.R(J, mtPtr));
+            V.Reg := J;
+            V.ByRef := True;
+            V.IsConst := True;
+            Continue;
+          end;
           B.AddSlot('a.' + FVarNames.Strings[I], 8, 8);
           T := ValueType(V.Desc, 'local');
           J := B.SlotAddr('a.' + FVarNames.Strings[I]);
@@ -257,6 +296,13 @@ begin
           V.ByRef := True;
         end;
       end;
+    if (FAddrTaken <> nil) and (FAddrTaken.IndexOf('self') >= 0) and (FSelfReg >= 0) then
+    begin
+      { Self, for the nested routines that use it }
+      FSelfSlot := 'a.self';
+      B.AddSlot(FSelfSlot, 8, 8);
+      B.Store(mtPtr, B.R(FSelfReg, mtPtr), B.R(B.SlotAddr(FSelfSlot), mtPtr));
+    end;
     LowerStmts(Body.Stmts);
     Jump('exit');
     StartBlock('exit');
@@ -272,7 +318,9 @@ begin
       if V.Slot <> '' then
         B.Release(ArcKindOf(V.Desc), SlotValue(V.Slot));
     end;
-    if Ret = mtVoid then
+    if RecRet and not RecSret then
+      B.Ret(mtI64, B.R(B.Load(mtI64, B.R(FindVar('Result').Reg, mtPtr)), mtI64))
+    else if Ret = mtVoid then
       B.RetVoid()
     else
       B.Ret(Ret, ReadVar(FindVar('Result')));

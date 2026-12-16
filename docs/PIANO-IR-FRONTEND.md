@@ -645,3 +645,33 @@ Lo strumento della sezione 24 non è più legato a `uSemantic.pas`: `tools/split
 Prova, con entrambe le unità divise: stessi byte nell'auto-compilazione, e i 6369 test di upstream danno lo stesso resoconto (1 fallimento, lo stesso).
 
 Restano i limiti della sezione 24: è una divisione in file, tutti gli strati vedono tutti i campi, i corpi non sono toccati. I 93 metodi della semantica sono l'elenco da cui partirebbe una divisione vera in componenti.
+
+## 29. Tappa 3 oltre il 90%: da 2828 a 2952 routine (16 dicembre 2026)
+
+| Passo | Routine dall'IR | Su 3135 con un corpo | Su 3194 |
+|---|---|---|---|
+| Inizio della giornata | 2828 | 90,2% | 88,5% |
+| Globali come ricevitori, `High`/`Low`, cast a oggetto, routine esterne | 2905 | 92,7% | 91,0% |
+| `Free` del risultato di una chiamata, operatore `@` | 2925 | 93,3% | 91,6% |
+| Chiamate a routine annidate | 2952 | 94,2% | 92,4% |
+| Routine predefinite che sono una chiamata al runtime | 2981 | 95,1% | 93,3% |
+| Risultati di tipo record senza campi contati | 2994 | 95,5% | 93,7% |
+
+Il 90% è ora superato su entrambi i totali della sezione 21.
+
+**Cosa è stato aggiunto, e come è stato deciso.** Ogni forma è stata scritta leggendo cosa fa il backend di upstream per quella forma, non per analogia:
+
+- **Metodo o `Free` su una variabile globale che tiene un oggetto:** il ricevitore è letto dalla globale, preso in prestito come un campo; `Free` rilascia e azzera la globale.
+- **`High` e `Low` di un tipo ordinale:** costanti, con la stessa tabella di upstream (compresi sottointervalli ed enumerazioni con ordinali espliciti).
+- **Cast di un intero di 64 bit a riferimento di classe** (`TObject(1)` usato come etichetta nelle liste).
+- **Chiamate a routine `external`:** su questo target sono chiamate come le altre, con il nome a cui sono legate. Restano rifiutate quelle con un numero variabile di argomenti, con un record per valore (viaggerebbe secondo la convenzione C) o con un risultato contato (nessuno ne dichiara la proprietà). Era la categoria più numerosa: 66 routine.
+- **`Free` del risultato di una chiamata o di un getter:** nessuna variabile da azzerare, il riferimento ricevuto viene rilasciato.
+- **`@X`:** indirizzo di una locale, di un parametro `var`, di una globale, di un campo, di un elemento di array dinamico (con il controllo dei limiti, come upstream). Solo valori semplici: l'indirizzo di qualcosa di contato permetterebbe scritture che saltano il conteggio.
+- **Routine annidate:** la routine esterna passa alle annidate, prima degli argomenti, gli indirizzi delle variabili che usano, nell'ordine che il front-end ha calcolato; una variabile tenuta in un registro viene spostata nel frame con lo stesso meccanismo dei parametri `var`. I corpi delle routine annidate restano quelli di upstream: nell'elenco delle routine non compaiono come voci proprie.
+
+- **Routine predefinite:** `GetMem`, `ReallocMem`, `FreeMem`, `ZeroMem`, `CompareStr`, `CompareText`, `Abs` su interi, `UpCase`, `ParamStr`, `GetCurrentDir`, `FileAge`, `ChangeFileExt`, `ListDir`, `DeleteFile`, `WriteFile`, `AppendFile`, `Halt`. Le stringhe che il runtime restituisce nascono senza proprietario, come per upstream (`ArcExprIsUnownedStrTransient`). Due particolarità di upstream sono tenute: `Abs` su un `UInt32` lo legge con il segno (quel caso è rifiutato) e `UpCase` non rilascia una stringa creata come argomento (rifiutato anche questo).
+- **Risultati di tipo record senza campi contati:** con la classificazione di upstream (`RecretClassify`, chiamata direttamente). Un record di 8 byte torna nel registro del risultato; uno più grande in un buffer del chiamante, il cui indirizzo precede `Self` e gli argomenti. In `V := F(...)` la chiamata scrive direttamente `V`, azzerata prima di valutare gli argomenti, solo se nessun argomento può leggerla: il predicato è quello di upstream (`CallAliasesDestVar`: ogni argomento che non sia un letterale o il nome di un'altra variabile conta come possibile lettura). Negli altri casi il risultato arriva in un blocco del frame e viene copiato. Restano rifiutate le classi a due registri e in virgola mobile, che nel compilatore non compaiono.
+
+**Programmi di prova nuovi**, tutti nel ciclo di `check.sh` (uscita e conteggi dell'heap uguali a upstream): `globals2`, `externals`, `frees2`, `addresses`, `nested`, `builtins2`, `recresults`.
+
+**Cosa resta (200 routine, di cui 59 senza corpo):** risultati di tipo record con campi contati (27), record per valore con campi contati (25) e record locali con campi contati (7), che hanno lo stesso prerequisito (copia e rilascio campo per campo, e una forma nuova nella tabella di unwind); virgola mobile (circa 20); array statici locali; parametri di tipo procedura; interfacce come valori.

@@ -15,8 +15,10 @@ type
   protected
     function LowerReceiver(const AName: string; AExpr: TASTExpr; AImplicitBase: TFieldInfo;
       out AType: TTypeDesc; AGlobal: Int = 0): TMirOperand;
+    function CaptureAddress(const AName, ACallee: string): TMirOperand;
     function LowerMemberCall(const AName: string; AExpr: TASTExpr; AImplicitBase: TFieldInfo;
-      ADecl: TMethodDecl; AArgs: TObjectList; const AMember: string): TMirOperand;
+      ADecl: TMethodDecl; AArgs: TObjectList; const AMember: string;
+      AGlobalClass: TTypeDesc = nil; AIsGlobal: Boolean = False): TMirOperand;
     procedure DiscardResult(AValue: TMirOperand; ADecl: TMethodDecl);
     function AddressArgument(AExpr: TASTExpr; AParam: TMethodParam; const AName: string): TMirOperand;
     function LowerCall(ADecl: TMethodDecl; AArgs: TObjectList; const AName: string;
@@ -28,6 +30,7 @@ type
     function LowerFuncCall(ACall: TFuncCallExpr): TMirOperand;
     function LowerFormat(ACall: TFuncCallExpr): TMirOperand;
     function LowerBuiltin(ACall: TFuncCallExpr; out AFresh: Boolean): TMirOperand;
+    function LowerBuiltinProc(ACall: TProcCall): Boolean;
   end;
 
 implementation
@@ -84,14 +87,23 @@ end;
   for a procedure. }
 function TLowerCalls.LowerMemberCall(const AName: string; AExpr: TASTExpr;
   AImplicitBase: TFieldInfo; ADecl: TMethodDecl; AArgs: TObjectList;
-  const AMember: string): TMirOperand;
+  const AMember: string; AGlobalClass: TTypeDesc = nil; AIsGlobal: Boolean = False): TMirOperand;
 var
   Recv: TMirOperand;
   RecvType: TTypeDesc;
 begin
   if ADecl = nil then
     Unsupported('call to unresolved method ' + AMember);
-  Recv := LowerReceiver(AName, AExpr, AImplicitBase, RecvType);
+  if AIsGlobal then
+  begin
+    { the object a module-level variable holds: borrowed, like a field's }
+    if (AExpr <> nil) or (AImplicitBase <> nil) or (AGlobalClass = nil) or
+       (AGlobalClass.Kind <> tyClass) then
+      Unsupported('member of a global variable');
+    Recv := LowerReceiver(AName, nil, nil, RecvType, 1);
+  end
+  else
+    Recv := LowerReceiver(AName, AExpr, AImplicitBase, RecvType);
   if (RecvType <> nil) and (RecvType.Kind <> tyClass) then
     Unsupported('method call on a value of type ' + RecvType.Name);
   if FOwned then
@@ -170,6 +182,43 @@ begin
   end;
 end;
 
+{ What a nested routine is handed for a variable of this routine it uses:
+  the variable's address.  A variable held in a register has none: the
+  routine is lowered again with it in the frame, as for a var argument.
+  Only what is one word and lives in one place is handed over: not a record,
+  an array of fixed size or an open array. }
+function TLowerCalls.CaptureAddress(const AName, ACallee: string): TMirOperand;
+var
+  V: TLocal;
+begin
+  if SameText(AName, 'Self') then
+  begin
+    if FSelfReg < 0 then
+      Unsupported('Self captured by ' + ACallee + ' outside a method');
+    if FSelfSlot <> '' then
+      Exit(B.R(B.SlotAddr(FSelfSlot), mtPtr));
+    if (FAddrTaken = nil) or (FAddrTaken.IndexOf('self') >= 0) then
+      Unsupported('Self captured by ' + ACallee);
+    FAddrTaken.Add('self');
+    raise EMirAddressTaken.Create('Self');
+  end;
+  V := FindVar(AName);
+  if (V = nil) or (V.Desc = nil) or
+     ((KindOf(V.Desc) = vkNone) and not IsManaged(V.Desc)) or (V.Desc.Kind = tyRecord) then
+    Unsupported('variable ' + AName + ' captured by ' + ACallee);
+  if V.ByRef then
+    Result := B.R(V.Reg, mtPtr)
+  else if V.Slot <> '' then
+    Result := B.R(B.SlotAddr(V.Slot), mtPtr)
+  else
+  begin
+    if (FAddrTaken = nil) or (FAddrTaken.IndexOf(LowerCase(AName)) >= 0) then
+      Unsupported('variable ' + AName + ' captured by ' + ACallee);
+    FAddrTaken.Add(LowerCase(AName));
+    raise EMirAddressTaken.Create(AName);
+  end;
+end;
+
 { Returns nil for a procedure.  ASelf is the receiver of a method call.
   AVirtual dispatches through the receiver's vtable, whose slot k is at
   offset (k + 1) * 8. }
@@ -180,8 +229,15 @@ var
   I, Reg, Mark, VT, Fn: Int;
   Op: TMirOperand;
   Want, Ret: TMirType;
+  RecRet, RecSret: Boolean;
+  Dest: Int;
+  Slot: string;
 begin
   Result := nil;
+  { taken before anything else is lowered: an argument's own call must not
+    find it }
+  Dest := FRecDestReg;
+  FRecDestReg := -1;
   if ADecl = nil then
     Unsupported('call to built-in or unresolved routine ' + AName);
   CheckSignature(ADecl, True);
@@ -189,9 +245,36 @@ begin
     Unsupported('call to ' + AName + ' with or without a receiver, against its declaration');
   if AArgs.Count <> ADecl.Params.Count then
     Unsupported('call to ' + AName + ' relying on default arguments');
+  RecRet := (ADecl.ResolvedReturnType <> nil) and (ADecl.ResolvedReturnType.Kind = tyRecord);
+  RecSret := False;
+  if RecRet then
+  begin
+    { A record comes back in a place of the caller's: the variable being
+      assigned, or a block of the frame.  One that comes through a buffer
+      finds it cleared, and cleared before the arguments are evaluated, as
+      upstream has it. }
+    RecSret := RecordResultBySret(ADecl.ResolvedReturnType);
+    if Dest < 0 then
+    begin
+      Inc(FRecTemps);
+      Slot := 'rt' + IntToStr(FRecTemps);
+      B.AddSlot(Slot, ((ADecl.ResolvedReturnType.RawSize() + 7) div 8) * 8, 8);
+      Dest := B.SlotAddr(Slot);
+    end;
+    if RecSret then
+      B.Call('memset', mtVoid, [B.R(Dest, mtPtr), B.Imm(0, mtI64),
+        B.Imm(ADecl.ResolvedReturnType.RawSize(), mtI64)]);
+  end
+  else if Dest >= 0 then
+    Unsupported('record assigned from a call that does not return one');
   Ops := TObjectList.Create(False);
   Mark := FHeld.Count;
   try
+    if (ADecl.EnclosingDecl <> nil) and (ADecl.CapturedVars <> nil) then
+      for I := 0 to ADecl.CapturedVars.Count - 1 do
+        Ops.Add(CaptureAddress(ADecl.CapturedVars.Strings[I], AName));
+    if RecSret then
+      Ops.Add(B.R(Dest, mtPtr));
     if ASelf <> nil then
       Ops.Add(ASelf);
     for I := 0 to AArgs.Count - 1 do
@@ -212,7 +295,9 @@ begin
       Ops.Add(Op);
     end;
     Ret := mtVoid;
-    if ADecl.ResolvedReturnType <> nil then
+    if RecRet and not RecSret then
+      Ret := mtI64
+    else if (ADecl.ResolvedReturnType <> nil) and not RecRet then
       Ret := OwnedType(ADecl.ResolvedReturnType, 'result');
     if AVirtual then
     begin
@@ -223,8 +308,13 @@ begin
     end
     else
       Reg := B.CallList(MirRoutineSymbol(ADecl), Ret, Ops);
+    if RecRet and not RecSret then
+      B.Store(mtI64, B.R(Reg, mtI64), B.R(Dest, mtPtr));
     DropTemps(Mark);
-    if Ret <> mtVoid then
+    if RecRet then
+      { a record's value is its address }
+      Result := B.R(Dest, mtPtr)
+    else if Ret <> mtVoid then
       Result := Narrow(B.R(Reg, Ret), ADecl.ResolvedReturnType);
     FCallOwned := IsManaged(ADecl.ResolvedReturnType);
   finally
@@ -334,6 +424,14 @@ begin
       Unsupported('procedure ' + ACall.Name + ' used as a value');
     Exit;
   end;
+  if IsBuiltinCall(ACall, 'GetCurrentDir') and (ACall.Args.Count = 0) then
+  begin
+    { a string the runtime makes }
+    Result := FreshString(B.CallList('_GetCurrentDir', mtPtr, FNoArgs));
+    FCallOwned := True;
+    FCallFresh := True;
+    Exit;
+  end;
   if ACall.ResolvesToUserRoutine or (ACall.Args.Count < 1) then
     Unsupported('call to built-in or unresolved routine ' + ACall.Name);
   Result := LowerBuiltin(ACall, Fresh);
@@ -341,6 +439,104 @@ begin
     whatever its argument was: it is owned only when the runtime made it }
   FCallOwned := Fresh;
   FCallFresh := Fresh;
+end;
+
+{ The built-in procedures that are one call into the runtime.  False for
+  any other. }
+function TLowerCalls.LowerBuiltinProc(ACall: TProcCall): Boolean;
+var
+  Arg, Arg2: TMirOperand;
+  ArgType: TTypeDesc;
+  Mark: Int;
+  Rtl: string;
+begin
+  Result := False;
+  if ACall.Args.Count < 1 then
+    Exit;
+  ArgType := TASTExpr(ACall.Args.Items[0]).ResolvedType;
+  Mark := FHeld.Count;
+  if IsBuiltinCall(ACall, 'FreeMem') and (ACall.Args.Count = 1) and
+     (ArgType <> nil) and (ArgType.Kind in [tyPointer, tyPChar]) then
+  begin
+    Arg := LowerExpr(TASTExpr(ACall.Args.Items[0]));
+    if FOwned or (Arg.Typ <> mtPtr) then
+      Unsupported('FreeMem of something that is not a plain pointer');
+    B.Call('_BlaiseFreeMem', mtVoid, [Arg]);
+    Exit(True);
+  end;
+  if IsBuiltinCall(ACall, 'ZeroMem') and (ACall.Args.Count = 2) and
+     (ArgType <> nil) and (ArgType.Kind in [tyPointer, tyPChar]) then
+  begin
+    Arg := LowerExpr(TASTExpr(ACall.Args.Items[0]));
+    if FOwned or (Arg.Typ <> mtPtr) then
+      Unsupported('ZeroMem of something that is not a plain pointer');
+    Arg2 := LowerInt(TASTExpr(ACall.Args.Items[1]), 'ZeroMem');
+    B.Call('memset', mtVoid, [Arg, B.Imm(0, mtI64), Arg2]);
+    Exit(True);
+  end;
+  if IsBuiltinCall(ACall, 'Halt') and (ACall.Args.Count = 1) then
+  begin
+    { the runtime runs the program's teardown and does not come back }
+    Arg := LowerInt(TASTExpr(ACall.Args.Items[0]), 'Halt');
+    B.Call('_HaltProgram', mtVoid, [Arg]);
+    Exit(True);
+  end;
+  if IsBuiltinCall(ACall, 'DeleteFile') and (ACall.Args.Count = 1) and
+     (ArgType <> nil) and (ArgType.Kind = tyString) then
+  begin
+    Arg := StringOperand(TASTExpr(ACall.Args.Items[0]));
+    B.Call('_DeleteFile', mtVoid, [Arg]);
+    DropTemps(Mark);
+    Exit(True);
+  end;
+  Rtl := '';
+  if IsBuiltinCall(ACall, 'WriteFile') then Rtl := '_WriteFile'
+  else if IsBuiltinCall(ACall, 'AppendFile') then Rtl := '_AppendFile';
+  if (Rtl <> '') and (ACall.Args.Count = 2) and (ArgType <> nil) and
+     (ArgType.Kind = tyString) and
+     (TASTExpr(ACall.Args.Items[1]).ResolvedType <> nil) and
+     (TASTExpr(ACall.Args.Items[1]).ResolvedType.Kind = tyString) then
+  begin
+    Arg := StringOperand(TASTExpr(ACall.Args.Items[0]));
+    Arg2 := StringOperand(TASTExpr(ACall.Args.Items[1]));
+    B.Call(Rtl, mtVoid, [Arg, Arg2]);
+    DropTemps(Mark);
+    Exit(True);
+  end;
+end;
+
+{ The highest or lowest value of an ordinal type, as upstream's backends
+  give it.  False for a type that has none of its own: an array, a string. }
+function OrdinalBound(AType: TTypeDesc; AHigh: Boolean; out AValue: Int64): Boolean;
+begin
+  AValue := 0;
+  Result := False;
+  if AType = nil then
+    Exit;
+  Result := True;
+  if AType.IsSubrange then
+  begin
+    if AHigh then AValue := AType.SubrangeHigh else AValue := AType.SubrangeLow;
+    Exit;
+  end;
+  case AType.Kind of
+    tyEnum:
+      if AHigh then AValue := TEnumTypeDesc(AType).MaxOrdinal()
+      else AValue := TEnumTypeDesc(AType).MinOrdinal();
+    tyBoolean:  if AHigh then AValue := 1;
+    tyByte:     if AHigh then AValue := 255;
+    tyWord:     if AHigh then AValue := 65535;
+    tyUInt32:   if AHigh then AValue := 4294967295;
+    tyUInt64:   if AHigh then AValue := -1;     { all ones }
+    tyInt8:     if AHigh then AValue := 127 else AValue := -128;
+    tySmallInt: if AHigh then AValue := 32767 else AValue := -32768;
+    tyInteger:  if AHigh then AValue := 2147483647 else AValue := -2147483648;
+    tyInt64:
+      if AHigh then AValue := 9223372036854775807
+      else AValue := -9223372036854775807 - 1;
+  else
+    Result := False;
+  end;
 end;
 
 { Format(F, [A, B]): the runtime reads a block of (tag, value) pairs, tag 0
@@ -431,7 +627,8 @@ function TLowerCalls.LowerBuiltin(ACall: TFuncCallExpr; out AFresh: Boolean): TM
 var
   Arg, Arg2, Arg3: TMirOperand;
   ArgType, ArrType: TTypeDesc;
-  Mark: Int;
+  Mark, Tmp: Int;
+  Bound: Int64;
   Name, Rtl: string;
 begin
   Result := nil;
@@ -455,6 +652,93 @@ begin
     else
       Result := B.R(B.Call('_StringPos', mtI64, [Arg, Arg2]), mtI64);
     DropTemps(Mark);
+    Exit;
+  end;
+  if IsBuiltinCall(ACall, 'CompareStr') or IsBuiltinCall(ACall, 'CompareText') then
+    if ACall.Args.Count = 2 then
+    begin
+      { the runtime answers a 32-bit integer }
+      Arg := StringOperand(TASTExpr(ACall.Args.Items[0]));
+      Arg2 := StringOperand(TASTExpr(ACall.Args.Items[1]));
+      if Name = 'comparestr' then Rtl := '_StringCompare' else Rtl := '_StringCompareText';
+      Result := B.R(B.Call(Rtl, mtI64, [Arg, Arg2]), mtI64);
+      DropTemps(Mark);
+      Result := B.R(B.Convert(moSExt, mtI64, Low32(Result)), mtI64);
+      Exit;
+    end;
+  if IsBuiltinCall(ACall, 'ChangeFileExt') and (ACall.Args.Count = 2) then
+  begin
+    Arg := StringOperand(TASTExpr(ACall.Args.Items[0]));
+    Arg2 := StringOperand(TASTExpr(ACall.Args.Items[1]));
+    Result := B.R(B.Call('_ChangeFileExt', mtPtr, [Arg, Arg2]), mtPtr);
+    DropTemps(Mark);
+    Result := FreshString(Result.Reg);
+    AFresh := True;
+    Exit;
+  end;
+  if IsBuiltinCall(ACall, 'ReallocMem') and (ACall.Args.Count = 2) and
+     (ArgType <> nil) and (ArgType.Kind in [tyPointer, tyPChar]) then
+  begin
+    Arg := LowerExpr(TASTExpr(ACall.Args.Items[0]));
+    if FOwned or (Arg.Typ <> mtPtr) then
+      Unsupported('ReallocMem of something that is not a plain pointer');
+    Arg2 := LowerInt(TASTExpr(ACall.Args.Items[1]), 'ReallocMem');
+    Exit(B.R(B.Call('_BlaiseReallocMem', mtPtr, [Arg, Arg2]), mtPtr));
+  end;
+  if IsBuiltinCall(ACall, 'GetMem') and (ACall.Args.Count = 1) then
+  begin
+    Arg := LowerInt(TASTExpr(ACall.Args.Items[0]), 'GetMem');
+    Exit(B.R(B.Call('_BlaiseGetMem', mtPtr, [Arg]), mtPtr));
+  end;
+  if IsBuiltinCall(ACall, 'ParamStr') and (ACall.Args.Count = 1) then
+  begin
+    Arg := LowerInt(TASTExpr(ACall.Args.Items[0]), 'ParamStr');
+    Result := FreshString(B.Call('_ParamStr', mtPtr, [Arg]));
+    AFresh := True;
+    Exit;
+  end;
+  if IsBuiltinCall(ACall, 'FileAge') and (ACall.Args.Count = 1) and
+     (ArgType <> nil) and (ArgType.Kind = tyString) then
+  begin
+    Arg := StringOperand(TASTExpr(ACall.Args.Items[0]));
+    Result := B.R(B.Call('_FileAge', mtI64, [Arg]), mtI64);
+    DropTemps(Mark);
+    Exit;
+  end;
+  if IsBuiltinCall(ACall, 'Abs') and (ACall.Args.Count = 1) and
+     (KindOf(ArgType) = vkInt) and (ArgType.Kind <> tyUInt32) then
+  begin
+    { upstream's is a 64-bit one for the 64-bit types and a 32-bit one whose
+      result is read unsigned for the others: the same number here, the
+      lowest 32-bit integer included (not for a UInt32, which it reads as
+      signed) }
+    Arg := LowerInt(TASTExpr(ACall.Args.Items[0]), 'Abs');
+    Tmp := B.Copy(mtI64, Arg);
+    Rtl := NewLabel('absneg');
+    Name := NewLabel('absdone');
+    Branch(B.R(B.Compare(moICmp, mcSLt, B.R(Tmp, mtI64), B.Imm(0, mtI64)), mtI8), Rtl, Name);
+    StartBlock(Rtl);
+    B.CopyTo(Tmp, mtI64,
+      B.R(B.Binary(moSub, mtI64, B.Imm(0, mtI64), B.R(Tmp, mtI64)), mtI64));
+    Jump(Name);
+    StartBlock(Name);
+    Exit(B.R(Tmp, mtI64));
+  end;
+  if IsBuiltinCall(ACall, 'UpCase') and (ACall.Args.Count = 1) then
+  begin
+    { of a string, its first byte.  Upstream does not release a string made
+      for the occasion, so one is not accepted. }
+    if (ArgType <> nil) and ArgType.IsString() then
+    begin
+      Arg := LowerExpr(TASTExpr(ACall.Args.Items[0]));
+      if FOwned then
+        Unsupported('UpCase of a call''s result');
+      Arg := B.R(B.Call('_OrdAt', mtI64, [Arg, B.Imm(0, mtI64)]), mtI64);
+    end
+    else
+      Arg := LowerInt(TASTExpr(ACall.Args.Items[0]), 'UpCase');
+    Result := FreshString(B.Call('_UpCase', mtPtr, [Arg]));
+    AFresh := True;
     Exit;
   end;
   if (not ACall.IsTypeCast) and (ACall.Args.Count = 3) and (Name = 'copy') and
@@ -501,6 +785,15 @@ begin
   end;
   if ACall.Args.Count <> 1 then
     Unsupported('call to built-in or unresolved routine ' + ACall.Name);
+  if (not ACall.IsTypeCast) and ((Name = 'high') or (Name = 'low')) and
+     OrdinalBound(ArgType, Name = 'high', Bound) then
+  begin
+    { the bound of an ordinal type, or of a value's type: a constant, the
+      operand not evaluated }
+    if KindOf(ArgType) = vkBool then
+      Exit(B.Imm(Bound, mtI8));
+    Exit(B.Imm(Bound, mtI64));
+  end;
   if (not ACall.IsTypeCast) and (ArgType <> nil) and
      (ArgType.Kind in [tyDynArray, tyStaticArray]) and
      ((Name = 'length') or (Name = 'high') or (Name = 'low')) then
@@ -541,6 +834,7 @@ begin
     else if Name = 'extractfiledir' then Rtl := '_ExtractFileDir'
     else if Name = 'extractfileext' then Rtl := '_ExtractFileExt'
     else if Name = 'readfile' then Rtl := '_ReadFile'
+    else if Name = 'listdir' then Rtl := '_ListDir'
     else if (Name = 'getenvironmentvariable') or (Name = 'getenvvar') then Rtl := '_GetEnvVar';
     if Rtl <> '' then
     begin
@@ -641,7 +935,7 @@ begin
       Exit;
     end;
     if (ArgType <> nil) and (ACall.ResolvedType <> nil) and (KindOf(ArgType) = vkInt) and
-       (ArgType.ByteSize() = 8) and (ACall.ResolvedType.Kind in [tyPointer, tyPChar]) then
+       (ArgType.ByteSize() = 8) and (ACall.ResolvedType.Kind in [tyPointer, tyPChar, tyClass]) then
     begin
       Result := LowerInt(TASTExpr(ACall.Args.Items[0]), 'cast');
       if Result.IsReg then

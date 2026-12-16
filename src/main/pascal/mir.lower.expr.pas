@@ -20,6 +20,7 @@ type
     function StringOperand(AExpr: TASTExpr): TMirOperand; override;
     function LowerConcat(AExpr: TBinaryExpr): TMirOperand;
     function LowerSubscript(AExpr: TStringSubscriptExpr): TMirOperand;
+    function LowerAddrOf(AExpr: TAddrOfExpr): TMirOperand;
     function LowerIn(AExpr: TBinaryExpr): TMirOperand;
     function LowerExpr(AExpr: TASTExpr): TMirOperand; override;
     function LowerInt(AExpr: TASTExpr; const AWhat: string): TMirOperand; override;
@@ -397,6 +398,62 @@ end;
   calls is read after an index that may run code and could reassign it.  A
   string the expression owns lives to the end of the statement, and so does
   a borrowed one while the index runs code. }
+{ @X: where a plain variable, a field or an element of a dynamic array
+  lives.  A local whose address is taken moves to the frame, as for a var
+  argument.  Nothing counted has its address taken here: a write through
+  the pointer would bypass the count. }
+function TLowerExpr.LowerAddrOf(AExpr: TAddrOfExpr): TMirOperand;
+var
+  Inner: TASTExpr;
+  Sub: TStringSubscriptExpr;
+  Id: TIdentExpr;
+  V: TLocal;
+  Field: TFieldInfo;
+  Arr: TTypeDesc;
+  S, Idx: TMirOperand;
+begin
+  Inner := AExpr.Expr;
+  if Inner is TStringSubscriptExpr then
+  begin
+    Sub := TStringSubscriptExpr(Inner);
+    if (Sub.StrExpr.ResolvedType = nil) or (Sub.IndexExpr = nil) or
+       (Sub.StrExpr.ResolvedType.Kind <> tyDynArray) or
+       (ElemTypeOf(Sub.StrExpr.ResolvedType) = nil) or
+       IsManaged(ElemTypeOf(Sub.StrExpr.ResolvedType)) then
+      Unsupported('address of an element of something that is not a dynamic array of plain values');
+    if ExprMayCall(Sub.IndexExpr) then
+      Unsupported('array index that may call');
+    S := ArrayStorage(Sub.StrExpr, Arr);
+    Idx := LowerInt(Sub.IndexExpr, 'array index');
+    Exit(ElemAddr(S, Arr, Idx));
+  end;
+  if (Inner.ResolvedType = nil) or (KindOf(Inner.ResolvedType) = vkNone) or
+     IsManaged(Inner.ResolvedType) or (Inner.ResolvedType.Kind = tyRecord) then
+    Unsupported('address of something that is not a plain variable');
+  if IsFieldPlace(Inner) then
+    Exit(FieldPlace(Inner, 'address', Field));
+  if IsGlobalPlace(Inner) then
+    Exit(GlobalAddr(TIdentExpr(Inner).Name));
+  if not (Inner is TIdentExpr) then
+    Unsupported('address of something that is not a plain variable');
+  Id := TIdentExpr(Inner);
+  V := FindVar(Id.Name);
+  if (V = nil) or Id.IsGlobal or Id.IsImplicitSelf or Id.IsImplicitSelfMethod or
+     Id.IsConstant or Id.IsMetaclassRef or (Id.QualifierUnit <> '') or V.IsConst then
+    Unsupported('address of something that is not a plain variable');
+  if V.ByRef then
+    Result := B.R(V.Reg, mtPtr)
+  else if V.Slot <> '' then
+    Result := B.R(B.SlotAddr(V.Slot), mtPtr)
+  else
+  begin
+    if (FAddrTaken = nil) or (FAddrTaken.IndexOf(LowerCase(Id.Name)) >= 0) then
+      Unsupported('address of something that is not a plain variable');
+    FAddrTaken.Add(LowerCase(Id.Name));
+    raise EMirAddressTaken.Create(Id.Name);
+  end;
+end;
+
 function TLowerExpr.LowerSubscript(AExpr: TStringSubscriptExpr): TMirOperand;
 var
   S, Idx: TMirOperand;
@@ -656,7 +713,8 @@ begin
   begin
     MC := TMethodCallExpr(AExpr);
     if MC.IsMetaclassDispatch then Unsupported('call through a metaclass');
-    if MC.IsGlobal then Unsupported('member of a global variable');
+    if MC.IsGlobal and (MC.IsStaticCall or MC.IsConstructorCall) then
+      Unsupported('member of a global variable');
     if (MC.LoweredCall <> nil) or MC.IsBuiltinToString or
        MC.IsBuiltinInheritsFrom or MC.IsProcFieldCall then
       Unsupported('method call ' + MC.Name + ' of a kind not covered');
@@ -673,7 +731,7 @@ begin
         MC.Name)
     else
       Result := LowerMemberCall(MC.ObjectName, MC.ObjExpr, nil, TMethodDecl(MC.ResolvedMethod),
-        MC.Args, MC.Name);
+        MC.Args, MC.Name, MC.ResolvedClassType, MC.IsGlobal);
     if Result = nil then
       Unsupported('procedure ' + MC.Name + ' used as a value');
     Owned := FCallOwned;
@@ -737,6 +795,8 @@ begin
     Owned := FCallOwned;
     Fresh := FCallFresh;
   end
+  else if AExpr is TAddrOfExpr then
+    Result := LowerAddrOf(TAddrOfExpr(AExpr))
   else
     Unsupported('expression ' + AExpr.ClassName);
   { A second opinion on who owns a managed value: upstream's own rule.  A
