@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
-"""Splits upstream's uSemantic.pas into a chain of units, without changing it.
+"""Splits one of upstream's one-class units into a chain of units, without
+changing it.
 
-    split-semantic.py UPSTREAM_USEMANTIC RULES OUTPUT_DIR
+    split-class.py [--suggest-order] UNIT.pas CLASS PREFIX RULES OUTPUT_DIR
 
-TSemanticAnalyser is one class of some 450 methods in 30,000 lines.  This
-writes the same code as a chain of classes, one a unit: a core that holds the
-fields, the routines that are not methods and the methods no rule names, then
-one layer for each line of RULES, and last a uSemantic.pas whose
-TSemanticAnalyser is the top of the chain, so that nothing outside changes.
+uSemantic.pas is TSemanticAnalyser, one class of some 450 methods in 30,000
+lines; uParser.pas is TParser, 127 methods in 8,000.  This writes the same
+code as a chain of classes, one a unit: a core that holds the fields, the
+routines that are not methods and the methods no rule names, then one layer
+for each line of RULES, and last a unit of the original name whose CLASS is
+the top of the chain, so that nothing outside changes.  The classes of the
+chain are named PREFIX and the layer: TSemCore, TParTokens.
 No method body is rewritten.  A method that a lower layer calls in a higher
 one is declared in the core as virtual and abstract, and overridden where it
 is: the count of those is the measure of how tangled the layers are.
 
-It is a program and not a patch: it reads whatever uSemantic.pas it is given
+With --suggest-order it writes nothing: it looks for the order of the layers
+that leaves the fewest such methods, and prints it.
+
+It is a program and not a patch: it reads whatever unit it is given
 and is run again when upstream moves.  It prints what it did.
 """
 import re
@@ -21,22 +27,26 @@ import sys
 HEAD = re.compile(r'^(procedure|function|constructor|destructor)\s+(?:(\w+)\.)?(\w+)')
 SECTION = re.compile(r'^(type|const|var|threadvar|resourcestring)\b')
 MEMBER = re.compile(r'^    (procedure|function|constructor|destructor)\s+(\w+)')
-CLASS = 'TSemanticAnalyser'
+CLASS = ''          # set from the command line
 CORE = 'core'
 
 
 def fail(msg):
-    sys.exit('split-semantic: ' + msg)
+    sys.exit('split-class: ' + msg)
 
 
 def read_rules(path):
+    """The rules, and the order of the chain when an @order line gives one."""
     rules = []
+    order = None
     for line in open(path, encoding='utf-8'):
         line = line.split('#')[0].strip()
-        if line:
+        if line.startswith('@order'):
+            order = line.split()[1:]
+        elif line:
             layer, pattern = line.split(None, 1)
             rules.append((layer, re.compile(pattern)))
-    return rules
+    return rules, order
 
 
 def layer_of(name, rules, pinned):
@@ -83,15 +93,25 @@ def decl_end(lines, at):
 
 
 def main():
-    if len(sys.argv) != 4:
-        fail('usage: split-semantic.py UPSTREAM_USEMANTIC RULES OUTPUT_DIR')
+    global CLASS
+    suggest = '--suggest-order' in sys.argv
+    if suggest:
+        sys.argv.remove('--suggest-order')
+    if len(sys.argv) != 6:
+        fail('usage: split-class.py UNIT.pas CLASS PREFIX RULES OUTPUT_DIR')
     src = open(sys.argv[1], encoding='utf-8').read().split('\n')
-    rules = read_rules(sys.argv[2])
-    out = sys.argv[3]
+    CLASS = sys.argv[2]
+    prefix = sys.argv[3]
+    rules, chain = read_rules(sys.argv[4])
+    out = sys.argv[5]
     layers = []
     for layer, _ in rules:
         if layer not in layers:
             layers.append(layer)
+    if chain is not None:
+        if sorted(chain) != sorted(layers):
+            fail('@order does not name every layer once')
+        layers = chain
 
     unit_at = next(i for i, l in enumerate(src) if l.startswith('unit '))
     intf_at = src.index('interface')
@@ -99,7 +119,9 @@ def main():
     cls_at = next(i for i, l in enumerate(src) if l.startswith('  ' + CLASS + ' = class'))
     cls_end = next(i for i in range(cls_at, impl_at) if src[i] == '  end;')
     end_at = max(i for i, l in enumerate(src) if l.startswith('end.'))
-    parent = re.search(r'class\((\w+)\)', src[cls_at]).group(1)
+    unit = re.match(r'unit\s+([\w.]+)', src[unit_at]).group(1)
+    m = re.search(r'class\((\w+)\)', src[cls_at])
+    parent = '(' + m.group(1) + ')' if m else ''
 
     # the interface: its uses clause, what comes before the class and after
     uses_at = next(i for i in range(intf_at, cls_at) if src[i].startswith('uses'))
@@ -222,6 +244,36 @@ def main():
                 forward.append(name)
                 break
 
+    if suggest:
+        # the order of the layers that leaves the fewest such methods: start
+        # from the order given, move one layer at a time while it helps
+        refs = {}       # method -> the layers whose text names it
+        for name in names:
+            if where[name] == CORE:
+                continue
+            pattern = re.compile(r'\b' + name + r'\b')
+            refs[name] = {l for l in order if l != where[name] and
+                          any(pattern.search(t) for t in text_of.get(l, []))}
+
+        def cost(seq):
+            r = {l: k for k, l in enumerate([CORE] + seq)}
+            return sum(1 for n, ls in refs.items() if any(r[l] < r[where[n]] for l in ls))
+
+        best = list(layers)
+        improved = True
+        while improved:
+            improved = False
+            for layer in list(best):
+                rest = [l for l in best if l != layer]
+                for at in range(len(rest) + 1):
+                    trial = rest[:at] + [layer] + rest[at:]
+                    if cost(trial) < cost(best):
+                        best = trial
+                        improved = True
+        print('order given:  %d methods called from below: %s' % (cost(layers), ' '.join(layers)))
+        print('order found:  %d methods called from below: %s' % (cost(best), ' '.join(best)))
+        return
+
     def signature(a):
         j = a
         while not HEAD.match(src[j]):
@@ -234,21 +286,21 @@ def main():
     free = [c for c in shared if c[0] == 'routine' and c[1] == '']
 
     def unit_name(layer):
-        return 'uSemantic.' + layer
+        return unit + '.' + layer
 
     def class_name(layer):
-        return 'TSem' + layer[0].upper() + layer[1:]
+        return prefix + layer[0].upper() + layer[1:]
 
     header = src[:unit_at]
-    note = ['{ Generated by blaise-mir tools/split-semantic.py from upstream uSemantic.pas.',
+    note = ['{ Generated by blaise-mir tools/split-class.py from upstream %s.pas.' % unit,
             '  Not edited by hand: change the rules and run it again. }', '']
-    impl_clause = 'uses\n  uSemantic' + (', ' + impl_uses if impl_uses else '') + ';'
+    impl_clause = 'uses\n  ' + unit + (', ' + impl_uses if impl_uses else '') + ';'
 
     # the core
     w = header + note + ['unit ' + unit_name(CORE) + ';', '', 'interface', '',
                          'uses', '  ' + intf_uses + ';', '', 'type']
     w += before_class
-    w += ['  ' + class_name(CORE) + ' = class(' + parent + ')']
+    w += ['  ' + class_name(CORE) + ' = class' + parent]
     w += core_body
     if forward:
         w += ['  protected', '    { Defined in a layer above, and called from one below it. }']
@@ -297,7 +349,7 @@ def main():
         report.append((unit_name(layer), len(w), len(mine)))
         below = layer
 
-    # uSemantic itself: the names the rest of the compiler uses
+    # the unit itself: the names the rest of the compiler uses
     w = src[:uses_end] + [src[uses_end].rstrip().rstrip(';') + ',',
                           '  ' + ', '.join(unit_name(l) for l in order) + ';', '', 'type']
     for line in before_class:
@@ -307,11 +359,11 @@ def main():
     w += src[comment_start(src, cls_at):cls_at]
     w += ['  ' + CLASS + ' = class(' + class_name(below) + ')', '  end;']
     w += after_class + ['implementation', ''] + src[init_at:end_at] + ['end.', '']
-    open(out + '/uSemantic.pas', 'w', encoding='utf-8').write('\n'.join(w))
-    report.append(('uSemantic', len(w), 0))
+    open(out + '/' + unit + '.pas', 'w', encoding='utf-8').write('\n'.join(w))
+    report.append((unit, len(w), 0))
 
-    print('uSemantic.pas: %d lines, %d methods, %d routines that are not methods' %
-          (len(src), len(names), len(free)))
+    print('%s.pas: %d lines, %d methods, %d routines that are not methods' %
+          (unit, len(src), len(names), len(free)))
     for unit, count, meths in report:
         print('  %-22s %6d lines %4d methods' % (unit, count, meths))
     print('methods a lower layer calls in a higher one: %d of %d' % (len(forward), len(names)))

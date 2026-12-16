@@ -1,7 +1,8 @@
 #!/bin/sh
-# Splits upstream's uSemantic.pas and proves the split changes nothing.
-#   ./tools/split-semantic.sh           generate, build, compare (two minutes)
-#   ./tools/split-semantic.sh --suite   also run upstream's tests on the split
+# Splits upstream's uSemantic.pas and uParser.pas and proves the split changes
+# nothing.
+#   ./tools/split-frontend.sh           generate, build, compare (two minutes)
+#   ./tools/split-frontend.sh --suite   also run upstream's tests on the split
 #                                       compiler (ten minutes more)
 # The units are written to target/split.  The proof is upstream's own: the
 # compiler built from the split units compiles the unsplit sources to the
@@ -17,13 +18,17 @@ STD=$UPS/stdlib/src/main/pascal
 OUT=$PWD/target/split
 rm -rf "$OUT"
 mkdir -p "$OUT"
-python3 -I tools/split-semantic.py "$SRC/uSemantic.pas" tools/split-semantic.rules "$OUT"
+python3 -I tools/split-class.py "$SRC/uSemantic.pas" TSemanticAnalyser TSem tools/split-semantic.rules "$OUT"
+python3 -I tools/split-class.py "$SRC/uParser.pas" TParser TPar tools/split-parser.rules "$OUT"
 W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT
-# upstream's sources with the split units in place of uSemantic.pas
+# upstream's sources with the split units in place of the two it has
 mkdir "$W/src"
 for f in "$SRC"/*; do
-  [ "$(basename "$f")" = uSemantic.pas ] || ln -s "$f" "$W/src/"
+  case $(basename "$f") in
+    uSemantic.pas|uParser.pas) ;;
+    *) ln -s "$f" "$W/src/" ;;
+  esac
 done
 cp "$OUT"/*.pas "$W/src/"
 cd "$W"
