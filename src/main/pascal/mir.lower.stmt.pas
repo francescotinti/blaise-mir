@@ -329,9 +329,11 @@ begin
       B.Store(mtI8, Value, Addr);
       Exit;
     end;
-    if (Local = nil) or (Local.Desc = nil) or (Local.Desc.Kind <> tyDynArray) or
+    if (Local = nil) or (Local.Desc = nil) or
+       not ((Local.Desc.Kind = tyDynArray) or
+            (IsPlainStaticArray(Local.Desc) and Local.ByRef and (Local.Slot = ''))) or
        ((Local.Slot = '') and not Local.ByRef) then
-      Unsupported('element write to an array that is not a field or a local dynamic array');
+      Unsupported('element write to an array that is not a field or a local array');
     Arr := Local.Desc;
     IndexExpr := ASub.IndexExpr;
     ValueExpr := ASub.ValueExpr;
@@ -1315,6 +1317,20 @@ begin
     Cond := LowerCall(TMethodDecl(TInheritedCallStmt(AStmt).ResolvedMethod),
       TInheritedCallStmt(AStmt).Args, TInheritedCallStmt(AStmt).Name, SelfValue());
     DiscardResult(Cond, TMethodDecl(TInheritedCallStmt(AStmt).ResolvedMethod));
+  end
+  else if (AStmt is TExprCallStmt) and
+          not (TExprCallStmt(AStmt).Call is TIndirectFuncCallExpr) then
+  begin
+    { a built-in function used as a statement: evaluated, its result
+      dropped.  One that hands over a counted value would have to be
+      released as upstream releases it. }
+    if (TExprCallStmt(AStmt).Call.ResolvedType = nil) or
+       IsManaged(TExprCallStmt(AStmt).Call.ResolvedType) or
+       (KindOf(TExprCallStmt(AStmt).Call.ResolvedType) = vkNone) then
+      Unsupported('call used as a statement whose result is not a plain value');
+    LowerExpr(TExprCallStmt(AStmt).Call);
+    if FOwned then
+      Unsupported('call used as a statement whose result is owned');
   end
   else
     Unsupported('statement ' + AStmt.ClassName);

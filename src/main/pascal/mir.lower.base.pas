@@ -182,6 +182,7 @@ function MirRoutineSymbol(ADecl: TMethodDecl): string;
 function KindOf(AType: TTypeDesc): TValKind;
 function IsPlainRecord(AType: TTypeDesc): Boolean;
 function IsMethodPtr(AType: TTypeDesc): Boolean;
+function IsPlainStaticArray(AType: TTypeDesc): Boolean;
 function IsManaged(AType: TTypeDesc): Boolean;
 function ArcKindOf(AType: TTypeDesc): TMirArcKind;
 function ByteSizeOf(AType: TTypeDesc): Int;
@@ -241,6 +242,15 @@ function IsMethodPtr(AType: TTypeDesc): Boolean;
 begin
   Result := (AType <> nil) and (AType.Kind = tyProcedural) and
     TProceduralTypeDesc(AType).IsMethodPtr and not TProceduralTypeDesc(AType).IsReference;
+end;
+
+{ A fixed array of integers, Booleans or raw pointers: a block of bytes. }
+function IsPlainStaticArray(AType: TTypeDesc): Boolean;
+begin
+  Result := (AType <> nil) and (AType.Kind = tyStaticArray) and
+    (ElemTypeOf(AType) <> nil) and (KindOf(ElemTypeOf(AType)) <> vkNone) and
+    (not (ElemTypeOf(AType).Kind in [tyClass, tyString, tyDynArray])) and
+    not ArcTypeHasManagedContent(AType);
 end;
 
 { A value the frame owns a reference to once it is stored. }
