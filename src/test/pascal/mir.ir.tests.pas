@@ -23,6 +23,7 @@ type
   published
     procedure TestCellsOfALoopLiveInMachineRegisters;
     procedure TestVariablesOfARoutineWithATryStayInTheFrame;
+    procedure TestRetainAndReleaseOfALiteralAreDropped;
     procedure TestRegistersDeadInTheirBlockShareCells;
     procedure TestRegisterReadInAnotherBlockKeepsItsCell;
     procedure TestRegisterAssignedTwiceKeepsItsCell;
@@ -63,7 +64,7 @@ implementation
 
 uses
   SysUtils, Classes, mir.types, mir.instr, mir.build, mir.print, mir.parse,
-  mir.verify, mir.homes;
+  mir.verify, mir.homes, mir.arc;
 
 const
   FIB = '''
@@ -598,6 +599,38 @@ begin
       ret i64 %4
     }
     '''));
+end;
+
+procedure TMirIrTests.TestRetainAndReleaseOfALiteralAreDropped;
+var
+  M: TMirModule;
+  T: string;
+begin
+  { %2 is a literal's characters: immortal.  %3 is loaded, and %5 is a
+    literal only in another block: both keep their instruction. }
+  M := ParseMirModule('''
+    func @Name(%0: ptr): void {
+    entry:
+      %1 = symaddr @__s7
+      %2 = add ptr %1, 24
+      retain string %2
+      %3 = load ptr, %0
+      release string %3
+      store ptr %2, %0
+      %4 = symaddr @__s8
+      %5 = add ptr %4, 24
+      br next
+    next:
+      retain string %5
+      ret void
+    }
+    ''');
+  AssertEquals(1, MirDropDeadArc(M.Func(0)));
+  T := MirFunctionText(M.Func(0));
+  AssertFalse('the retain of the literal', Pos('retain string %2', T) >= 0);
+  AssertTrue('the release of what was loaded', Pos('release string %3', T) >= 0);
+  AssertTrue('the retain in the other block', Pos('retain string %5', T) >= 0);
+  M.Free();
 end;
 
 procedure TMirIrTests.TestVariablesOfARoutineWithATryStayInTheFrame;
