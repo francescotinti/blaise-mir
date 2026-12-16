@@ -85,7 +85,12 @@ begin
     Result := LoadAt(FieldAddr(SelfValue(), AImplicitBase), AType, 'field');
   end
   else if SameText(AName, 'Self') and (FSelfReg >= 0) then
-    Result := SelfValue()
+  begin
+    Result := SelfValue();
+    { in a record's method Self is the record's address }
+    if FDecl.IsRecordMethod then
+      FRecvRecord := True;
+  end
   else
   begin
     V := FindVar(AName);
@@ -110,6 +115,10 @@ begin
   if AIsGlobal then
   begin
     { the object a module-level variable holds: borrowed, like a field's }
+    if (AExpr = nil) and (AImplicitBase = nil) and (AGlobalClass <> nil) and
+       (AGlobalClass.Kind = tyRecord) and ADecl.IsRecordMethod and (not ADecl.IsStatic) then
+      { a module-level record: the method gets its address }
+      Exit(LowerCall(ADecl, AArgs, AMember, GlobalAddr(AName), False));
     if (AExpr <> nil) or (AImplicitBase <> nil) or (AGlobalClass = nil) or
        (AGlobalClass.Kind <> tyClass) then
       Unsupported('member of a global variable');
@@ -119,6 +128,10 @@ begin
   end
   else
     Recv := LowerReceiver(AName, AExpr, AImplicitBase, RecvType);
+  if (RecvType <> nil) and (RecvType.Kind = tyRecord) and ADecl.IsRecordMethod and
+     (not ADecl.IsStatic) and (not FOwned) and (Recv.Typ = mtPtr) then
+    { a record's value is where it is: the method gets that address }
+    Exit(LowerCall(ADecl, AArgs, AMember, Recv, False));
   if (RecvType <> nil) and (RecvType.Kind <> tyClass) then
     Unsupported('method call on a value of type ' + RecvType.Name);
   if FOwned then
@@ -173,9 +186,11 @@ begin
     for I := 0 to AArgs.Count - 1 do
     begin
       P := TProcParamInfo(PT.Params.Items[I]);
-      if P.IsVarParam or (KindOf(P.TypeDesc) = vkNone) then
+      if P.IsVarParam or (P.TypeDesc = nil) or
+         ((P.TypeDesc.Kind <> tyRecord) and (KindOf(P.TypeDesc) = vkNone)) then
         Unsupported('argument of a kind not covered in a call through ' + AName);
-      Op := LowerExpr(TASTExpr(AArgs.Items[I]));
+      { a record goes as its address, and the routine called copies it }
+      Op := LowerValueOf(TASTExpr(AArgs.Items[I]), P.TypeDesc);
       Want := ValueType(P.TypeDesc, 'argument');
       if Op.Typ <> Want then
         Unsupported('argument conversion in a call through ' + AName);
