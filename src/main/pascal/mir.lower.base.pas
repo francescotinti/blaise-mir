@@ -72,6 +72,8 @@ type
     IsOpen: Boolean;     { an open-array parameter: Reg is where its
                            elements start, the caller's and borrowed }
     High: Int;           { for one, the register its last index arrives in }
+    InEnv: Boolean;      { a local a closure of the routine uses: it lives in
+                           the routine's environment, not in the frame }
     HasPlace: Boolean;   { a variable of the parent, in a nested routine }
     Place: Int;          { for one, the register its place arrived in }
   end;
@@ -222,6 +224,7 @@ function IsIntf(AType: TTypeDesc): Boolean;
 function IsPlainStaticArray(AType: TTypeDesc): Boolean;
 function IsRefProc(AType: TTypeDesc): Boolean;
 function EnvOnlySelf(ADecl: TMethodDecl): Boolean;
+function EnvCovered(ADecl: TMethodDecl): Boolean;
 function EnvCleanupSymbol(ADecl: TMethodDecl): string;
 function CountedArrayFields(AType: TTypeDesc): string;
 function QuietIndex(AExpr: TASTExpr): Boolean;
@@ -337,6 +340,32 @@ begin
     (ADecl.EnvType is TRecordTypeDesc) and
     (TRecordTypeDesc(ADecl.EnvType).FindField('Self') <> nil) and
     not TRecordTypeDesc(ADecl.EnvType).FindField('Self').IsWeak;
+end;
+
+{ Whether the environment of the routine's closures is one the IR builds:
+  one for the whole routine, every name it shares a field of the record
+  the semantic pass made, and no [Weak Self]. }
+function EnvCovered(ADecl: TMethodDecl): Boolean;
+var
+  I: Int;
+  F: TFieldInfo;
+begin
+  if (ADecl.BlockEnvTypes <> nil) and (ADecl.BlockEnvTypes.Count > 0) then
+    Exit(False);
+  if ADecl.EnvCaptured = nil then
+    Exit(True);
+  if not (ADecl.EnvType is TRecordTypeDesc) then
+    Exit(False);
+  for I := 0 to ADecl.EnvCaptured.Count - 1 do
+  begin
+    F := TRecordTypeDesc(ADecl.EnvType).FindField(ADecl.EnvCaptured.Strings[I]);
+    if (F = nil) or F.IsWeak then
+      Exit(False);
+    if (not SameText(ADecl.EnvCaptured.Strings[I], 'Self')) and
+       (F.IsUnretained or (KindOf(F.TypeDesc) = vkNone)) then
+      Exit(False);
+  end;
+  Result := True;
 end;
 
 { The routine upstream emits to clear the routine's environment. }
@@ -654,7 +683,7 @@ begin
        the environment }
      not ((not AIsCallee) and ADecl.IsAnonThunk and (ADecl.OwnerTypeName = '') and
           ((ADecl.CapturedVars = nil) or (ADecl.CapturedVars.Count = 0)) and
-          EnvOnlySelf(ADecl)) and
+          EnvCovered(ADecl)) and
      { the body of a routine declared inside another: the places of the
        parent's variables are its first parameters (TLowering.Run) }
      not ((not AIsCallee) and (ADecl.EnclosingDecl <> nil) and (not ADecl.IsAnonThunk) and

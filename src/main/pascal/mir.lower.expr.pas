@@ -609,6 +609,16 @@ begin
       Unsupported('address of something that is not a plain variable');
     Exit;
   end;
+  if IsPlainStaticArray(Inner.ResolvedType) and
+     ((Inner is TIdentExpr) or (Inner is TFieldAccessExpr)) then
+  begin
+    { a whole fixed array of plain values: where its elements start }
+    Result := ArrayStorage(Inner, Arr);
+    if (Arr = nil) or (Arr.Kind <> tyStaticArray) then
+      Unsupported('address of something that is not a plain variable');
+    FOwned := False;
+    Exit;
+  end;
   if (Inner.ResolvedType = nil) or (KindOf(Inner.ResolvedType) = vkNone) or
      IsManaged(Inner.ResolvedType) or (Inner.ResolvedType.Kind = tyRecord) then
     Unsupported('address of something that is not a plain variable');
@@ -985,8 +995,13 @@ begin
       if (Id.ResolvedType is TMetaClassTypeDesc) and
          (TMetaClassTypeDesc(Id.ResolvedType).BaseClass <> nil) and
          (TMetaClassTypeDesc(Id.ResolvedType).BaseClass.Kind = tyClass) then
+      begin
+        { nothing is owned here, whatever the expression before left }
+        FOwned := False;
+        FFresh := False;
         Exit(B.R(B.SymAddr('typeinfo_' +
           ClassStem(TMetaClassTypeDesc(Id.ResolvedType).BaseClass)), mtPtr));
+      end;
       Unsupported('class reference ' + Id.Name);
     end;
     if Id.IsConstant then

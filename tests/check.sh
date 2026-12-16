@@ -113,7 +113,7 @@ echo "ok  ir: plain records (locals, parameters, fields, copies) give the same o
 ./globals.mir > globals.mir.out
 cmp globals.up.out globals.mir.out
 echo "ok  ir: module-level variables give the same output"
-for P in paths frees arrays pointers output dynarrays buffers libtour globals2 externals frees2 addresses nested builtins2 recresults mrecords casts2 procvals ptrmanaged builtins3 localarrays weakrec quietindex threadvars floats builtins4 intfs nestedrec recarrays forinstr tail1 callindex methodptr2 globalrecv f32vals openarr tail2 closures openarr2 openarr3 openarr4 builtins5 classrefs strwrite nestedref builtins6 closureparams openarr5 nestedsib incelem openarr6 recmethods genrecs fixedarr smallsets metacreate; do
+for P in paths frees arrays pointers output dynarrays buffers libtour globals2 externals frees2 addresses nested builtins2 recresults mrecords casts2 procvals ptrmanaged builtins3 localarrays weakrec quietindex threadvars floats builtins4 intfs nestedrec recarrays forinstr tail1 callindex methodptr2 globalrecv f32vals openarr tail2 closures openarr2 openarr3 openarr4 builtins5 classrefs strwrite nestedref builtins6 closureparams openarr5 nestedsib incelem openarr6 recmethods genrecs fixedarr smallsets metacreate closureenv closureenv2 arrayaddr; do
   "$UP" --source $P.pas --no-incremental --output $P.up
   "$MIR" --source $P.pas --output $P.mir --mir
   ./$P.up > $P.up.out

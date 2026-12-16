@@ -102,7 +102,8 @@ var
   P: TMethodParam;
   D: TVarDecl;
   Ret, T: TMirType;
-  NCaps, NCapVars: Int;
+  NCaps, NCapVars, K, EnvN, EnvA: Int;
+  EnvV: TLocal;
   CapReg: array[0..23] of Int;
   CapV: array[0..23] of TLocal;
   CapTwice: array[0..23] of Boolean;
@@ -120,12 +121,14 @@ begin
     Unsupported('routine without an ordinary body');
   { closures that share nothing with the routine but Self: the environment
     holds Self alone, and every variable stays where it is }
-  if not EnvOnlySelf(FDecl) then
+  if not EnvCovered(FDecl) then
     Unsupported('routine whose locals a closure captures');
   if (FDecl.EnvCaptured <> nil) and (not FDecl.IsAnonThunk) and
-     ((FDecl.OwnerTypeName = '') or FDecl.IsStatic or (FEnv = nil) or
-      not FEnv.HasSymbol(EnvCleanupSymbol(FDecl))) then
+     ((FEnv = nil) or not FEnv.HasSymbol(EnvCleanupSymbol(FDecl))) then
     Unsupported('routine whose locals a closure captures');
+  if (FDecl.EnvCaptured <> nil) and (FDecl.EnvCaptured.IndexOf('Self') >= 0) and
+     ((FDecl.OwnerTypeName = '') or FDecl.IsStatic) and (not FDecl.IsAnonThunk) then
+    Unsupported('routine whose closures use a Self it does not have');
   if Body.TypeDecls.Count > 0 then
     Unsupported('routine with local types');
 
@@ -228,10 +231,27 @@ begin
       { the environment, ahead of the locals as upstream has it }
       FEnvSlot := 'l.__envp';
       B.AddManagedSlot(FEnvSlot, akClass);
+      { what the closures share lives there.  A local has no place in the
+        frame at all; a parameter keeps its own, and is copied in. }
+      for I := 0 to FDecl.EnvCaptured.Count - 1 do
+      begin
+        if SameText(FDecl.EnvCaptured.Strings[I], 'Self') then
+          Continue;
+        J := FVarNames.IndexOf(LowerCase(FDecl.EnvCaptured.Strings[I]));
+        if (J < 0) or (FVarNames.Strings[J] = 'result') then
+          Unsupported('closure that shares ' + FDecl.EnvCaptured.Strings[I]);
+        V := TLocal(FVars.Items[J]);
+        if V.ByRef or V.IsOpen or (KindOf(V.Desc) = vkNone) then
+          Unsupported('closure that shares ' + FDecl.EnvCaptured.Strings[I]);
+        if J >= Params then
+          V.InEnv := True;
+      end;
     end;
     for I := Params to FVars.Count - 1 do
     begin
       V := TLocal(FVars.Items[I]);
+      if V.InEnv then
+        Continue;
       if IsManaged(V.Desc) and (FVarNames.Strings[I] <> 'result') then
       begin
         V.Slot := 'l.' + FVarNames.Strings[I];
@@ -311,8 +331,23 @@ begin
       V := FindVar('__env');
       if (V = nil) or V.ByRef or (V.Slot <> '') then
         Unsupported('closure without its environment');
-      FSelfReg := B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(V.Reg, mtPtr),
-        B.Imm(TRecordTypeDesc(FDecl.EnvType).FindField('Self').Offset, mtPtr)), mtPtr));
+      K := V.Reg;
+      if FDecl.EnvCaptured.IndexOf('Self') >= 0 then
+        FSelfReg := B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(K, mtPtr),
+          B.Imm(TRecordTypeDesc(FDecl.EnvType).FindField('Self').Offset, mtPtr)), mtPtr));
+      { what it shares with the routine it is written in: each a field of
+        the environment, used where it is }
+      EnvN := FDecl.EnvCaptured.Count;
+      for I := 0 to EnvN - 1 do
+      begin
+        if SameText(FDecl.EnvCaptured.Strings[I], 'Self') then
+          Continue;
+        EnvA := B.Binary(moAdd, mtPtr, B.R(K, mtPtr),
+          B.Imm(TRecordTypeDesc(FDecl.EnvType).FindField(FDecl.EnvCaptured.Strings[I]).Offset, mtPtr));
+        AddVar(FDecl.EnvCaptured.Strings[I], EnvA,
+          TRecordTypeDesc(FDecl.EnvType).FindField(FDecl.EnvCaptured.Strings[I]).TypeDesc, True);
+        Inc(NCapVars);
+      end;
     end;
     for I := 0 to Params - 1 do
     begin
@@ -414,6 +449,8 @@ begin
     for I := Params to FVars.Count - NCapVars - 1 do
     begin
       V := TLocal(FVars.Items[I]);
+      if V.InEnv then
+        Continue;      { cleared with the environment, where it lives }
       if RecRet and (FVarNames.Strings[I] = 'result') then
       begin
         V.ByRef := True;
@@ -571,10 +608,45 @@ begin
         B.R(B.SymAddr(EnvCleanupSymbol(FDecl)), mtPtr)]);
       B.Store(mtPtr, B.R(J, mtPtr), B.R(B.SlotAddr(FEnvSlot), mtPtr));
       B.Retain(akClass, B.R(J, mtPtr));
-      B.Store(mtPtr, B.R(FSelfReg, mtPtr), B.R(B.Binary(moAdd, mtPtr, B.R(J, mtPtr),
-        B.Imm(TRecordTypeDesc(FDecl.EnvType).FindField('Self').Offset, mtPtr)), mtPtr));
-      if not TRecordTypeDesc(FDecl.EnvType).FindField('Self').IsUnretained then
-        B.Retain(akClass, B.R(FSelfReg, mtPtr));
+      if FDecl.EnvCaptured.IndexOf('Self') >= 0 then
+      begin
+        B.Store(mtPtr, B.R(FSelfReg, mtPtr), B.R(B.Binary(moAdd, mtPtr, B.R(J, mtPtr),
+          B.Imm(TRecordTypeDesc(FDecl.EnvType).FindField('Self').Offset, mtPtr)), mtPtr));
+        if not TRecordTypeDesc(FDecl.EnvType).FindField('Self').IsUnretained then
+          B.Retain(akClass, B.R(FSelfReg, mtPtr));
+      end;
+      { the variables the closures share: from here on each is the field
+        of the environment that holds it.  A parameter's value is copied
+        in, and the environment takes a reference of its own to what it
+        holds, which its cleanup gives back; the parameter's own place in
+        the frame stays as it was, under a name nothing looks up. }
+      EnvN := FDecl.EnvCaptured.Count;
+      for I := 0 to EnvN - 1 do
+      begin
+        if SameText(FDecl.EnvCaptured.Strings[I], 'Self') then
+          Continue;
+        K := FVarNames.IndexOf(LowerCase(FDecl.EnvCaptured.Strings[I]));
+        V := TLocal(FVars.Items[K]);
+        EnvA := B.Binary(moAdd, mtPtr, B.R(J, mtPtr),
+          B.Imm(TRecordTypeDesc(FDecl.EnvType).FindField(FDecl.EnvCaptured.Strings[I]).Offset, mtPtr));
+        if K >= Params then
+        begin
+          V.Reg := EnvA;
+          V.ByRef := True;
+          Continue;
+        end;
+        if IsManaged(V.Desc) then
+        begin
+          B.Store(mtPtr, ReadVar(V), B.R(EnvA, mtPtr));
+          B.Retain(ArcKindOf(V.Desc), ReadVar(V));
+        end
+        else
+          StoreAt(B.R(EnvA, mtPtr), V.Desc, ReadVar(V), False, False, 'shared parameter');
+        FVarNames.Strings[K] := '~' + FVarNames.Strings[K];
+        EnvV := AddVar(FDecl.EnvCaptured.Strings[I], EnvA, V.Desc, True);
+        EnvV.IsConst := V.IsConst;
+        Inc(NCapVars);
+      end;
     end;
     LowerStmts(Body.Stmts);
     Jump('exit');
