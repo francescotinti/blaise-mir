@@ -1193,8 +1193,11 @@ begin
   AssertContains('movq %rdi, -8(%rbp)', T);
   AssertContains('movq %rsi, -16(%rbp)', T);
   AssertContains('.Lmir4_entry:', T);
-  AssertContains('jmp .Lmir4_exit', T);
+  { the exit block comes next: no jump to it; the constant is an operand }
+  AssertContains('.Lmir4_exit:', T);
+  AssertFalse('a jump to the next block', Pos('jmp .Lmir4_exit', T) >= 0);
   AssertContains('addq %rcx, %rax', T);
+  AssertContains('addq $3, %rax', T);
   L.Free();
   F.Free();
 end;
