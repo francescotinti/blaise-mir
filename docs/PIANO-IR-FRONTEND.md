@@ -511,6 +511,51 @@ Programmi di prova `dynarrays.pas` e `buffers.pas`: uscita e conteggi di memoria
 | IR, tutto nel frame (`--mir-no-registers`) | 24,20 s (+13%) | 11,0 MB |
 | IR con i registri | 21,65 s (+1,2%) | 9,2 MB |
 
-**Cosa non dice questa misura.** Il compilatore è un carico fatto di chiamate e di memoria, dove il codice generato pesa poco: il 13% di partenza era già piccolo. Su codice aritmetico stretto la distanza da upstream è certamente più grande e non è ancora misurata. Il criterio d'uscita della tappa ("meno chiamate a `_StringRelease`", "Fibonacci sotto FPC `-O2`") resta lontano: servono la selezione delle istruzioni con operandi diretti, poi SSA e la cancellazione delle coppie retain/release.
+**Cosa non dice questa misura.** Il compilatore è un carico fatto di chiamate e di memoria, dove il codice generato pesa poco: il 13% di partenza era già piccolo. Su codice aritmetico stretto (Fibonacci ricorsivo più un ciclo di moltiplicazioni e scorrimenti, tempo di CPU) la distanza è più grande: upstream 0,57 s, IR con i registri 0,75 s (+32%), IR tutto nel frame 1,06 s (+86%), gcc `-O2` 0,41 s. Il confronto con FPC `-O2` non è stato fatto. Il criterio d'uscita della tappa ("meno chiamate a `_StringRelease`", "Fibonacci sotto FPC `-O2`") resta lontano: servono la selezione delle istruzioni con operandi diretti, poi SSA e la cancellazione delle coppie retain/release.
 
 `--mir-no-registers` resta come aiuto per isolare un errore della promozione.
+
+## 24. Front-end: `uSemantic.pas` diviso da un programma (16 dicembre 2026)
+
+È la mappa del §4.2, scritta come strumento rilanciabile: `tools/split-semantic.py` legge `uSemantic.pas` di upstream al pin corrente e una tabella di regole (`tools/split-semantic.rules`: "strato, espressione regolare sul nome del metodo"), e scrive in `target/split` le stesse righe di codice come sedici unità. Upstream non è toccato e nessun corpo di metodo è riscritto.
+
+**Forma scelta.** Non le "classi collaboratrici con un contesto condiviso" ipotizzate nel §4.2, ma la tecnica provata lo stesso giorno su `mir.lower`: una **catena di classi**, una per unità. Il nucleo (`uSemantic.core`) tiene i 212 campi, le routine che non sono metodi e i metodi che nessuna regola nomina; ogni strato eredita dal precedente; in cima `uSemantic.pas` dichiara `TSemanticAnalyser` come ultimo anello, così il resto del compilatore non cambia. Un metodo che uno strato basso chiama in uno alto è dichiarato nel nucleo `virtual; abstract` e ridefinito dove sta. È la forma che non richiede di riscrivere i corpi; i collaboratori veri richiederebbero di cambiare ogni accesso a un campo.
+
+**Risultato al pin `1d36ee84`** (30.192 righe, 449 metodi):
+
+| Unità | Righe | Metodi |
+|---|---|---|
+| `uSemantic.core` | 5.811 | 132 |
+| `uSemantic.facts` | 532 | 23 |
+| `uSemantic.scope` | 1.324 | 29 |
+| `uSemantic.access` | 262 | 11 |
+| `uSemantic.types` | 1.652 | 34 |
+| `uSemantic.consts` | 968 | 17 |
+| `uSemantic.checks` | 1.434 | 38 |
+| `uSemantic.xref` | 370 | 11 |
+| `uSemantic.generics` | 2.533 | 30 |
+| `uSemantic.overloads` | 703 | 11 |
+| `uSemantic.closures` | 1.670 | 19 |
+| `uSemantic.rewrite` | 818 | 12 |
+| `uSemantic.stmts` | 3.300 | 15 |
+| `uSemantic.exprs` | 5.272 | 38 |
+| `uSemantic.decls` | 3.511 | 29 |
+| `uSemantic` | 49 | 0 |
+
+**La prova che il comportamento non cambia** (`tools/split-semantic.sh`), che è quella di upstream stesso:
+
+1. il compilatore costruito dalle unità divise compila i sorgenti non divisi negli **stessi byte** del compilatore di upstream;
+2. con `--suite`, i test di upstream costruiti sulle unità divise ed eseguiti accanto al compilatore diviso danno lo **stesso resoconto**: 6369 test, lo stesso unico fallimento dovuto all'ambiente.
+
+Tempo dell'auto-compilazione: 21,13 s contro 21,29 s di upstream, cioè nessuna differenza misurabile, benché 123 chiamate siano diventate virtuali.
+
+**Cosa misura, e cosa non risolve.**
+
+- **L'intreccio è alto: 123 metodi su 449 sono chiamati dal basso verso l'alto.** La divisione in file è meccanica, quella in componenti indipendenti no: tutti gli strati vedono tutti i campi e si richiamano a vicenda. Questo numero è la misura che il §4.2 voleva.
+- **I file grandi restano grandi dove i metodi sono grandi**: `AnalyseTypeDecls` è di 1.306 righe, `AnalyseFuncCallExpr` di 1.205. Dividere i metodi è un cambiamento di codice, non uno spostamento, e spetta all'autore.
+- Il nucleo ha ancora 132 metodi di nomi eterogenei, che la tabella non classifica.
+- I nomi degli strati e la tabella sono una mia proposta, non una struttura concordata con l'autore.
+- Le unità divise si compilano solo con il compilatore di upstream (gli strati usano `uSemantic` nella sezione implementation, un ciclo che `blaise-mir` non gestisce).
+- Non è stato proposto nulla a upstream. `CONTRIBUTING` chiede una discussione prima del codice e richieste sotto le 1.500 righe: questo materiale serve ad aprire quella discussione con numeri veri, non a essere inviato così.
+
+**Seguire upstream.** Lo strumento non è una patch: a ogni spostamento del pin si rilancia. Un metodo nuovo che nessuna regola nomina finisce nel nucleo senza rompere nulla; una dichiarazione `forward` fra le routine libere, che oggi non c'è, lo farebbe fermare con un messaggio.
