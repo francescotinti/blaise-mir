@@ -41,7 +41,7 @@ implementation
 function TLowerExpr.LowerFieldAccess(AExpr: TFieldAccessExpr): TMirOperand;
 var
   Index: TObjectList;
-  Recv: TMirOperand;
+  Recv, Idx: TMirOperand;
   RecvType: TTypeDesc;
   Base, ArrField: TFieldInfo;
 begin
@@ -56,7 +56,19 @@ begin
   begin
     { Obj.Arr[I]: an element of an array that is a field }
     if not QuietIndex(AExpr.PropIndexExpr) then
-      Unsupported('array index that may call');
+    begin
+      { an index that runs code comes first and the array is reached after
+        it, as upstream has it: the code may have replaced the array }
+      Idx := LowerInt(AExpr.PropIndexExpr, 'array index');
+      if FOwned then
+        Unsupported('array index that owns what it returns');
+      Recv := FieldPlace(AExpr, 'array', ArrField, True);
+      if (ArrField.TypeDesc = nil) or not (ArrField.TypeDesc.Kind in [tyDynArray, tyStaticArray]) or
+         (ElemTypeOf(ArrField.TypeDesc) = nil) then
+        Unsupported('subscript of something that is not an array');
+      Exit(LoadAt(ElemAddr(Recv, ArrField.TypeDesc, Idx), ElemTypeOf(ArrField.TypeDesc),
+        'array element'));
+    end;
     Recv := FieldPlace(AExpr, 'array', ArrField, True);
     if (ArrField.TypeDesc = nil) or not (ArrField.TypeDesc.Kind in [tyDynArray, tyStaticArray]) or
        (ElemTypeOf(ArrField.TypeDesc) = nil) then
@@ -498,9 +510,37 @@ begin
     Idx := LowerInt(Sub.IndexExpr, 'array index');
     Exit(ElemAddr(S, Arr, Idx));
   end;
+  if (Inner is TIdentExpr) and (Inner.ResolvedType <> nil) and
+     (Inner.ResolvedType.Kind = tyRecord) and IsPlainRecord(Inner.ResolvedType) then
+  begin
+    { a record with nothing counted in it, which the routine already keeps
+      in the frame or reaches through a pointer: its address }
+    Id := TIdentExpr(Inner);
+    V := FindVar(Id.Name);
+    if (V = nil) or Id.IsGlobal or Id.IsImplicitSelf or Id.IsImplicitSelfMethod or
+       Id.IsConstant or (Id.QualifierUnit <> '') or V.IsConst or (not V.ByRef) or
+       (V.Slot <> '') then
+      Unsupported('address of a record that is not a variable of this routine');
+    Exit(B.R(V.Reg, mtPtr));
+  end;
   if (Inner.ResolvedType = nil) or (KindOf(Inner.ResolvedType) = vkNone) or
      IsManaged(Inner.ResolvedType) or (Inner.ResolvedType.Kind = tyRecord) then
     Unsupported('address of something that is not a plain variable');
+  if (Inner is TFieldAccessExpr) and (TFieldAccessExpr(Inner).PropIndexExpr <> nil) and
+     (TFieldAccessExpr(Inner).PropRead = nil) and (TFieldAccessExpr(Inner).FieldInfo <> nil) and
+     (not TFieldAccessExpr(Inner).IsCharAccess) then
+  begin
+    { an element of an array that is a field }
+    if not QuietIndex(TFieldAccessExpr(Inner).PropIndexExpr) then
+      Unsupported('array index that may call');
+    S := FieldPlace(Inner, 'array', Field, True);
+    if (Field.TypeDesc = nil) or
+       not ((Field.TypeDesc.Kind = tyDynArray) or IsPlainStaticArray(Field.TypeDesc)) or
+       (ElemTypeOf(Field.TypeDesc) = nil) or IsManaged(ElemTypeOf(Field.TypeDesc)) then
+      Unsupported('address of an element of something that is not an array of plain values');
+    Exit(ElemAddr(S, Field.TypeDesc,
+      LowerInt(TFieldAccessExpr(Inner).PropIndexExpr, 'array index')));
+  end;
   if IsFieldPlace(Inner) then
     Exit(FieldPlace(Inner, 'address', Field));
   if IsGlobalPlace(Inner) then
@@ -537,7 +577,14 @@ begin
   begin
     { an element of an array: the array, then the index and its check }
     if not QuietIndex(AExpr.IndexExpr) then
-      Unsupported('array index that may call');
+    begin
+      { an index that runs code: first, and the array after it }
+      Idx := LowerInt(AExpr.IndexExpr, 'array index');
+      if FOwned then
+        Unsupported('array index that owns what it returns');
+      S := ArrayStorage(AExpr.StrExpr, Arr);
+      Exit(LoadAt(ElemAddr(S, Arr, Idx), ElemTypeOf(Arr), 'array element'));
+    end;
     S := ArrayStorage(AExpr.StrExpr, Arr);
     Idx := LowerInt(AExpr.IndexExpr, 'array index');
     Exit(LoadAt(ElemAddr(S, Arr, Idx), ElemTypeOf(Arr), 'array element'));

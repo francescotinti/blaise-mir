@@ -1176,12 +1176,11 @@ begin
   if IsBuiltinCall(ACall, 'UpCase') and (ACall.Args.Count = 1) then
   begin
     { of a string, its first byte.  Upstream does not release a string made
-      for the occasion, so one is not accepted. }
+      for the occasion, and neither does this: the reference is lost the
+      same way, so that both builds free the same blocks. }
     if (ArgType <> nil) and ArgType.IsString() then
     begin
       Arg := LowerExpr(TASTExpr(ACall.Args.Items[0]));
-      if FOwned then
-        Unsupported('UpCase of a call''s result');
       Arg := B.R(B.Call('_OrdAt', mtI64, [Arg, B.Imm(0, mtI64)]), mtI64);
     end
     else

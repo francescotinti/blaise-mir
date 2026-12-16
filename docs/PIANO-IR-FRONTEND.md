@@ -957,7 +957,9 @@ Programmi di prova: `nestedrec.pas` (1418 blocchi allocati, 1416 liberati in ent
 | Dopo la sezione 42 | 3150 | 98,6% |
 | Dopo questa sezione | 3154 | 98,7% |
 
-**Tempo.** `DoAssemble` e `ParseLine` sono sul percorso caldo, ma portarle all'IR non sposta il tempo di auto-compilazione: cinque esecuzioni alternate, mediana 17,56 s con il compilatore della sezione 41 e 17,28 s con questo (differenza dentro il rumore). È quanto previsto dalla sezione 41: lì il tempo è speso in copie e azzeramenti di `TParsedLine` scritti nel sorgente, che l'IR rifà uguali. Nella stessa misura il compilatore di upstream costruito da sé impiega 22,0 s.
+**Tempo.** `DoAssemble` e `ParseLine` sono sul percorso caldo, ma portarle all'IR non sposta il tempo di auto-compilazione: cinque esecuzioni alternate, mediana 17,56 s con il compilatore della sezione 41 e 17,28 s con questo (differenza dentro il rumore). È quanto previsto dalla sezione 41: lì il tempo è speso in copie e azzeramenti di `TParsedLine` scritti nel sorgente, che l'IR rifà uguali. Nella stessa misura il binario di upstream `upstream/compiler/target/blaise` impiega 22,0 s.
+
+**Confronto con upstream, rifatto con binari costruiti allo stesso modo.** Il confronto sopra usava il binario di upstream già presente, costruito altrove. Rifatto con due binari prodotti dallo stesso sorgente e dallo stesso comando di `blaise-mir`, uno senza `--mir` (codice di upstream) e uno con (3163 routine dall'IR), cinque giri alternati di auto-compilazione su una macchina in quel momento rumorosa: 26,6 / 24,5 / 24,6 / 22,2 / 22,1 s senza IR contro 20,6 / 18,8 / 18,5 / 17,5 / 17,6 s con l'IR. In ogni giro l'IR è più rapido del 20–25%. Le frasi «il tempo non cambia» delle sezioni 38, 41 e qui sopra confrontano due compilatori costruiti dall'IR fra loro, non l'IR con upstream. È una misura di tempo d'orologio su una sola macchina e un solo carico: prima di citarla fuori da qui va ripetuta a macchina ferma.
 
 Verifiche: `unit.sh` 90 test; `check.sh --self` (48 programmi, auto-ricompilazione identica, stessi blocchi allocati e liberati); `suite.sh` (stesso resoconto nelle due build); `workloads.sh` (33 esecuzioni identiche).
 
@@ -974,3 +976,17 @@ Programma di prova: `forinstr.pas` (corpo che cambia la stringa, `Break`, `Conti
 Verifiche: `unit.sh` 90 test; `check.sh --self` (49 programmi, auto-ricompilazione identica, stessi blocchi allocati e liberati); `suite.sh` (stesso resoconto nelle due build); `workloads.sh` (33 esecuzioni identiche).
 
 **Restano 38 routine** (98,8% dall'IR).
+
+## 45. Casi singoli, primo gruppo: da 3156 a 3168 routine (16 dicembre 2026)
+
+- **`UpCase` del risultato di una chiamata.** Upstream passa la stringa a `_OrdAt` e non la rilascia più: il riferimento si perde. L'IR fa lo stesso, per scelta, così le due build liberano gli stessi blocchi (`TLexer.DirectiveName`, `DirectiveArg`).
+- **Stringa restituita da una routine esterna.** Upstream la tratta come quella di una routine del programma: arriva con un riferimento che è del chiamante e viene memorizzata senza prenderne un altro. Accettate solo le stringhe (`RawDoubleToStr`, `ReadLinkTarget`).
+- **`@Rec`** di un record senza campi contati che la routine tiene nel frame (`EventNowNs`, `TEvent.WaitFor`) e **`@Obj.Arr[I]`** di un elemento di un array che è un campo (`TByteBuf.AppendBuf`).
+- **Indice di array che esegue codice.** In lettura l'indice viene prima e l'array è raggiunto dopo, come in upstream: il codice dell'indice può aver sostituito l'array. In scrittura l'ordine era già quello di upstream (array fisso: valore, indice, posto; dinamico: indice e controllo, valore, posto riletto e ricontrollato), quindi è bastato togliere il rifiuto (`RegisterDriver`, `TPeLinker.SymbolRva`, `DefinedRva`, `TMachOObjectWriter.Finish`).
+- **`Free` di un elemento di un array fisso** o di un array che è un campo: rilascio e azzeramento all'indirizzo dell'elemento (`TPeLinker.Destroy`).
+
+Programmi di prova: `tail1.pas` (299 blocchi allocati e 276 liberati in entrambe le build: la differenza è la perdita di `UpCase`, riprodotta) e `callindex.pas` (189 e 187; comprende l'indice che sostituisce l'array e l'indice fuori dai limiti).
+
+Verifiche: `unit.sh` 90 test; `check.sh --self` (51 programmi, auto-ricompilazione identica, stessi blocchi allocati e liberati); `suite.sh` (stesso resoconto nelle due build); `workloads.sh` (33 esecuzioni identiche).
+
+**Restano 26 routine** (99,2% dall'IR).

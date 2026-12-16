@@ -545,7 +545,10 @@ begin
          ((P.ResolvedType.Kind = tyRecord) and not (P.IsVarParam or P.IsOutParam)) then
         Unsupported('external routine ' + ADecl.Name);
     end;
-    if (ADecl.ResolvedReturnType <> nil) and IsManaged(ADecl.ResolvedReturnType) then
+    { a string comes back as from a routine of the program, with a reference
+      that is the caller's: upstream stores it without taking another }
+    if (ADecl.ResolvedReturnType <> nil) and IsManaged(ADecl.ResolvedReturnType) and
+       (ADecl.ResolvedReturnType.Kind <> tyString) then
       Unsupported('external routine ' + ADecl.Name);
   end;
   { A routine declared inside this one is called with the addresses of the
