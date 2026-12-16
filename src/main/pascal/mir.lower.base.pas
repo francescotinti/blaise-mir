@@ -639,6 +639,11 @@ begin
      not ((not AIsCallee) and ADecl.IsAnonThunk and (ADecl.OwnerTypeName = '') and
           ((ADecl.CapturedVars = nil) or (ADecl.CapturedVars.Count = 0)) and
           EnvOnlySelf(ADecl)) and
+     { the body of a routine declared inside another: the places of the
+       parent's variables are its first parameters (TLowering.Run) }
+     not ((not AIsCallee) and (ADecl.EnclosingDecl <> nil) and (not ADecl.IsAnonThunk) and
+          (ADecl.OwnerTypeName = '') and
+          ((ADecl.EnvCaptured = nil) or (ADecl.EnvCaptured.Count = 0))) and
      not (AIsCallee and (ADecl.EnclosingDecl = FDecl) and (FDecl <> nil) and
           (not ADecl.IsAnonThunk) and (ADecl.OwnerTypeName = '') and
           ((ADecl.EnvCaptured = nil) or (ADecl.EnvCaptured.Count = 0))) then
@@ -678,7 +683,7 @@ begin
     begin
       { the address of the two words of a closure: passed, by a call that
         writes the closure there (LowerCall); not received }
-      if (not AIsCallee) or P.IsVarParam or P.IsOutParam then
+      if P.IsVarParam or P.IsOutParam then
         Unsupported('parameter ' + P.ParamName + ' that is a closure');
       Continue;
     end;
@@ -689,7 +694,8 @@ begin
         not: upstream makes no copy of one passed by value. }
       if P.IsVarParam or P.IsOutParam or
          not (P.ResolvedType is TOpenArrayTypeDesc) or
-         not OpenElemCovered(TOpenArrayTypeDesc(P.ResolvedType).ElementType) then
+         not (OpenElemCovered(TOpenArrayTypeDesc(P.ResolvedType).ElementType) or
+              (KindOf(TOpenArrayTypeDesc(P.ResolvedType).ElementType) = vkPtr)) then
         Unsupported('open-array parameter ' + P.ParamName);
       if (ADecl.CapturedVars <> nil) and (ADecl.CapturedVars.Count > 0) then
         Unsupported('open-array parameter ' + P.ParamName + ' of a nested routine');
