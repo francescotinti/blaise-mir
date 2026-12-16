@@ -24,6 +24,9 @@ type
     function LowerIn(AExpr: TBinaryExpr): TMirOperand;
     function LowerExpr(AExpr: TASTExpr): TMirOperand; override;
     function LowerInt(AExpr: TASTExpr; const AWhat: string): TMirOperand; override;
+    function LowerFloat(AExpr: TASTExpr; const AWhat: string): TMirOperand; override;
+    function LowerValueOf(AExpr: TASTExpr; ADest: TTypeDesc): TMirOperand; override;
+    function LowerFloatBinary(AExpr: TBinaryExpr): TMirOperand;
     function LowerCondition(AExpr: TASTExpr): TMirOperand;
     function IsFieldPlace(AExpr: TASTExpr): Boolean; override;
     function ArrayStorage(AExpr: TASTExpr; out AArr: TTypeDesc): TMirOperand; override;
@@ -160,6 +163,23 @@ var
 begin
   LT := AExpr.Left.ResolvedType;
   RT := AExpr.Right.ResolvedType;
+  if ((LT <> nil) and LT.IsFloat()) or ((RT <> nil) and RT.IsFloat()) then
+  begin
+    { as floats, an integer side converted }
+    L := LowerFloat(AExpr.Left, 'float comparison');
+    R := LowerFloat(AExpr.Right, 'float comparison');
+    case AExpr.Op of
+      boEQ: Cond := mcEq;
+      boNE: Cond := mcNe;
+      boLT: Cond := mcSLt;
+      boGT: Cond := mcSGt;
+      boLE: Cond := mcSLe;
+    else
+      Cond := mcSGe;
+    end;
+    FOwned := False;
+    Exit(B.R(B.Compare(moFCmp, Cond, L, R), mtI8));
+  end;
   { a string that a call returned lives until the comparison is made }
   Mark := FHeld.Count;
   L := LowerExpr(AExpr.Left);
@@ -310,6 +330,9 @@ begin
   Result := nil;
   if AExpr.LoweredCall <> nil then
     Unsupported('overloaded operator');
+  if (AExpr.ResolvedType <> nil) and (AExpr.ResolvedType.Kind = tyDouble) and
+     (AExpr.Op in [boAdd, boSub, boMul, boSlash, boMod]) then
+    Exit(LowerFloatBinary(AExpr));
   if AExpr.Op in [boEQ, boNE, boLT, boGT, boLE, boGE] then
     Exit(LowerCompare(AExpr));
   if ((AExpr.Op = boAnd) or (AExpr.Op = boOr)) and
@@ -634,7 +657,13 @@ begin
   Result := nil;
   Owned := False;
   Fresh := False;
-  if AExpr is TIntLiteral then
+  if AExpr is TFloatLiteral then
+  begin
+    if (AExpr.ResolvedType = nil) or (AExpr.ResolvedType.Kind <> tyDouble) then
+      Unsupported('float literal that is not a 64-bit float');
+    Result := B.R(B.FConst(TFloatLiteral(AExpr).Value), mtF64);
+  end
+  else if AExpr is TIntLiteral then
   begin
     if (AExpr.ResolvedType <> nil) and (KindOf(AExpr.ResolvedType) <> vkInt) then
       Unsupported('integer literal of type ' + AExpr.ResolvedType.Name);
@@ -696,6 +725,10 @@ begin
           Unsupported('string constant ' + Id.Name + ' upstream did not pool');
         Result := B.R(B.Binary(moAdd, mtPtr, B.R(B.SymAddr(Lbl), mtPtr), B.Imm(24, mtPtr)), mtPtr);
       end
+      else if (Id.ResolvedType <> nil) and (Id.ResolvedType.Kind = tyDouble) and
+              (Id.ConstString <> '') then
+        { a float constant has no storage: its text, as a literal's }
+        Result := B.R(B.FConst(Id.ConstString), mtF64)
       else
         Unsupported('constant ' + Id.Name);
     end
@@ -827,6 +860,17 @@ begin
   begin
     if TNegExpr(AExpr).LoweredCall <> nil then
       Unsupported('overloaded operator');
+    if (AExpr.ResolvedType <> nil) and AExpr.ResolvedType.IsFloat() then
+    begin
+      { the sign bit turned, as upstream turns it: -0.0 and a NaN's sign
+        come out as the processor's own negation would not give them }
+      if AExpr.ResolvedType.Kind <> tyDouble then
+        Unsupported('negation of a 32-bit float');
+      Inner := LowerFloat(TNegExpr(AExpr).Expr, 'negation');
+      Inner := B.R(B.Convert(moBitcast, mtI64, Inner), mtI64);
+      Inner := B.R(B.Binary(moXor, mtI64, Inner, B.Imm(-9223372036854775807 - 1, mtI64)), mtI64);
+      Exit(B.R(B.Convert(moBitcast, mtF64, Inner), mtF64));
+    end;
     Inner := LowerInt(TNegExpr(AExpr).Expr, 'negation');
     Result := B.R(B.Binary(moSub, mtI64, B.Imm(0, mtI64), Inner), mtI64);
   end
@@ -860,6 +904,61 @@ begin
   Result := LowerExpr(AExpr);
   if (Result.Typ <> mtI64) or (KindOf(AExpr.ResolvedType) <> vkInt) then
     Unsupported(AWhat + ' of a non-integer');
+end;
+
+{ AExpr where a 64-bit float is wanted.  An integer is converted, as
+  upstream converts it: a literal is the number the assembler reads in
+  'N.0', any other the conversion of its signed 64 bits.  FOwned is left
+  False: a float is never owned. }
+function TLowerExpr.LowerFloat(AExpr: TASTExpr; const AWhat: string): TMirOperand;
+var
+  T: TTypeDesc;
+begin
+  T := AExpr.ResolvedType;
+  if AExpr is TIntLiteral then
+  begin
+    FOwned := False;
+    Exit(B.R(B.FConst(IntToStr(TIntLiteral(AExpr).Value) + '.0'), mtF64));
+  end;
+  if (T <> nil) and (T.Kind in [tyInteger, tyInt64, tyInt8, tySmallInt, tyByte, tyWord]) then
+  begin
+    Result := B.R(B.Convert(moSIToFP, mtF64, LowerInt(AExpr, AWhat)), mtF64);
+    FOwned := False;
+    Exit;
+  end;
+  if (T = nil) or (T.Kind <> tyDouble) then
+    Unsupported(AWhat + ' that is not a 64-bit float');
+  Result := LowerExpr(AExpr);
+  if FOwned or (Result.Typ <> mtF64) then
+    Unsupported(AWhat + ' that is not a 64-bit float');
+end;
+
+{ AExpr as the value of a place of type ADest. }
+function TLowerExpr.LowerValueOf(AExpr: TASTExpr; ADest: TTypeDesc): TMirOperand;
+begin
+  if KindOf(ADest) = vkFloat then
+    Result := LowerFloat(AExpr, 'value of a float')
+  else
+    Result := LowerExpr(AExpr);
+end;
+
+{ + - * / and mod between floats: each side as a float, left first.  The
+  remainder is the runtime's. }
+function TLowerExpr.LowerFloatBinary(AExpr: TBinaryExpr): TMirOperand;
+var
+  L, R: TMirOperand;
+begin
+  L := LowerFloat(AExpr.Left, 'float operand');
+  R := LowerFloat(AExpr.Right, 'float operand');
+  case AExpr.Op of
+    boAdd:   Result := B.R(B.Binary(moFAdd, mtF64, L, R), mtF64);
+    boSub:   Result := B.R(B.Binary(moFSub, mtF64, L, R), mtF64);
+    boMul:   Result := B.R(B.Binary(moFMul, mtF64, L, R), mtF64);
+    boSlash: Result := B.R(B.Binary(moFDiv, mtF64, L, R), mtF64);
+  else
+    Result := B.R(B.Call('_BlaiseFMod', mtF64, [L, R]), mtF64);
+  end;
+  FOwned := False;
 end;
 
 function TLowerExpr.LowerCondition(AExpr: TASTExpr): TMirOperand;

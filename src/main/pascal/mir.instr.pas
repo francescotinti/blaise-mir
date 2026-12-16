@@ -61,8 +61,8 @@ type
     moAnd, moOr, moXor, moShl, moLShr, moAShr,
     moFAdd, moFSub, moFMul, moFDiv,
     moICmp, moFCmp,
-    moSExt, moZExt, moTrunc, moSIToFP, moFPToSI, moFPExt, moFPTrunc, moBitcast,
-    moLoad, moStore, moSlotAddr, moSymAddr, moTlsAddr,
+    moSExt, moZExt, moTrunc, moSIToFP, moFPToSI, moFPRound, moFPExt, moFPTrunc, moBitcast,
+    moLoad, moStore, moSlotAddr, moSymAddr, moTlsAddr, moFConst,
     moCall, moCallInd,
     moRetain, moRelease, moBoundsCheck, moLine,
     moBr, moCondBr, moTry, moRet, moUnreachable);
@@ -195,6 +195,7 @@ begin
     moTrunc: Result := 'trunc';
     moSIToFP: Result := 'sitofp';
     moFPToSI: Result := 'fptosi';
+    moFPRound: Result := 'fpround';
     moFPExt: Result := 'fpext';
     moFPTrunc: Result := 'fptrunc';
     moBitcast: Result := 'bitcast';
@@ -203,6 +204,7 @@ begin
     moSlotAddr: Result := 'slotaddr';
     moSymAddr: Result := 'symaddr';
     moTlsAddr: Result := 'tlsaddr';
+    moFConst: Result := 'fconst';
     moCall: Result := 'call';
     moCallInd: Result := 'calli';
     moRetain: Result := 'retain';

@@ -441,7 +441,7 @@ begin
         Ops.Add(MethodPtrArgument(TASTExpr(AArgs.Items[I]), AName));
         Continue;
       end;
-      Op := LowerExpr(TASTExpr(AArgs.Items[I]));
+      Op := LowerValueOf(TASTExpr(AArgs.Items[I]), TMethodParam(ADecl.Params.Items[I]).ResolvedType);
       Want := ValueType(TMethodParam(ADecl.Params.Items[I]).ResolvedType, 'argument');
       if Op.Typ <> Want then
         Unsupported('argument conversion in a call to ' + AName);
@@ -855,6 +855,20 @@ begin
     AFresh := True;
     Exit;
   end;
+  if (not ACall.IsTypeCast) and ((Name = 'trunc') or (Name = 'round')) and
+     (ACall.Args.Count = 1) and (ArgType <> nil) and (ArgType.Kind = tyDouble) and
+     (KindOf(ACall.ResolvedType) = vkInt) and (ByteSizeOf(ACall.ResolvedType) = 8) then
+  begin
+    { towards zero, or to the nearest with ties to even }
+    Arg := LowerFloat(TASTExpr(ACall.Args.Items[0]), ACall.Name);
+    if Name = 'trunc' then
+      Exit(B.R(B.Convert(moFPToSI, mtI64, Arg), mtI64));
+    Exit(B.R(B.Convert(moFPRound, mtI64, Arg), mtI64));
+  end;
+  if ACall.IsTypeCast and (ACall.Args.Count = 1) and (ACall.ResolvedType <> nil) and
+     (ACall.ResolvedType.Kind = tyDouble) then
+    { Float64(X): X itself, or the integer converted }
+    Exit(LowerFloat(TASTExpr(ACall.Args.Items[0]), 'cast to ' + ACall.Name));
   if (not ACall.IsTypeCast) and (Name = 'format') then
   begin
     Result := LowerFormat(ACall);

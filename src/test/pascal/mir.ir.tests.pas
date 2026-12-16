@@ -61,6 +61,7 @@ type
     procedure TestTryRoundTrips;
     procedure TestLineMarkerRoundTrips;
     procedure TestThreadAddressRoundTrips;
+    procedure TestFloatInstructionsRoundTrip;
     procedure TestTryNeedsAnExceptionFrameSlot;
     procedure TestRegisterAssignedInATryBodyIsNotAssignedInItsHandler;
   end;
@@ -813,6 +814,30 @@ const
       %3 = add i64 %2, %0
       store i64 %3, %1
       ret i64 %3
+    }
+    ''';
+var
+  M: TMirModule;
+begin
+  M := ParseMirModule(SRC);
+  AssertEquals(Norm(SRC), Norm(MirModuleText(M)));
+  AssertEquals('', Errors(SRC));
+  M.Free();
+end;
+
+procedure TMirIrTests.TestFloatInstructionsRoundTrip;
+const
+  SRC = '''
+    func @F(%0: f64, %1: i64): i64 {
+    entry:
+      %2 = fconst f64 -1.5E+3
+      %3 = sitofp i64 %1 to f64
+      %4 = fmul f64 %0, %3
+      %5 = fcmp slt f64 %4, %2
+      %6 = fpround f64 %4 to i64
+      %7 = fptosi f64 %4 to i64
+      %8 = add i64 %6, %7
+      ret i64 %8
     }
     ''';
 var

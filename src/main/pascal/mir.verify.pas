@@ -132,7 +132,7 @@ begin
       Ok := MirIsInt(S) and MirIsInt(D) and (MirTypeSize(D) < MirTypeSize(S));
     moSIToFP:
       Ok := MirIsInt(S) and MirIsFloat(D);
-    moFPToSI:
+    moFPToSI, moFPRound:
       Ok := MirIsFloat(S) and MirIsInt(D);
     moFPExt:
       Ok := (S = mtF32) and (D = mtF64);
@@ -226,6 +226,14 @@ begin
             Err('slotaddr yields ptr');
           if FFunc.FindSlot(AInstr.Sym) = nil then
             Err('no slot named $' + AInstr.Sym);
+        end;
+      moFConst:
+        begin
+          NeedDest(AInstr, True);
+          if T <> mtF64 then
+            Err('fconst yields f64');
+          if AInstr.Sym = '' then
+            Err('fconst gives no number');
         end;
       moSymAddr, moTlsAddr:
         begin

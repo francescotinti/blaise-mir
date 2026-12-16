@@ -59,7 +59,7 @@ begin
   if AStmt.IsClassVarWrite and (AStmt.ClassVarEmitName <> '') and (AStmt.ClassVarLhsType <> nil) and
      (FEnv <> nil) and FEnv.HasSymbol(AStmt.ClassVarEmitName) then
   begin
-    Value := LowerExpr(AStmt.Expr);
+    Value := LowerValueOf(AStmt.Expr, AStmt.ClassVarLhsType);
     Owned := FOwned;
     StoreAt(B.R(B.SymAddr(AStmt.ClassVarEmitName), mtPtr), AStmt.ClassVarLhsType, Value, Owned,
       False, 'assignment to a static variable');
@@ -77,7 +77,7 @@ begin
   if AStmt.FieldInfo.IsWeak and
      ((AStmt.FieldInfo.TypeDesc = nil) or (AStmt.FieldInfo.TypeDesc.Kind <> tyClass)) then
     Unsupported('weak field ' + AStmt.FieldName);
-  Value := LowerExpr(AStmt.Expr);
+  Value := LowerValueOf(AStmt.Expr, AStmt.FieldInfo.TypeDesc);
   Owned := FOwned;
   Base := nil;
   if AStmt.IsImplicitSelf then
@@ -148,7 +148,7 @@ begin
       CallViaTemp(FieldAddr(SelfValue(), Field), Field.TypeDesc, AStmt.Expr);
       Exit;
     end;
-    Value := LowerExpr(AStmt.Expr);
+    Value := LowerValueOf(AStmt.Expr, Field.TypeDesc);
     Owned := FOwned;
     StoreAt(FieldAddr(SelfValue(), Field), Field.TypeDesc, Value, Owned,
       Field.IsUnretained, 'field assignment');
@@ -168,7 +168,7 @@ begin
       Exit;
     end;
     { the value first, then the store, with a field's rules }
-    Value := LowerExpr(AStmt.Expr);
+    Value := LowerValueOf(AStmt.Expr, AStmt.ResolvedLhsType);
     Owned := FOwned;
     StoreAt(GlobalAddr(AStmt.Name), AStmt.ResolvedLhsType, Value, Owned, False,
       'assignment to a global variable');
@@ -180,7 +180,7 @@ begin
      not IsManaged(AStmt.ResolvedLhsType) then
   begin
     { a thread variable holding a plain value: the value, then the store }
-    Value := LowerExpr(AStmt.Expr);
+    Value := LowerValueOf(AStmt.Expr, AStmt.ResolvedLhsType);
     if FOwned then
       Unsupported('thread variable given a value this routine owns');
     StoreAt(ThreadAddr(AStmt.Name), AStmt.ResolvedLhsType, Value, False, False,
@@ -218,7 +218,7 @@ begin
     CallViaTemp(B.R(V.Reg, mtPtr), V.Desc, AStmt.Expr);
     Exit;
   end;
-  Value := LowerExpr(AStmt.Expr);
+  Value := LowerValueOf(AStmt.Expr, V.Desc);
   WriteVar(V, Value, FOwned, 'assignment');
 end;
 
@@ -427,12 +427,12 @@ begin
   begin
     Idx := LowerInt(IndexExpr, 'array index');
     ElemAddr(Storage(), Arr, Idx);
-    Value := LowerExpr(ValueExpr);
+    Value := LowerValueOf(ValueExpr, ElemTypeOf(Arr));
     Owned := FOwned;
   end
   else
   begin
-    Value := LowerExpr(ValueExpr);
+    Value := LowerValueOf(ValueExpr, ElemTypeOf(Arr));
     Owned := FOwned;
     Idx := LowerInt(IndexExpr, 'array index');
   end;
@@ -1359,7 +1359,7 @@ begin
        (TPointerWriteStmt(AStmt).BaseTy.Kind = tyRecord) or
        (KindOf(TPointerWriteStmt(AStmt).BaseTy) = vkNone) then
       Unsupported('write through a pointer to something that is not a plain value');
-    Cond := LowerExpr(TPointerWriteStmt(AStmt).ValExpr);
+    Cond := LowerValueOf(TPointerWriteStmt(AStmt).ValExpr, TPointerWriteStmt(AStmt).BaseTy);
     Own := FOwned;
     if Own and not IsManaged(TPointerWriteStmt(AStmt).BaseTy) then
       Unsupported('write of a call''s result through a pointer');
