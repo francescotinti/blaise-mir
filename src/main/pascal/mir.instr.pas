@@ -114,6 +114,9 @@ type
     Align: Int;
     Managed: Boolean;       { the frame owns the reference the slot holds }
     ArcKind: TMirArcKind;   { of that reference, when Managed }
+    Fields: string;         { for a record the frame owns the references of:
+                              the kind and offset of each, as in
+                              'string 0 class 8'; '' otherwise }
   end;
 
   TMirParam = class
@@ -153,6 +156,10 @@ function MirCondName(ACond: TMirCond): string;
 function ParseMirCond(const AName: string; out ACond: TMirCond): Boolean;
 function MirArcKindName(AKind: TMirArcKind): string;
 function ParseMirArcKind(const AName: string; out AKind: TMirArcKind): Boolean;
+{ The references a record's description lists (TMirSlot.Fields). }
+function MirFieldCount(const AFields: string): Int;
+function MirFieldAt(const AFields: string; AIndex: Int; out AKind: TMirArcKind;
+  out AOffset: Int): Boolean;
 function MirIsTerminator(AOp: TMirOp): Boolean;
 function MirIsIntBinary(AOp: TMirOp): Boolean;
 function MirIsFloatBinary(AOp: TMirOp): Boolean;
@@ -262,6 +269,54 @@ begin
   else
     Result := 'dynarray';
   end;
+end;
+
+{ The AIndex-th word of a text whose words one space separates; '' past
+  the last. }
+function FieldWord(const AText: string; AIndex: Int): string;
+var
+  I, N, Start: Int;
+begin
+  Result := '';
+  N := 0;
+  Start := 0;
+  for I := 0 to Length(AText) do
+    if (I = Length(AText)) or (Copy(AText, I, 1) = ' ') then
+    begin
+      if N = AIndex then
+        Exit(Copy(AText, Start, I - Start));
+      N := N + 1;
+      Start := I + 1;
+    end;
+end;
+
+function MirFieldCount(const AFields: string): Int;
+var
+  I: Int;
+begin
+  if AFields = '' then
+    Exit(0);
+  Result := 1;
+  for I := 0 to Length(AFields) - 1 do
+    if Copy(AFields, I, 1) = ' ' then
+      Result := Result + 1;
+  Result := Result div 2;
+end;
+
+function MirFieldAt(const AFields: string; AIndex: Int; out AKind: TMirArcKind;
+  out AOffset: Int): Boolean;
+var
+  K, O: string;
+begin
+  AKind := akString;
+  AOffset := 0;
+  K := FieldWord(AFields, AIndex * 2);
+  O := FieldWord(AFields, AIndex * 2 + 1);
+  if (K = '') or (O = '') then
+    Exit(False);
+  Result := ParseMirArcKind(K, AKind);
+  if Result then
+    AOffset := StrToInt(O);
 end;
 
 function ParseMirArcKind(const AName: string; out AKind: TMirArcKind): Boolean;

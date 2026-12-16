@@ -53,6 +53,8 @@ type
     procedure TestLoopCarriedRegister;
     procedure TestManagedSlotRoundTrips;
     procedure TestManagedSlotMustHoldOneReference;
+    procedure TestRecordSlotRoundTrips;
+    procedure TestRecordSlotListsReferencesItCanHold;
     procedure TestFunctionWithManagedSlotsReturnsFromItsLastBlock;
     procedure TestTryRoundTrips;
     procedure TestLineMarkerRoundTrips;
@@ -782,6 +784,46 @@ begin
       ret i64 %0
     caught:
       ret i64 %0
+    }
+    ''');
+end;
+
+procedure TMirIrTests.TestRecordSlotRoundTrips;
+const
+  SRC = '''
+    func @Keep(%0: ptr): void {
+      slot $r 24 8 fields string 0 class 16
+    entry:
+      %1 = slotaddr $r
+      store ptr %0, %1
+      br exit
+    exit:
+      ret void
+    }
+    ''';
+var
+  M: TMirModule;
+  K: TMirArcKind;
+  Ofs: Int;
+begin
+  M := ParseMirModule(SRC);
+  AssertEquals(Norm(SRC), Norm(MirModuleText(M)));
+  AssertEquals('string 0 class 16', M.Func(0).FindSlot('r').Fields);
+  AssertEquals(2, MirFieldCount(M.Func(0).FindSlot('r').Fields));
+  AssertTrue('the second reference', MirFieldAt(M.Func(0).FindSlot('r').Fields, 1, K, Ofs));
+  AssertTrue('is an object', K = akClass);
+  AssertEquals(16, Ofs);
+  AssertEquals('', Errors(SRC));
+  M.Free();
+end;
+
+procedure TMirIrTests.TestRecordSlotListsReferencesItCanHold;
+begin
+  AssertRejects('func @F: record slot $r lists a reference it cannot hold', '''
+    func @F(): void {
+      slot $r 16 8 fields string 12
+    entry:
+      ret void
     }
     ''');
 end;

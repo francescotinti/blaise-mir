@@ -254,6 +254,8 @@ begin
       finds it cleared, and cleared before the arguments are evaluated, as
       upstream has it. }
     RecSret := RecordResultBySret(ADecl.ResolvedReturnType);
+    if (Dest < 0) and not IsPlainRecord(ADecl.ResolvedReturnType) then
+      Dest := NewRecordTemp(ADecl.ResolvedReturnType);
     if Dest < 0 then
     begin
       Inc(FRecTemps);
@@ -261,6 +263,9 @@ begin
       B.AddSlot(Slot, ((ADecl.ResolvedReturnType.RawSize() + 7) div 8) * 8, 8);
       Dest := B.SlotAddr(Slot);
     end;
+    { what the place held goes first }
+    if not IsPlainRecord(ADecl.ResolvedReturnType) then
+      ReleaseFields(RecordFields(ADecl.ResolvedReturnType), Dest);
     if RecSret then
       B.Call('memset', mtVoid, [B.R(Dest, mtPtr), B.Imm(0, mtI64),
         B.Imm(ADecl.ResolvedReturnType.RawSize(), mtI64)]);
@@ -434,11 +439,13 @@ begin
   end;
   if ACall.ResolvesToUserRoutine or (ACall.Args.Count < 1) then
     Unsupported('call to built-in or unresolved routine ' + ACall.Name);
+  FCastOwned := False;
   Result := LowerBuiltin(ACall, Fresh);
   { what a cast or a built-in yields is not a reference a call handed over,
     whatever its argument was: it is owned only when the runtime made it }
-  FCallOwned := Fresh;
+  FCallOwned := Fresh or FCastOwned;
   FCallFresh := Fresh;
+  FCastOwned := False;
 end;
 
 { The built-in procedures that are one call into the runtime.  False for
@@ -917,7 +924,16 @@ begin
       { between class references and pointers the value is the same }
       Result := LowerExpr(TASTExpr(ACall.Args.Items[0]));
       if FOwned then
-        Unsupported('cast of a call''s result to ' + ACall.Name);
+      begin
+        { the same object, with the reference the call handed over: upstream
+          sees it so only for a cast spelled with the class's own name
+          (ArcExprOwnsRef); under another name it never releases it }
+        if (ACall.ResolvedType.Kind <> tyClass) or (ArgType.Kind <> tyClass) or
+           (not SameText(ACall.Name, ACall.ResolvedType.Name)) or
+           not ArcExprOwnsRef(ACall) then
+          Unsupported('cast of a call''s result to ' + ACall.Name);
+        FCastOwned := True;
+      end;
       Exit;
     end;
     if (ArgType <> nil) and (ACall.ResolvedType <> nil) and

@@ -742,6 +742,7 @@ end;
 procedure TEmitter.Run;
 var
   I, J, K, Ofs: Int;
+  AK: TMirArcKind;
   Managed: Boolean;
   S: TMirSlot;
   P: TMirParam;
@@ -812,6 +813,29 @@ begin
   for I := 0 to FFunc.Slots.Count - 1 do
   begin
     S := TMirSlot(FFunc.Slots.Items[I]);
+    if S.Fields <> '' then
+    begin
+      { a record whose references the frame owns: each is a slot of the
+        table, where it lies in the record }
+      if FUnwind = nil then
+        Unsupported('managed slots without a record for the unwind table');
+      Managed := True;
+      for J := 0 to MirFieldCount(S.Fields) - 1 do
+      begin
+        if not MirFieldAt(S.Fields, J, AK, K) then
+          Unsupported('record slot with a malformed list of references');
+        Ins('movq $0, ' + IntToStr(FSlotOfs[I] + K) + '(%rbp)');
+        if AK = akString then
+          FUnwind.AddSlot(FSlotOfs[I] + K, UNW_SHAPE_STRING)
+        else if AK = akClass then
+          FUnwind.AddSlot(FSlotOfs[I] + K, UNW_SHAPE_CLASS)
+        else if AK = akDynArray then
+          FUnwind.AddSlot(FSlotOfs[I] + K, UNW_SHAPE_DYNARRAY)
+        else
+          Unsupported('managed slot of kind ' + MirArcKindName(AK));
+      end;
+      Continue;
+    end;
     if not S.Managed then
       Continue;
     if FUnwind = nil then
