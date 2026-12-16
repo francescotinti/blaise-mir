@@ -63,6 +63,7 @@ type
     FPend: string;                { the address expression that is its value }
     FMarkers: Int;
     FFloatConsts: Int;        { the float constants emitted so far }
+    FNilSkips: Int;           { the retains and releases that test for nil }
   public
     FDebugLines: TStringList;     { not owned; nil when no one asked }
   private
@@ -817,10 +818,22 @@ begin
   else
     Unsupported(MirOpName(AInstr.Op) + ' ' + MirArcKindName(AInstr.ArcKind));
   LoadTo(AInstr.Arg(0), '%rdi');
+  { nil has no count: the runtime's routines return at once for it, and it
+    is what about half of the releases are given (a variable never
+    assigned, the old value of a place written once).  Asked here, the
+    call is not made. }
+  if MirHomesPromote and AInstr.Arg(0).IsReg then
+  begin
+    Inc(FNilSkips);
+    Ins('testq %rdi, %rdi');
+    Ins('je .Lmirz' + IntToStr(FId) + '_' + IntToStr(FNilSkips));
+  end;
   if AInstr.Op = moRetain then
     Ins('callq ' + Routine + 'AddRef')
   else
     Ins('callq ' + Routine + 'Release');
+  if MirHomesPromote and AInstr.Arg(0).IsReg then
+    FOut.Add('.Lmirz' + IntToStr(FId) + '_' + IntToStr(FNilSkips) + ':');
   FInRax := -1;
 end;
 

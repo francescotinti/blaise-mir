@@ -58,6 +58,7 @@ type
     procedure TestThreadVariableIsReachedThroughTheThreadBlock;
     procedure TestFloatsTravelInTheFloatRegisters;
     procedure TestFloatComparisonIsFalseForANaN;
+    procedure TestReleaseOfNilMakesNoCall;
   end;
 
 implementation
@@ -1324,6 +1325,36 @@ begin
   { asked as B above A, so that the unordered case reads false }
   AssertContains('ucomisd %xmm1, %xmm0', T);
   AssertContains('seta %al', T);
+  L.Free();
+  F.Free();
+end;
+
+procedure TMirLowerTests.TestReleaseOfNilMakesNoCall;
+var
+  F: TMirFunction;
+  B: TMirBuilder;
+  L: TStringList;
+  T: string;
+  P: Int;
+begin
+  F := TMirFunction.Create('Drop', mtVoid);
+  B := TMirBuilder.Create(F);
+  P := B.AddParam(mtPtr);
+  B.StartBlock('entry');
+  B.Release(akString, B.R(P, mtPtr));
+  B.RetVoid();
+  B.Free();
+  L := TStringList.Create();
+  EmitX86_64(F, 4, L);
+  T := L.Text;
+  { the runtime returns at once for nil: the test is made here and the
+    call skipped }
+  AssertContains('testq %rdi, %rdi', T);
+  AssertContains('je .Lmirz4_1', T);
+  AssertTrue('the call comes after the test: ' + T,
+    Pos('je .Lmirz4_1', T) < Pos('callq _StringRelease', T));
+  AssertTrue('the label comes after the call: ' + T,
+    Pos('callq _StringRelease', T) < Pos('.Lmirz4_1:', T));
   L.Free();
   F.Free();
 end;

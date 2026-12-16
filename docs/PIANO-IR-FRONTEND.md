@@ -840,3 +840,25 @@ Programma di prova: `floats.pas` (bit esatti dei risultati, NaN, infinito, `-0.0
 **Un test instabile corretto.** `builtins3.pas` leggeva l'uscita di un processo figlio mentre girava: i pezzi letti, e quindi i blocchi allocati, dipendevano dal tempismo (una volta 41 contro 40, nella build di *upstream*). Ora aspetta la fine del figlio e poi legge: 40 esecuzioni su 40 uguali.
 
 Verifiche: `unit.sh` 88 test; `check.sh --self` (44 programmi, auto-ricompilazione identica); `suite.sh` (1210 e 6369 test, stesso resoconto: la libreria standard esercita i float nella formattazione e nella matematica); `workloads.sh` (33 esecuzioni identiche).
+
+## 38. Retain e release di `nil` senza chiamata (16 dicembre 2026)
+
+Le routine del runtime (`_StringRelease`, `_ClassRelease`, `_StringAddRef`…) tornano subito quando ricevono `nil`. L'emettitore ora fa quel controllo sul posto (`testq %rdi, %rdi` / `je` oltre la chiamata) quando l'operando è un registro dell'IR: il comportamento è lo stesso, la chiamata a vuoto non parte. Nessuna routine in più dall'IR: restano 3141 su 3194 (98,3%).
+
+**Misura** (il compilatore costruito dall'IR che compila `dynarrays.pas`, chiamate contate con un breakpoint di gdb):
+
+| Routine del runtime | Prima | Dopo |
+|---|---|---|
+| `_StringRelease` | 2 161 092 | 1 579 853 (−27%) |
+| `_ClassRelease` | 5 944 533 | 5 508 678 (−7%) |
+| `_ClassAddRef` | 2 950 117 | 2 943 816 |
+
+Il tempo di auto-compilazione **non cambia in modo misurabile** (17,4 s prima, fra 17,2 e 18,6 s dopo, tre esecuzioni ciascuno): la chiamata risparmiata era già un ritorno immediato. L'uscita dell'auto-compilazione è identica byte per byte.
+
+**Cancellazione delle coppie retain/release: non rende.** Sull'IR dell'intero compilatore (15 329 retain, 28 608 release) le coppie sullo stesso registro nello stesso blocco sono 32, tutte con una chiamata in mezzo. I retain seguono quasi sempre una chiamata (10 265) o una lettura (2 988); i release seguono una lettura (28 247). Per toglierne servirebbe un'analisi di proprietà fra blocchi e attraverso le chiamate, non una pulizia locale.
+
+**Un falso allarme da ricordare.** Sotto gdb 18.1 il compilatore (a due thread) andava in `SIGSEGV` a caso con un breakpoint su `_ClassRelease` o `_ClassAddRef`, anche nella build precedente a questa modifica e una volta in quella di upstream; fuori da gdb, 60 esecuzioni su 60 corrette. Con `set displaced-stepping off` non succede più: è il debugger, non il codice generato.
+
+Test unitari: 89 (`TestReleaseOfNilMakesNoCall`).
+
+Verifiche: `unit.sh` 89 test; `check.sh --self` (44 programmi, auto-ricompilazione identica, stessi blocchi allocati e liberati); `suite.sh` (1210 e 6369 test, stesso resoconto); `workloads.sh` (33 esecuzioni identiche).
