@@ -962,3 +962,15 @@ Programmi di prova: `nestedrec.pas` (1418 blocchi allocati, 1416 liberati in ent
 Verifiche: `unit.sh` 90 test; `check.sh --self` (48 programmi, auto-ricompilazione identica, stessi blocchi allocati e liberati); `suite.sh` (stesso resoconto nelle due build); `workloads.sh` (33 esecuzioni identiche).
 
 **Restano 40 routine**: array aperti (5), indice di array che chiama (4), indirizzo di qualcosa che non è una variabile semplice (4), `Format` con float (2), `for … in` (2), `Float32` (3), closure (3), `UpCase` del risultato di una chiamata (2, lasciate apposta), esterne con risultato contato (2, lasciate apposta), `Supports` (1) e casi singoli.
+
+## 44. `for … in` sui byte di una stringa: da 3154 a 3156 routine (16 dicembre 2026)
+
+`for B in S do` con `S` stringa. La stringa è letta una volta e tenuta in una variabile che il passo semantico aggiunge alla routine (`__ficoll_<n>`), così il corpo può cambiare `S`; l'indice è un'altra variabile aggiunta. A ogni giro: lunghezza (zero per la stringa vuota, che è `nil`), confronto, byte all'indice. Alla fine del ciclo la variabile rilascia la stringa e torna a `nil`; l'uscita della routine lo fa per un ciclo lasciato da `Exit` o da un'eccezione, come upstream. Coperto solo il caso in cui la collezione è una variabile; le altre forme di `for … in` (array, insiemi, enumeratori, punti di codice) restano a upstream.
+
+Routine recuperate: `ContentHashFnv1a64`, `TOPDFEmitter.FNV1a32`.
+
+Programma di prova: `forinstr.pas` (corpo che cambia la stringa, `Break`, `Continue`, `Exit`, eccezione; 485 blocchi allocati e 483 liberati in entrambe le build).
+
+Verifiche: `unit.sh` 90 test; `check.sh --self` (49 programmi, auto-ricompilazione identica, stessi blocchi allocati e liberati); `suite.sh` (stesso resoconto nelle due build); `workloads.sh` (33 esecuzioni identiche).
+
+**Restano 38 routine** (98,8% dall'IR).
