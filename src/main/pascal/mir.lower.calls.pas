@@ -598,6 +598,19 @@ begin
     FCallFresh := True;
     Exit;
   end;
+  if IsBuiltinCall(ACall, 'ParamCount') and (ACall.Args.Count = 0) then
+  begin
+    { the runtime answers a 32-bit integer }
+    Result := B.R(B.CallList('_ParamCount', mtI64, FNoArgs), mtI64);
+    Result := B.R(B.Convert(moSExt, mtI64, Low32(Result)), mtI64);
+    Exit;
+  end;
+  if IsBuiltinCall(ACall, 'ProcessCreate') and (ACall.Args.Count = 0) then
+  begin
+    { a handle of the runtime's, not a counted value }
+    Result := B.R(B.CallList('_ProcessCreate', mtPtr, FNoArgs), mtPtr);
+    Exit;
+  end;
   if ACall.ResolvesToUserRoutine or (ACall.Args.Count < 1) then
     Unsupported('call to built-in or unresolved routine ' + ACall.Name);
   FCastOwned := False;
@@ -640,6 +653,34 @@ begin
       Unsupported('ZeroMem of something that is not a plain pointer');
     Arg2 := LowerInt(TASTExpr(ACall.Args.Items[1]), 'ZeroMem');
     B.Call('memset', mtVoid, [Arg, B.Imm(0, mtI64), Arg2]);
+    Exit(True);
+  end;
+  Rtl := '';
+  if IsBuiltinCall(ACall, 'ProcessExecute') then Rtl := '_ProcessExecute'
+  else if IsBuiltinCall(ACall, 'ProcessWaitOnExit') then Rtl := '_ProcessWaitOnExit'
+  else if IsBuiltinCall(ACall, 'ProcessFree') then Rtl := '_ProcessFree';
+  if (Rtl <> '') and (ACall.Args.Count = 1) and (ArgType <> nil) and (ArgType.Kind = tyPointer) then
+  begin
+    Arg := LowerExpr(TASTExpr(ACall.Args.Items[0]));
+    if FOwned or (Arg.Typ <> mtPtr) then
+      Unsupported(ACall.Name + ' of something that is not a plain pointer');
+    B.Call(Rtl, mtVoid, [Arg]);
+    Exit(True);
+  end;
+  Rtl := '';
+  if IsBuiltinCall(ACall, 'ProcessSetExe') then Rtl := '_ProcessSetExe'
+  else if IsBuiltinCall(ACall, 'ProcessAddArg') then Rtl := '_ProcessAddArg';
+  if (Rtl <> '') and (ACall.Args.Count = 2) and (ArgType <> nil) and (ArgType.Kind = tyPointer) and
+     (TASTExpr(ACall.Args.Items[1]).ResolvedType <> nil) and
+     (TASTExpr(ACall.Args.Items[1]).ResolvedType.Kind = tyString) then
+  begin
+    { the handle, then the string, which the runtime copies }
+    Arg := LowerExpr(TASTExpr(ACall.Args.Items[0]));
+    if FOwned or (Arg.Typ <> mtPtr) then
+      Unsupported(ACall.Name + ' of something that is not a plain pointer');
+    Arg2 := StringOperand(TASTExpr(ACall.Args.Items[1]));
+    B.Call(Rtl, mtVoid, [Arg, Arg2]);
+    DropTemps(Mark);
     Exit(True);
   end;
   if IsBuiltinCall(ACall, 'Halt') and (ACall.Args.Count = 1) then
@@ -804,6 +845,18 @@ begin
   Name := LowerCase(ACall.Name);
   ArgType := TASTExpr(ACall.Args.Items[0]).ResolvedType;
   Mark := FHeld.Count;
+  if IsBuiltinCall(ACall, 'string') and (ACall.Args.Count = 1) and (ArgType <> nil) and
+     (ArgType.Kind = tyPChar) and (ACall.ResolvedType <> nil) and
+     (ACall.ResolvedType.Kind = tyString) then
+  begin
+    { the characters up to the zero, copied into a string the runtime makes }
+    Arg := LowerExpr(TASTExpr(ACall.Args.Items[0]));
+    if FOwned or (Arg.Typ <> mtPtr) then
+      Unsupported('string made from a call''s result');
+    Result := FreshString(B.Call('_StringFromPChar', mtPtr, [Arg]));
+    AFresh := True;
+    Exit;
+  end;
   if (not ACall.IsTypeCast) and (Name = 'format') then
   begin
     Result := LowerFormat(ACall);
@@ -834,6 +887,58 @@ begin
       Result := B.R(B.Convert(moSExt, mtI64, Low32(Result)), mtI64);
       Exit;
     end;
+  if (IsBuiltinCall(ACall, 'ProcessRunning') or IsBuiltinCall(ACall, 'ProcessExitCode') or
+      IsBuiltinCall(ACall, 'ProcessReadOutput')) and (ACall.Args.Count = 1) and
+     (ArgType <> nil) and (ArgType.Kind = tyPointer) then
+  begin
+    { the handle ProcessCreate gave }
+    Arg := LowerExpr(TASTExpr(ACall.Args.Items[0]));
+    if FOwned or (Arg.Typ <> mtPtr) then
+      Unsupported(ACall.Name + ' of something that is not a plain pointer');
+    if Name = 'processrunning' then
+      Result := B.R(B.Call('_ProcessRunning', mtI8, [Arg]), mtI8)
+    else if Name = 'processexitcode' then
+    begin
+      Result := B.R(B.Call('_ProcessExitCode', mtI64, [Arg]), mtI64);
+      Result := B.R(B.Convert(moSExt, mtI64, Low32(Result)), mtI64);
+    end
+    else
+    begin
+      Result := FreshString(B.Call('_ProcessReadOutput', mtPtr, [Arg]));
+      AFresh := True;
+    end;
+    Exit;
+  end;
+  if IsBuiltinCall(ACall, 'RenameFile') and (ACall.Args.Count = 2) and
+     (ArgType <> nil) and (ArgType.Kind = tyString) and
+     (TASTExpr(ACall.Args.Items[1]).ResolvedType <> nil) and
+     (TASTExpr(ACall.Args.Items[1]).ResolvedType.Kind = tyString) then
+  begin
+    Arg := StringOperand(TASTExpr(ACall.Args.Items[0]));
+    Arg2 := StringOperand(TASTExpr(ACall.Args.Items[1]));
+    Result := B.R(B.Call('_RenameFile', mtI8, [Arg, Arg2]), mtI8);
+    DropTemps(Mark);
+    Exit;
+  end;
+  if IsBuiltinCall(ACall, 'ForceDirectories') and (ACall.Args.Count = 1) and
+     (ArgType <> nil) and (ArgType.Kind = tyString) then
+  begin
+    Arg := StringOperand(TASTExpr(ACall.Args.Items[0]));
+    Result := B.R(B.Call('_ForceDirectories', mtI8, [Arg]), mtI8);
+    DropTemps(Mark);
+    Exit;
+  end;
+  if IsBuiltinCall(ACall, 'Assigned') and (ACall.Args.Count = 1) and (ArgType <> nil) and
+     (ArgType.Kind in [tyClass, tyPointer, tyPChar, tyProcedural]) and (KindOf(ArgType) = vkPtr) then
+  begin
+    { not nil.  An object a call returned would be released after the
+      test: left to upstream }
+    Arg := LowerExpr(TASTExpr(ACall.Args.Items[0]));
+    if FOwned or (Arg.Typ <> mtPtr) then
+      Unsupported('Assigned of a call''s result');
+    Result := B.R(B.Compare(moICmp, mcNe, Arg, B.Imm(0, mtPtr)), mtI8);
+    Exit;
+  end;
   if IsBuiltinCall(ACall, 'ChangeFileExt') and (ACall.Args.Count = 2) then
   begin
     Arg := StringOperand(TASTExpr(ACall.Args.Items[0]));

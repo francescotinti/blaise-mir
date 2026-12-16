@@ -778,3 +778,19 @@ Programmi di prova: `procvals.pas`, `ptrmanaged.pas`.
 **Cosa resta (92 routine, tutte con un corpo):** virgola mobile (15), built-in non ancora coperti (circa 12), interfacce (8), array statici locali (5), array aperti (5), `SetLength` di array di record (5), indice di array che può chiamare (5), variabili per thread (5), campi `weak` (3), e casi singoli.
 
 Verifiche: `unit.sh` 83 test; `check.sh --self` (38 programmi, auto-ricompilazione identica); `suite.sh` (1210 e 6369 test, stesso resoconto); `workloads.sh` (33 esecuzioni identiche).
+
+## 35. Built-in rimasti, ordine tra stringhe, array statici locali: da 3102 a 3117 routine (16 dicembre 2026)
+
+- **Built-in**: `ProcessCreate`, `ProcessSetExe`, `ProcessAddArg`, `ProcessExecute`, `ProcessWaitOnExit`, `ProcessFree`, `ProcessRunning`, `ProcessExitCode`, `ProcessReadOutput`, `ParamCount`, `RenameFile`, `ForceDirectories`, `Assigned` (su un valore non restituito da una chiamata), `string(PChar)`.
+- **Ordine tra stringhe** (`<`, `>`, `<=`, `>=`): `_StringCompare` e il confronto con zero del suo risultato a 32 bit, come upstream.
+- **Funzione built-in usata come istruzione** (`ForceDirectories(...)` senza usare il risultato), quando il risultato non è un valore contato.
+- **Array statici locali di valori semplici** (`Buf: array[0..19] of Byte`): un blocco del frame azzerato all'ingresso, come upstream; lettura, scrittura e `@Buf[I]` con il controllo dei limiti che la semantica ha già messo. Restano rifiutati gli array statici locali di stringhe, oggetti o record.
+
+Programmi di prova: `builtins3.pas`, `localarrays.pas`.
+
+| | Routine dall'IR | Su 3194 |
+|---|---|---|
+| Dopo la sezione 34 | 3102 | 97,1% |
+| Dopo questa sezione | 3117 | 97,6% |
+
+Verifiche: `unit.sh` 83 test; `check.sh --self` (40 programmi, auto-ricompilazione identica, stessi blocchi allocati e liberati); `suite.sh` (1210 e 6369 test, stesso resoconto); `workloads.sh` (33 esecuzioni identiche).

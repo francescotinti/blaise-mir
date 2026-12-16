@@ -188,8 +188,24 @@ begin
   if (LT.Kind = tyString) or (RT.Kind = tyString) then
   begin
     { by content; the runtime answers a Boolean }
-    if (LT.Kind <> RT.Kind) or not (AExpr.Op in [boEQ, boNE]) then
-      Unsupported('ordering of strings');
+    if LT.Kind <> RT.Kind then
+      Unsupported('comparison of a string with something else');
+    if not (AExpr.Op in [boEQ, boNE]) then
+    begin
+      { by content: the runtime answers below, at or above zero, as a
+        32-bit integer }
+      case AExpr.Op of
+        boLT: Cond := mcSLt;
+        boGT: Cond := mcSGt;
+        boLE: Cond := mcSLe;
+      else
+        Cond := mcSGe;
+      end;
+      Result := B.R(B.Call('_StringCompare', mtI64, [L, R]), mtI64);
+      DropTemps(Mark);
+      Result := B.R(B.Compare(moICmp, Cond, Low32(Result), B.Imm(0, mtI32)), mtI8);
+      Exit;
+    end;
     Result := B.R(B.Call('_StringEquals', mtI8, [L, R]), mtI8);
     DropTemps(Mark);
     if AExpr.Op = boNE then
@@ -426,10 +442,11 @@ begin
   begin
     Sub := TStringSubscriptExpr(Inner);
     if (Sub.StrExpr.ResolvedType = nil) or (Sub.IndexExpr = nil) or
-       (Sub.StrExpr.ResolvedType.Kind <> tyDynArray) or
+       not ((Sub.StrExpr.ResolvedType.Kind = tyDynArray) or
+            IsPlainStaticArray(Sub.StrExpr.ResolvedType)) or
        (ElemTypeOf(Sub.StrExpr.ResolvedType) = nil) or
        IsManaged(ElemTypeOf(Sub.StrExpr.ResolvedType)) then
-      Unsupported('address of an element of something that is not a dynamic array of plain values');
+      Unsupported('address of an element of something that is not an array of plain values');
     if ExprMayCall(Sub.IndexExpr) then
       Unsupported('array index that may call');
     S := ArrayStorage(Sub.StrExpr, Arr);
@@ -886,6 +903,12 @@ begin
     end;
     if (AExpr is TIdentExpr) and (not TIdentExpr(AExpr).IsGlobal) then
       V := FindVar(TIdentExpr(AExpr).Name);
+    if (V <> nil) and IsPlainStaticArray(V.Desc) and V.ByRef and (V.Slot = '') then
+    begin
+      { a fixed array of this routine's: its block of the frame }
+      AArr := V.Desc;
+      Exit(B.R(V.Reg, mtPtr));
+    end;
     if (V = nil) or (V.Desc = nil) or (V.Desc.Kind <> tyDynArray) or
        ((V.Slot = '') and not V.ByRef) then
       Unsupported('array that is not a field or a local dynamic array');

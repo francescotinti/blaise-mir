@@ -161,7 +161,8 @@ begin
       if D.IsGlobal or D.IsThreadVar or D.IsBlockScoped or (D.InitConst <> nil) or
          D.IsWeak or D.IsUnretained then
         Unsupported('local declaration that is not a plain variable');
-      OwnedType(D.ResolvedType, 'local');
+      if not IsPlainStaticArray(D.ResolvedType) then
+        OwnedType(D.ResolvedType, 'local');
       for J := 0 to D.Names.Count - 1 do
         AddVar(D.Names.Strings[J], -1, D.ResolvedType, False);
     end;
@@ -288,6 +289,16 @@ begin
         V.Fields := RecordFields(V.Desc);
         B.AddRecordSlot('r.' + FVarNames.Strings[I],
           ((V.Desc.RawSize() + 7) div 8) * 8, V.Fields);
+        V.Reg := B.SlotAddr('r.' + FVarNames.Strings[I]);
+        V.ByRef := True;
+        B.Call('memset', mtVoid, [B.R(V.Reg, mtPtr), B.Imm(0, mtI64),
+          B.Imm(V.Desc.RawSize(), mtI64)]);
+      end
+      else if IsPlainStaticArray(V.Desc) then
+      begin
+        { a fixed array of plain values: a block of the frame, zero when
+          the routine starts, as upstream has it }
+        B.AddSlot('r.' + FVarNames.Strings[I], ((V.Desc.RawSize() + 7) div 8) * 8, 8);
         V.Reg := B.SlotAddr('r.' + FVarNames.Strings[I]);
         V.ByRef := True;
         B.Call('memset', mtVoid, [B.R(V.Reg, mtPtr), B.Imm(0, mtI64),
