@@ -1111,6 +1111,34 @@ begin
     B.Call('memset', mtVoid, [Arg, B.Imm(0, mtI64), Arg2]);
     Exit(True);
   end;
+  if (IsBuiltinCall(ACall, 'FillByte') or IsBuiltinCall(ACall, 'Move')) and
+     (ACall.ResolvedDecl = nil) and (ACall.Args.Count = 3) then
+  begin
+    { FillByte(place, count, byte) and Move(from, to, count): the semantic
+      pass has already made the places addresses }
+    Arg := LowerExpr(TASTExpr(ACall.Args.Items[0]));
+    if FOwned or (Arg.Typ <> mtPtr) then
+      Unsupported(ACall.Name + ' of something that is not a plain place');
+    if IsBuiltinCall(ACall, 'Move') then
+    begin
+      Arg2 := LowerExpr(TASTExpr(ACall.Args.Items[1]));
+      if FOwned or (Arg2.Typ <> mtPtr) then
+        Unsupported(ACall.Name + ' of something that is not a plain place');
+      B.Call('_BlaiseMove', mtVoid, [Arg, Arg2, LowerInt(TASTExpr(ACall.Args.Items[2]), 'Move')]);
+    end
+    else
+    begin
+      Arg2 := LowerInt(TASTExpr(ACall.Args.Items[1]), 'FillByte');
+      B.Call('_BlaiseFillByte', mtVoid, [Arg, Arg2,
+        LowerInt(TASTExpr(ACall.Args.Items[2]), 'FillByte')]);
+    end;
+    Exit(True);
+  end;
+  if IsBuiltinCall(ACall, 'Sleep') and (ACall.Args.Count = 1) and (KindOf(ArgType) = vkInt) then
+  begin
+    B.Call('_Sleep', mtVoid, [LowerInt(TASTExpr(ACall.Args.Items[0]), 'Sleep')]);
+    Exit(True);
+  end;
   Rtl := '';
   if IsBuiltinCall(ACall, 'ProcessExecute') then Rtl := '_ProcessExecute'
   else if IsBuiltinCall(ACall, 'ProcessWaitOnExit') then Rtl := '_ProcessWaitOnExit'
@@ -1699,6 +1727,24 @@ begin
     AFresh := True;
     Exit;
   end;
+  if (not ACall.IsTypeCast) and (Name = 'doubletostr') and (ACall.Args.Count = 1) and
+     (KindOf(ArgType) in [vkFloat, vkF32]) then
+  begin
+    Arg := LowerFloat(TASTExpr(ACall.Args.Items[0]), 'DoubleToStr');
+    Result := FreshString(B.Call('_DoubleToStr', mtPtr, [Arg]));
+    AFresh := True;
+    Exit;
+  end;
+  if (not ACall.IsTypeCast) and (Name = 'gettempfilename') and (ACall.Args.Count = 2) then
+  begin
+    Arg := StringOperand(TASTExpr(ACall.Args.Items[0]));
+    Arg2 := StringOperand(TASTExpr(ACall.Args.Items[1]));
+    Result := B.R(B.Call('_GetTempFileName', mtPtr, [Arg, Arg2]), mtPtr);
+    DropTemps(Mark);
+    Result := FreshString(Result.Reg);
+    AFresh := True;
+    Exit;
+  end;
   if (not ACall.IsTypeCast) and (Name = 'int64tostr') and (ArgType <> nil) and
      (ArgType.Kind = tyInt64) then
   begin
@@ -1798,6 +1844,19 @@ begin
         Unsupported('cast of a call''s result to ' + ACall.Name);
       Exit;
     end;
+    if (ArgType <> nil) and (ArgType.Kind = tyPointer) and (KindOf(ACall.ResolvedType) = vkInt) then
+    begin
+      { an address taken as an integer: the word, cut to the integer's width }
+      Result := LowerExpr(TASTExpr(ACall.Args.Items[0]));
+      if FOwned or (Result.Typ <> mtPtr) then
+        Unsupported('cast to ' + ACall.Name);
+      if Result.IsReg then
+        Result := B.R(B.Convert(moBitcast, mtI64, Result), mtI64)
+      else
+        Result := B.Imm(Result.Value, mtI64);
+      Result := Narrow(Result, ACall.ResolvedType);
+      Exit;
+    end;
     if (KindOf(ArgType) <> vkInt) or (KindOf(ACall.ResolvedType) <> vkInt) then
       Unsupported('cast to ' + ACall.Name);
     Result := Narrow(LowerExpr(TASTExpr(ACall.Args.Items[0])), ACall.ResolvedType);
@@ -1833,7 +1892,8 @@ begin
       Result := B.Imm(Result.Value, mtPtr);
   end
   else if SameText(ACall.Name, 'Pointer') and
-          (((ArgType <> nil) and (ArgType.Kind in [tyClass, tyPointer, tyPChar, tyNil, tyString])) or
+          (((ArgType <> nil) and (ArgType.Kind in [tyClass, tyPointer, tyPChar, tyNil, tyString,
+             tyMetaClass])) or
            ((ACall.Args.Items[0] is TAddrOfExpr) and
             (TAddrOfExpr(ACall.Args.Items[0]).ResolvedFreeRoutine <> nil))) then
   begin
