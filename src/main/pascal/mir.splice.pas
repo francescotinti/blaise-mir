@@ -82,6 +82,13 @@ type
     { The one symbol starting with APrefix whose address upstream's body of
       the routine AName takes; '' when there is none or more than one. }
     function OnlySymbolIn(const AName, APrefix: string): string;
+    { What the routine __DynElems_<n> named ASym releases in each element:
+      the element's size, then the kinds and offsets as TMirSlot.Fields has
+      them ('80 string 8 class 64'); '' when its body is not understood. }
+    function ElemHookShape(const ASym: string): string;
+    { Among the __DynElems_ routines upstream's body of AName names, one
+      whose elements have the shape AShape; '' when there is none. }
+    function ElemHookWithShape(const AName, AShape: string): string;
     { The pool label of the string literal AValue; '' when upstream emitted none. }
     function StringLabel(const AValue: string): string;
     procedure ReplaceRoutine(const AName: string; ABody: TStringList; AUnwind: TUnwRoutine);
@@ -186,6 +193,140 @@ begin
       Result := Sym
     else if Result <> Sym then
       Exit('');
+  end;
+end;
+
+{ The number that opens AText, up to the bracket; -1 when it is not one. }
+function LeadingOffset(const AText: string): Int;
+var
+  I: Int;
+begin
+  Result := 0;
+  I := 0;
+  while (I < Length(AText)) and (Copy(AText, I, 1) <> '(') do
+  begin
+    if (Copy(AText, I, 1) < '0') or (Copy(AText, I, 1) > '9') then
+      Exit(-1);
+    Result := Result * 10 + (Ord(AText[I]) - Ord('0'));
+    I := I + 1;
+  end;
+  if I >= Length(AText) then
+    Result := -1;
+end;
+
+function TAsmModule.ElemHookShape(const ASym: string): string;
+var
+  I, Base, Ofs, Pending: Int;
+  L, Kind, Size: string;
+  InRelease: Boolean;
+begin
+  Result := '';
+  I := FLines.IndexOf(ASym + ':');
+  if I < 0 then
+    Exit;
+  InRelease := False;
+  Base := 0;
+  Pending := -1;
+  Size := '';
+  I := I + 1;
+  while I < FLines.Count do
+  begin
+    L := FLines.Strings[I];
+    I := I + 1;
+    if L = #9'ret' then
+      Break;
+    if Copy(L, 0, 5) = '.Ldhr' then
+    begin
+      { the half that releases: the other one retains the same places }
+      InRelease := True;
+      Continue;
+    end;
+    if not InRelease then
+      Continue;
+    if Copy(L, 0, 5) = '.Ldhn' then
+    begin
+      { then the step to the next element }
+      if (I < FLines.Count) and (Copy(FLines.Strings[I], 0, 7) = #9'addq $') and
+         (Pos(', %rbx', FLines.Strings[I]) > 0) then
+        Size := Copy(FLines.Strings[I], 7, Pos(',', FLines.Strings[I]) - 7);
+      Break;
+    end;
+    if (L = #9'pushq %r14') or (L = #9'subq $8, %rsp') or (L = #9'addq $8, %rsp') then
+      Continue;
+    if L = #9'popq %r14' then
+    begin
+      Base := 0;
+      Continue;
+    end;
+    if (Copy(L, 0, 6) = #9'leaq ') and (Pos('(%rbx), %r14', L) > 0) and (Base = 0) then
+    begin
+      Base := LeadingOffset(Copy(L, 6, Length(L) - 6));
+      if Base <= 0 then
+        Exit('');
+      Continue;
+    end;
+    if (Copy(L, 0, 6) = #9'movq ') and (Pending < 0) and
+       ((Pos('(%rbx), %rdi', L) > 0) or (Pos('(%r14), %rdi', L) > 0)) then
+    begin
+      Ofs := LeadingOffset(Copy(L, 6, Length(L) - 6));
+      if Ofs < 0 then
+        Exit('');
+      if Pos('(%r14)', L) > 0 then
+      begin
+        if Base = 0 then
+          Exit('');
+        Ofs := Ofs + Base;
+      end
+      else if Base <> 0 then
+        Exit('');
+      Pending := Ofs;
+      Continue;
+    end;
+    if (Copy(L, 0, 7) = #9'callq ') and (Pending >= 0) then
+    begin
+      if L = #9'callq _StringRelease' then
+        Kind := 'string'
+      else if L = #9'callq _ClassRelease' then
+        Kind := 'class'
+      else if L = #9'callq _DynArrayRelease' then
+        Kind := 'dynarray'
+      else
+        Exit('');
+      Result := Result + ' ' + Kind + ' ' + IntToStr(Pending);
+      Pending := -1;
+      Continue;
+    end;
+    { anything else is a walk this does not read }
+    Exit('');
+  end;
+  if (Size = '') or (Pending >= 0) or (Result = '') then
+    Exit('');
+  Result := Size + Result;
+end;
+
+function TAsmModule.ElemHookWithShape(const AName, AShape: string): string;
+var
+  Rt: TAsmRoutine;
+  I, P, E: Int;
+  L, Sym: string;
+begin
+  Result := '';
+  Rt := Self.Find(AName);
+  if (Rt = nil) or (AShape = '') then
+    Exit;
+  for I := Rt.LabelLine to Rt.LastLine do
+  begin
+    L := FLines.Strings[I];
+    P := Pos('leaq __DynElems_', L);
+    if P < 0 then
+      Continue;
+    P := P + 5;
+    E := P;
+    while (E < Length(L)) and (Copy(L, E, 1) <> '(') do
+      E := E + 1;
+    Sym := Copy(L, P, E - P);
+    if Self.ElemHookShape(Sym) = AShape then
+      Exit(Sym);
   end;
 end;
 

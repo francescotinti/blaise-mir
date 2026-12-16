@@ -36,6 +36,10 @@ type
       one array of records the routine ARoutine resizes; '' when it cannot
       be told. }
     function ElemHook(const ARoutine: string): string; virtual;
+    { The same, for elements of the shape AShape (their size, then their
+      counted fields as TMirSlot.Fields lists them), among the routines
+      upstream's body of ARoutine names; '' when none is certain. }
+    function ElemHookFor(const ARoutine, AShape: string): string; virtual;
     { The table of methods upstream's body of ARoutine gives the objects it
       turns into interface values; '' unless it names exactly one. }
     function ItabHook(const ARoutine: string): string; virtual;
@@ -137,6 +141,7 @@ type
     procedure CheckSignature(ADecl: TMethodDecl; AIsCallee: Boolean);
     function RecordResultBySret(AType: TTypeDesc): Boolean;
     function RecordFields(AType: TTypeDesc): string;
+    procedure AddRecordFields(AType: TTypeDesc; ABase: Int; var AList: string);
     procedure RetainFields(const AFields: string; AAddr: Int);
     procedure ReleaseFields(const AFields: string; AAddr: Int);
     function NewRecordTemp(AType: TTypeDesc): Int;
@@ -618,14 +623,22 @@ end;
   a nested record or a fixed array with counted content, an interface, a
   closure or a weak field leaves the routine to upstream. }
 function TLowerBase.RecordFields(AType: TTypeDesc): string;
+begin
+  Result := '';
+  if (AType = nil) or (AType.Kind <> tyRecord) then
+    Unsupported('fields of something that is not a record');
+  AddRecordFields(AType, 0, Result);
+end;
+
+{ The counted fields of the record AType that starts ABase bytes into the
+  one being described, added to AList.  A field that is itself a record
+  gives its own where it stands, as upstream's walk does. }
+procedure TLowerBase.AddRecordFields(AType: TTypeDesc; ABase: Int; var AList: string);
 var
   I: Int;
   F: TFieldInfo;
   RT: TRecordTypeDesc;
 begin
-  Result := '';
-  if (AType = nil) or (AType.Kind <> tyRecord) then
-    Unsupported('fields of something that is not a record');
   RT := TRecordTypeDesc(AType);
   for I := 0 to RT.Fields.Count - 1 do
   begin
@@ -634,16 +647,24 @@ begin
       Continue;
     if not ArcTypeHasManagedContent(F.TypeDesc) then
       Continue;
+    if F.TypeDesc.Kind = tyRecord then
+    begin
+      if F.IsWeak or F.IsUnretained then
+        Unsupported('record ' + AType.Name + ', whose field ' + F.Name +
+          ' is counted in a way that is not handled');
+      AddRecordFields(F.TypeDesc, ABase + F.Offset, AList);
+      Continue;
+    end;
     if (not IsManaged(F.TypeDesc)) or F.IsWeak or ArcTypeIsRefClosure(F.TypeDesc) then
       Unsupported('record ' + AType.Name + ', whose field ' + F.Name +
         ' is counted in a way that is not handled');
     if F.IsUnretained then
       Continue;
-    if (F.Offset mod 8) <> 0 then
+    if ((ABase + F.Offset) mod 8) <> 0 then
       Unsupported('record ' + AType.Name + ' with a counted field off a word boundary');
-    if Result <> '' then
-      Result := Result + ' ';
-    Result := Result + MirArcKindName(ArcKindOf(F.TypeDesc)) + ' ' + IntToStr(F.Offset);
+    if AList <> '' then
+      AList := AList + ' ';
+    AList := AList + MirArcKindName(ArcKindOf(F.TypeDesc)) + ' ' + IntToStr(ABase + F.Offset);
   end;
 end;
 
@@ -1153,6 +1174,11 @@ begin
 end;
 
 function TMirEnv.GlobalLabel(const AName: string): string;
+begin
+  Result := '';
+end;
+
+function TMirEnv.ElemHookFor(const ARoutine, AShape: string): string;
 begin
   Result := '';
 end;

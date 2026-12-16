@@ -157,6 +157,7 @@ type
     function HasSymbol(const AName: string): Boolean; override;
     function GlobalLabel(const AName: string): string; override;
     function ElemHook(const ARoutine: string): string; override;
+    function ElemHookFor(const ARoutine, AShape: string): string; override;
     function ItabHook(const ARoutine: string): string; override;
     function ThreadLabel(const AName: string): string; override;
   private
@@ -233,6 +234,14 @@ end;
 function TAsmEnv.ElemHook(const ARoutine: string): string;
 begin
   Result := Module.OnlySymbolIn(ARoutine, '__DynElems_');
+end;
+
+{ When the routine resizes arrays of more than one record type, the routine
+  for each is told by what it does: two that release the same places of
+  elements of the same size do the same thing. }
+function TAsmEnv.ElemHookFor(const ARoutine, AShape: string): string;
+begin
+  Result := Module.ElemHookWithShape(ARoutine, AShape);
 end;
 
 { The table's name joins the class's and the interface's as upstream's
