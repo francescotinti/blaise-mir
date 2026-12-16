@@ -713,6 +713,23 @@ var
   I: Int;
   IsRefParam: Boolean;
 begin
+  if (FDecl.EnclosingDecl <> nil) and (not FDecl.IsAnonThunk) then
+  begin
+    { a nested routine calling itself or one beside it: the places it was
+      handed, passed on.  Upstream passes the address of its own copy of a
+      var parameter's address instead of the place it received; both hold
+      the same address. }
+    if SameText(AName, 'Self') then
+    begin
+      if FSelfPlace < 0 then
+        Unsupported('Self captured by ' + ACallee);
+      Exit(B.R(FSelfPlace, mtPtr));
+    end;
+    V := FindVar(AName);
+    if (V = nil) or (not V.HasPlace) then
+      Unsupported('variable ' + AName + ' captured by ' + ACallee);
+    Exit(B.R(V.Place, mtPtr));
+  end;
   if SameText(AName, 'Self') then
   begin
     if FSelfReg < 0 then

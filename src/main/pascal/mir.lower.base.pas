@@ -72,6 +72,8 @@ type
     IsOpen: Boolean;     { an open-array parameter: Reg is where its
                            elements start, the caller's and borrowed }
     High: Int;           { for one, the register its last index arrives in }
+    HasPlace: Boolean;   { a variable of the parent, in a nested routine }
+    Place: Int;          { for one, the register its place arrived in }
   end;
 
   TLowerBase = class
@@ -108,6 +110,8 @@ type
     FEnvSlot: string;             { the frame slot that holds the environment
                                     the routine's closures run with; '' for
                                     none }
+    FSelfPlace: Int;              { in a nested routine, the register the place
+                                    of the parent's Self arrived in; -1 for none }
     FSelfSlot: string;            { the frame slot that holds Self, when a
                                     nested routine is handed its address }
     FIntfDestReg: Int;            { the same for the next call that returns
@@ -535,6 +539,7 @@ begin
   FFreeFmt := TStringList.Create();
   FFreeExc := TStringList.Create();
   FSelfReg := -1;
+  FSelfPlace := -1;
   FEnvSlot := '';
   FRecDestReg := -1;
   FIntfDestReg := -1;
@@ -644,7 +649,13 @@ begin
      not ((not AIsCallee) and (ADecl.EnclosingDecl <> nil) and (not ADecl.IsAnonThunk) and
           (ADecl.OwnerTypeName = '') and
           ((ADecl.EnvCaptured = nil) or (ADecl.EnvCaptured.Count = 0))) and
+     { a nested routine calling itself or one declared beside it }
+     not (AIsCallee and (FDecl <> nil) and (FDecl.EnclosingDecl <> nil) and
+          (not FDecl.IsAnonThunk) and (ADecl.EnclosingDecl = FDecl.EnclosingDecl) and
+          (not ADecl.IsAnonThunk) and (ADecl.OwnerTypeName = '') and
+          ((ADecl.EnvCaptured = nil) or (ADecl.EnvCaptured.Count = 0))) and
      not (AIsCallee and (ADecl.EnclosingDecl = FDecl) and (FDecl <> nil) and
+          (FDecl.EnclosingDecl = nil) and
           (not ADecl.IsAnonThunk) and (ADecl.OwnerTypeName = '') and
           ((ADecl.EnvCaptured = nil) or (ADecl.EnvCaptured.Count = 0))) then
     Unsupported('nested routine or closure ' + ADecl.Name);

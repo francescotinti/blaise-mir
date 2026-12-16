@@ -1144,3 +1144,13 @@ Sul compilatore: **4361 routine dall'IR su 4377**; restano 16. Nelle due suite, 
 Il §51 ha ora un paragrafo sul costo permanente del livello B (allineamento alle strutture del runtime a ogni spostamento del pin) e su come tenerlo sotto controllo.
 
 Programmi di prova: `closureparams`, `openarr5`; `nestedref` ora esercita anche i corpi annidati. Catena completa verde: il compilatore con 4361 routine dall'IR si ricompila identico, stessi blocchi; le suite danno lo stesso resoconto.
+
+## 54. Il compilatore: 4375 routine su 4375 (16 dicembre 2026)
+
+Le ultime 16: una routine annidata che chiama sé stessa o una dichiarata accanto (passa i posti che ha ricevuto), l'indirizzo di ciò a cui un puntatore punta (`Move(P^, Q^, N)` in `TDictionary.Compact`), e due modelli di metodi generici (`TList<T>.Map<R>`, `Reduce<R>`) che il driver contava ma per cui non esiste codice: esiste solo per le loro istanze.
+
+**Ogni routine del compilatore con un corpo Pascal è ora generata dall'IR: 4375 su 4375**, sul totale che comprende istanze generiche e routine annidate. Restano di upstream, nel compilatore, solo le 400 routine che il backend inventa, `main` e la chiusura del programma: sono la parte 3 del §51.
+
+`blaise-mir` stesso, compilato con `--mir`: 4716 routine su 4743; le 27 mancanti sono due forme (`Inc` su un elemento di array, elenco di oggetti scritto in una chiamata con array aperto).
+
+Programma di prova: `nestedsib`. Catena completa verde.
