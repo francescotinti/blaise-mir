@@ -156,6 +156,10 @@ type
     function StringLabel(const AValue: string): string; override;
     function HasSymbol(const AName: string): Boolean; override;
     function GlobalLabel(const AName: string): string; override;
+    function ElemHook(const ARoutine: string): string; override;
+    function ThreadLabel(const AName: string): string; override;
+  private
+    function LabelOf(const AName: string; AThread: Boolean): string;
   end;
 
 var
@@ -173,6 +177,18 @@ end;
   decide: it answers when exactly one of those labels exists and no routine
   is called that. }
 function TAsmEnv.GlobalLabel(const AName: string): string;
+begin
+  Result := Self.LabelOf(AName, False);
+end;
+
+function TAsmEnv.ThreadLabel(const AName: string): string;
+begin
+  Result := Self.LabelOf(AName, True);
+end;
+
+{ AThread: a thread variable's label is wanted, and no other will do; else
+  a thread variable's label is never the answer. }
+function TAsmEnv.LabelOf(const AName: string; AThread: Boolean): string;
 var
   I, J: Int;
   C, U: string;
@@ -207,6 +223,15 @@ begin
     end;
   if (Result = '?') or ((Result <> '') and (Module.Find(Result) <> nil)) then
     Result := '';
+  if (Result <> '') and (Module.IsThreadLabel(Result) <> AThread) then
+    Result := '';
+end;
+
+{ Upstream numbers these routines as its backend meets the types, which
+  nothing outside it can repeat: the number is read from the body it made. }
+function TAsmEnv.ElemHook(const ARoutine: string): string;
+begin
+  Result := Module.OnlySymbolIn(ARoutine, '__DynElems_');
 end;
 
 function TAsmEnv.HasSymbol(const AName: string): Boolean;

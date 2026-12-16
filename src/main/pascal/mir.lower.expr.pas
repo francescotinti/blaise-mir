@@ -52,7 +52,7 @@ begin
      (not AExpr.IsMethodCall) and (not AExpr.IsConstant) then
   begin
     { Obj.Arr[I]: an element of an array that is a field }
-    if ExprMayCall(AExpr.PropIndexExpr) then
+    if not QuietIndex(AExpr.PropIndexExpr) then
       Unsupported('array index that may call');
     Recv := FieldPlace(AExpr, 'array', ArrField, True);
     if (ArrField.TypeDesc = nil) or not (ArrField.TypeDesc.Kind in [tyDynArray, tyStaticArray]) or
@@ -135,8 +135,6 @@ begin
   if AExpr.IsCharAccess or AExpr.IsArrayAccess or
      (AExpr.PropIndexExpr <> nil) or (AExpr.LoweredSubscript <> nil) then
     Unsupported('field ' + AExpr.FieldName + ' reached in a way not covered');
-  if AExpr.FieldInfo.IsWeak then
-    Unsupported('weak field ' + AExpr.FieldName);
   Recv := LowerReceiver(AExpr.RecordName, AExpr.Base, Base, RecvType,
     GlobalKind(AExpr.IsGlobal, AExpr.IsClassAccess));
   { an object and a record are both an address the field is offset from }
@@ -447,7 +445,7 @@ begin
        (ElemTypeOf(Sub.StrExpr.ResolvedType) = nil) or
        IsManaged(ElemTypeOf(Sub.StrExpr.ResolvedType)) then
       Unsupported('address of an element of something that is not an array of plain values');
-    if ExprMayCall(Sub.IndexExpr) then
+    if not QuietIndex(Sub.IndexExpr) then
       Unsupported('array index that may call');
     S := ArrayStorage(Sub.StrExpr, Arr);
     Idx := LowerInt(Sub.IndexExpr, 'array index');
@@ -491,7 +489,7 @@ begin
      (AExpr.StrExpr.ResolvedType.Kind in [tyDynArray, tyStaticArray]) then
   begin
     { an element of an array: the array, then the index and its check }
-    if ExprMayCall(AExpr.IndexExpr) then
+    if not QuietIndex(AExpr.IndexExpr) then
       Unsupported('array index that may call');
     S := ArrayStorage(AExpr.StrExpr, Arr);
     Idx := LowerInt(AExpr.IndexExpr, 'array index');
@@ -703,8 +701,8 @@ begin
     end
     else if Id.IsImplicitSelf then
     begin
-      if (Id.ImplicitFieldInfo = nil) or TFieldInfo(Id.ImplicitFieldInfo).IsWeak then
-        Unsupported('weak field ' + Id.Name);
+      if Id.ImplicitFieldInfo = nil then
+        Unsupported('field ' + Id.Name + ' with no layout');
       Result := LoadAt(FieldAddr(SelfValue(), TFieldInfo(Id.ImplicitFieldInfo)),
         TFieldInfo(Id.ImplicitFieldInfo).TypeDesc, 'field');
     end
@@ -728,6 +726,14 @@ begin
         { a module-level variable: a place at a fixed address, read like a
           field.  What it holds is borrowed. }
         Result := LoadAt(GlobalAddr(Id.Name), Id.ResolvedType, 'global variable')
+      else if Id.IsGlobal and Id.IsThreadVar and (not Id.IsMetaclassRef) and
+              (Id.QualifierUnit = '') and (Id.ResolvedType <> nil) and
+              (KindOf(Id.ResolvedType) <> vkNone) and (Id.ResolvedType.Kind <> tyClass) and
+              not IsManaged(Id.ResolvedType) then
+        { a thread variable holding a plain value: the same, at its place
+          in the running thread.  One that holds a counted value is armed by
+          upstream for the thread's end, and is left to it. }
+        Result := LoadAt(ThreadAddr(Id.Name), Id.ResolvedType, 'thread variable')
       else
       begin
         if (V = nil) or Id.IsGlobal or Id.IsMetaclassRef or (Id.QualifierUnit <> '') then

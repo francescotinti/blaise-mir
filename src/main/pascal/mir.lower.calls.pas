@@ -69,8 +69,6 @@ begin
   FOwned := False;
   if AImplicitBase <> nil then
   begin
-    if AImplicitBase.IsWeak then
-      Unsupported('weak field ' + AImplicitBase.Name);
     AType := AImplicitBase.TypeDesc;
     Result := LoadAt(FieldAddr(SelfValue(), AImplicitBase), AType, 'field');
   end

@@ -32,6 +32,13 @@ type
     { The label of the module-level variable AName, '' unless exactly one
       label can be it. }
     function GlobalLabel(const AName: string): string; virtual;
+    { The routine upstream made to retain and release the elements of the
+      one array of records the routine ARoutine resizes; '' when it cannot
+      be told. }
+    function ElemHook(const ARoutine: string): string; virtual;
+    { The label of the thread variable AName, '' unless exactly one label
+      can be it. }
+    function ThreadLabel(const AName: string): string; virtual;
   end;
 
   TValKind = (vkNone, vkInt, vkBool, vkPtr);
@@ -159,6 +166,7 @@ type
     function SelfValue: TMirOperand;
     function FieldAddr(ABase: TMirOperand; AField: TFieldInfo): TMirOperand;
     function GlobalAddr(const AName: string): TMirOperand;
+    function ThreadAddr(const AName: string): TMirOperand;
     function PlaceHolds(AType: TTypeDesc; AIsClassAccess: Boolean): Boolean;
     function FreshString(AReg: Int): TMirOperand;
     { Defined by the layers above, which call one another. }
@@ -183,6 +191,7 @@ function KindOf(AType: TTypeDesc): TValKind;
 function IsPlainRecord(AType: TTypeDesc): Boolean;
 function IsMethodPtr(AType: TTypeDesc): Boolean;
 function IsPlainStaticArray(AType: TTypeDesc): Boolean;
+function QuietIndex(AExpr: TASTExpr): Boolean;
 function IsManaged(AType: TTypeDesc): Boolean;
 function ArcKindOf(AType: TTypeDesc): TMirArcKind;
 function ByteSizeOf(AType: TTypeDesc): Int;
@@ -251,6 +260,45 @@ begin
     (ElemTypeOf(AType) <> nil) and (KindOf(ElemTypeOf(AType)) <> vkNone) and
     (not (ElemTypeOf(AType).Kind in [tyClass, tyString, tyDynArray])) and
     not ArcTypeHasManagedContent(AType);
+end;
+
+{ An index whose evaluation cannot change the array it indexes: free of
+  calls, or calling only Length, Ord, High, Low, SizeOf, a conversion
+  between integers or the check of another index.  Upstream reads the
+  array before such an index and this reads it after, which only a call
+  that replaced the array could tell apart. }
+function QuietIndex(AExpr: TASTExpr): Boolean;
+var
+  FC: TFuncCallExpr;
+  I: Int;
+  N: string;
+begin
+  if not ExprMayCall(AExpr) then
+    Exit(True);
+  if AExpr is TBinaryExpr then
+    Exit((TBinaryExpr(AExpr).LoweredCall = nil) and QuietIndex(TBinaryExpr(AExpr).Left) and
+      QuietIndex(TBinaryExpr(AExpr).Right));
+  if IsIndexCheck(AExpr) then
+    Exit(QuietIndex(TASTExpr(TFuncCallExpr(AExpr).Args.Items[0])));
+  if not (AExpr is TFuncCallExpr) then
+    Exit(False);
+  FC := TFuncCallExpr(AExpr);
+  if (FC.ResolvedDecl <> nil) or FC.IsIndirectCall or FC.IsProcFieldCall or
+     FC.ResolvesToUserRoutine or (FC.Args.Count <> 1) then
+    Exit(False);
+  N := LowerCase(FC.Name);
+  if FC.IsTypeCast then
+  begin
+    if (KindOf(FC.ResolvedType) <> vkInt) or
+       (KindOf(TASTExpr(FC.Args.Items[0]).ResolvedType) <> vkInt) then
+      Exit(False);
+  end
+  else if not ((N = 'length') or (N = 'ord') or (N = 'high') or (N = 'low') or (N = 'sizeof')) then
+    Exit(False);
+  for I := 0 to FC.Args.Count - 1 do
+    if not QuietIndex(TASTExpr(FC.Args.Items[I])) then
+      Exit(False);
+  Result := True;
 end;
 
 { A value the frame owns a reference to once it is stored. }
@@ -1006,6 +1054,19 @@ end;
 { The address of a module-level variable.  Upstream names its label by
   rules of its own (the owning unit, a clash with a routine's name); the
   environment answers only when one label alone can be the variable. }
+{ The address of a thread variable, in the thread that runs. }
+function TLowerBase.ThreadAddr(const AName: string): TMirOperand;
+var
+  Lbl: string;
+begin
+  Lbl := '';
+  if FEnv <> nil then
+    Lbl := FEnv.ThreadLabel(AName);
+  if Lbl = '' then
+    Unsupported('thread variable ' + AName + ' whose label is not certain');
+  Result := B.R(B.TlsAddr(Lbl), mtPtr);
+end;
+
 function TLowerBase.GlobalAddr(const AName: string): TMirOperand;
 var
   Lbl: string;
@@ -1044,6 +1105,16 @@ begin
 end;
 
 function TMirEnv.GlobalLabel(const AName: string): string;
+begin
+  Result := '';
+end;
+
+function TMirEnv.ElemHook(const ARoutine: string): string;
+begin
+  Result := '';
+end;
+
+function TMirEnv.ThreadLabel(const AName: string): string;
 begin
   Result := '';
 end;

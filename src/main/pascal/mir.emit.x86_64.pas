@@ -691,6 +691,14 @@ begin
           Keep(AInstr.Dest);
           FInRax := AInstr.Dest;
         end;
+      moTlsAddr:
+        begin
+          { the thread's block, then the variable's fixed place in it }
+          Ins('movq %fs:0, %rax');
+          Ins('leaq ' + AInstr.Sym + '@tpoff(%rax), %rax');
+          Keep(AInstr.Dest);
+          FInRax := AInstr.Dest;
+        end;
       moLoad:
         begin
           CheckType(AInstr.Typ);
@@ -770,7 +778,7 @@ begin
   { only these leave in rax a value FInRax describes }
   if not (MirIsIntBinary(AInstr.Op) or
           (AInstr.Op in [moCopy, moSExt, moZExt, moTrunc, moBitcast, moICmp, moLine,
-                         moSlotAddr, moSymAddr, moLoad, moStore, moCondBr, moCall, moCallInd,
+                         moSlotAddr, moSymAddr, moTlsAddr, moLoad, moStore, moCondBr, moCall, moCallInd,
                          moRetain, moRelease])) then
     FInRax := -1;
 end;

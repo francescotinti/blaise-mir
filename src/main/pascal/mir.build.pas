@@ -50,6 +50,8 @@ type
     procedure Store(ATyp: TMirType; AValue, AAddr: TMirOperand);
     function SlotAddr(const ASlot: string): Int;
     function SymAddr(const ASym: string): Int;
+    { The address, in the running thread, of the thread variable ASym. }
+    function TlsAddr(const ASym: string): Int;
     { Returns -1 for a void call. }
     function Call(const ASym: string; ATyp: TMirType;
       const AArgs: array of TMirOperand): Int;
@@ -250,6 +252,15 @@ var
   I: TMirInstr;
 begin
   I := Emit(moSymAddr, mtPtr, True);
+  I.Sym := ASym;
+  Result := I.Dest;
+end;
+
+function TMirBuilder.TlsAddr(const ASym: string): Int;
+var
+  I: TMirInstr;
+begin
+  I := Emit(moTlsAddr, mtPtr, True);
   I.Sym := ASym;
   Result := I.Dest;
 end;

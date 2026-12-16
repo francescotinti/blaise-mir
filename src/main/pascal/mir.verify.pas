@@ -227,7 +227,7 @@ begin
           if FFunc.FindSlot(AInstr.Sym) = nil then
             Err('no slot named $' + AInstr.Sym);
         end;
-      moSymAddr:
+      moSymAddr, moTlsAddr:
         begin
           NeedDest(AInstr, True);
           if T <> mtPtr then

@@ -13,6 +13,7 @@ type
   TLowerStmt = class(TLowerExpr)
   protected
     procedure LowerFieldAssignment(AStmt: TFieldAssignment);
+    procedure WeakStore(AAddr, AValue: TMirOperand; AOwned: Boolean);
     procedure LowerAssignment(AStmt: TAssignment);
     procedure StoreElement(AField: TFieldAssignment; ASub: TStaticSubscriptAssign);
     procedure LowerSetLength(ACall: TProcCall);
@@ -73,7 +74,8 @@ begin
      (AStmt.FieldInfo = nil) or
      (AStmt.IsGlobal and (AStmt.IsImplicitSelf or (AStmt.ObjExpr <> nil))) then
     Unsupported('assignment to member ' + AStmt.FieldName + ' of a kind not covered');
-  if AStmt.FieldInfo.IsWeak then
+  if AStmt.FieldInfo.IsWeak and
+     ((AStmt.FieldInfo.TypeDesc = nil) or (AStmt.FieldInfo.TypeDesc.Kind <> tyClass)) then
     Unsupported('weak field ' + AStmt.FieldName);
   Value := LowerExpr(AStmt.Expr);
   Owned := FOwned;
@@ -86,8 +88,30 @@ begin
     Unsupported('assignment to member ' + AStmt.FieldName + ' of a value that is not a class instance or a plain record');
   if FOwned then
     HoldForStatement(Recv, RecvType);
+  if AStmt.FieldInfo.IsWeak then
+  begin
+    WeakStore(FieldAddr(Recv, AStmt.FieldInfo), Value, Owned);
+    Exit;
+  end;
   StoreAt(FieldAddr(Recv, AStmt.FieldInfo), AStmt.FieldInfo.TypeDesc, Value, Owned,
     AStmt.FieldInfo.IsUnretained, 'field assignment');
+end;
+
+{ A weak field holds no reference: the runtime records the place, to clear
+  it when the object goes.  A value a call handed over has no other owner
+  and is released once recorded, as upstream does. }
+procedure TLowerStmt.WeakStore(AAddr, AValue: TMirOperand; AOwned: Boolean);
+var
+  Keep: TMirOperand;
+begin
+  if AValue.Typ <> mtPtr then
+    Unsupported('weak field given something that is not an object');
+  Keep := nil;
+  if AOwned then
+    Keep := Dup(AValue);
+  B.Call('_WeakAssign', mtVoid, [AAddr, AValue]);
+  if AOwned then
+    B.Call('_ClassRelease', mtVoid, [Keep]);
 end;
 
 procedure TLowerStmt.LowerAssignment(AStmt: TAssignment);
@@ -111,7 +135,14 @@ begin
     { a bare field name inside a method }
     Field := TFieldInfo(AStmt.ImplicitSelfField);
     if Field.IsWeak then
-      Unsupported('weak field ' + Field.Name);
+    begin
+      if (Field.TypeDesc = nil) or (Field.TypeDesc.Kind <> tyClass) then
+        Unsupported('weak field ' + Field.Name);
+      Value := LowerExpr(AStmt.Expr);
+      Owned := FOwned;
+      WeakStore(FieldAddr(SelfValue(), Field), Value, Owned);
+      Exit;
+    end;
     if IsRecordCall(AStmt.Expr) and not IsPlainRecord(Field.TypeDesc) then
     begin
       CallViaTemp(FieldAddr(SelfValue(), Field), Field.TypeDesc, AStmt.Expr);
@@ -141,6 +172,19 @@ begin
     Owned := FOwned;
     StoreAt(GlobalAddr(AStmt.Name), AStmt.ResolvedLhsType, Value, Owned, False,
       'assignment to a global variable');
+    Exit;
+  end;
+  if AStmt.IsGlobal and AStmt.IsThreadVar and (AStmt.QualifierUnit = '') and
+     (not AStmt.IsUnretainedLhs) and (AStmt.ResolvedLhsType <> nil) and
+     (KindOf(AStmt.ResolvedLhsType) <> vkNone) and (AStmt.ResolvedLhsType.Kind <> tyClass) and
+     not IsManaged(AStmt.ResolvedLhsType) then
+  begin
+    { a thread variable holding a plain value: the value, then the store }
+    Value := LowerExpr(AStmt.Expr);
+    if FOwned then
+      Unsupported('thread variable given a value this routine owns');
+    StoreAt(ThreadAddr(AStmt.Name), AStmt.ResolvedLhsType, Value, False, False,
+      'assignment to a thread variable');
     Exit;
   end;
   V := FindVar(AStmt.Name);
@@ -274,6 +318,7 @@ var
   Owned: Boolean;
   IndexExpr, ValueExpr: TASTExpr;
   Local: TLocal;
+  GlobalName: string;
 
   function Storage(): TMirOperand;
   var
@@ -283,6 +328,8 @@ var
   begin
     if Local <> nil then
       Exit(AddrOf(Local));
+    if GlobalName <> '' then
+      Exit(GlobalAddr(GlobalName));
     if ASub <> nil then
       Exit(FieldAddr(SelfValue(), ASub.ImplicitFieldInfo));
     Base := nil;
@@ -299,6 +346,7 @@ var
 
 begin
   Local := nil;
+  GlobalName := '';
   if (ASub <> nil) and (not ASub.IsImplicitSelf) and (ASub.BaseExpr = nil) and
      (not ASub.IsGlobal) and (ASub.PropWriteInfo = nil) and (ASub.SetterCall = nil) then
   begin
@@ -338,6 +386,17 @@ begin
     IndexExpr := ASub.IndexExpr;
     ValueExpr := ASub.ValueExpr;
   end
+  else if (ASub <> nil) and ASub.IsGlobal and (not ASub.IsImplicitSelf) and
+          (ASub.BaseExpr = nil) and (not ASub.IsVarParam) and (ASub.PropWriteInfo = nil) and
+          (ASub.SetterCall = nil) and (FindVar(ASub.ArrayName) = nil) and
+          (ASub.ResolvedArrayType <> nil) then
+  begin
+    { a module-level array: its place at a fixed address }
+    GlobalName := ASub.ArrayName;
+    Arr := ASub.ResolvedArrayType;
+    IndexExpr := ASub.IndexExpr;
+    ValueExpr := ASub.ValueExpr;
+  end
   else if ASub <> nil then
   begin
     if (not ASub.IsImplicitSelf) or (ASub.ImplicitFieldInfo = nil) or (ASub.BaseExpr <> nil) or
@@ -362,7 +421,7 @@ begin
   end;
   if (Arr = nil) or not (Arr.Kind in [tyDynArray, tyStaticArray]) or (ElemTypeOf(Arr) = nil) then
     Unsupported('element write to something that is not an array');
-  if (IndexExpr = nil) or ExprMayCall(IndexExpr) then
+  if (IndexExpr = nil) or not QuietIndex(IndexExpr) then
     Unsupported('array index that may call');
   if Arr.Kind = tyDynArray then
   begin
@@ -422,6 +481,13 @@ begin
     arkNone:   Hook := '';
     arkString: Hook := '_DynElemsString';
     arkClass:  Hook := '_DynElemsClass';
+  end;
+  if (Hook = '?') and (ArcScopeExitReleaseKind(Elem) = arkAggregate) and (FEnv <> nil) then
+  begin
+    { records with counted fields: the routine upstream made for them }
+    Hook := FEnv.ElemHook(FFunc.Name);
+    if Hook = '' then
+      Hook := '?';
   end;
   if Hook = '?' then
     Unsupported('SetLength of an array of ' + Elem.Name);
@@ -983,7 +1049,7 @@ begin
     if (ElemTypeOf(Sub.StrExpr.ResolvedType) = nil) or
        (ElemTypeOf(Sub.StrExpr.ResolvedType).Kind <> tyClass) then
       Unsupported('Free of an array element that is not a class instance');
-    if ExprMayCall(Sub.IndexExpr) then
+    if not QuietIndex(Sub.IndexExpr) then
       Unsupported('array index that may call');
     Addr := ArrayStorage(Sub.StrExpr, Arr);
     Addr := ElemAddr(Addr, Arr, LowerInt(Sub.IndexExpr, 'array index'));
