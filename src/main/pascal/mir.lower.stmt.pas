@@ -34,6 +34,7 @@ type
     procedure LowerTryFinally(AStmt: TTryFinallyStmt);
     procedure LowerTryExcept(AStmt: TTryExceptStmt);
     procedure LowerFree(AStmt: TMethodCallStmt);
+    procedure LowerForInString(AStmt: TForInStmt);
     procedure LowerRaise(AStmt: TRaiseStmt);
     procedure LowerStmts(AStmts: TObjectList);
     procedure LowerStmt(AStmt: TASTStmt);
@@ -726,6 +727,71 @@ end;
   the counter's type.  One guard skips an empty range; after the body the
   counter is compared with the end before it is stepped, so it cannot wrap
   past the end of its type, and leaving that way still steps it once. }
+{ for B in S over the bytes of a string.  The string is read once and kept
+  in a variable the semantic pass added for it, so that the body may change
+  S; the variable gives it up when the loop ends, and the routine's exit
+  does for a loop left by Exit or an exception. }
+procedure TLowerStmt.LowerForInString(AStmt: TForInStmt);
+var
+  V, Coll, Idx: TLocal;
+  Value: TMirOperand;
+  Len, Ch: Int;
+  Head, HasLen, Test, Body, Next, Done: string;
+begin
+  if not AStmt.IsStringIter then
+    Unsupported('statement TForInStmt');
+  V := FindVar(AStmt.VarName);
+  Coll := FindVar(AStmt.CollVarName);
+  Idx := FindVar(AStmt.IdxVarName);
+  if AStmt.VarIsGlobal or (V = nil) or V.ByRef or (KindOf(V.Desc) <> vkInt) or
+     (AStmt.CollVarName = '') or (Coll = nil) or (Coll.Slot = '') or Coll.ByRef or
+     (Coll.Desc = nil) or (Coll.Desc.Kind <> tyString) or
+     (Idx = nil) or Idx.ByRef or (KindOf(Idx.Desc) <> vkInt) then
+    Unsupported('for-in over a string with variables of a kind not covered');
+  if not ((AStmt.CollExpr is TIdentExpr) and (not TIdentExpr(AStmt.CollExpr).IsConstant)) then
+    Unsupported('for-in over a string that is not a variable');
+  Value := LowerExpr(AStmt.CollExpr);
+  if FOwned or (Value.Typ <> mtPtr) then
+    Unsupported('for-in over a string that is not a variable');
+  WriteVar(Coll, Value, False, 'for-in');
+  WriteVar(Idx, B.Imm(0, mtI64), False, 'for-in');
+  Head := NewLabel('forin');
+  HasLen := NewLabel('len');
+  Test := NewLabel('test');
+  Body := NewLabel('body');
+  Next := NewLabel('next');
+  Done := NewLabel('done');
+  Jump(Head);
+  StartBlock(Head);
+  { an empty string is nil: its length is not read }
+  Len := B.Copy(mtI64, B.Imm(0, mtI64));
+  Branch(B.R(B.Compare(moICmp, mcNe, ReadVar(Coll), B.Imm(0, mtPtr)), mtI8), HasLen, Test);
+  StartBlock(HasLen);
+  B.CopyTo(Len, mtI64, B.R(B.Load(mtI64, B.R(B.Binary(moSub, mtPtr, ReadVar(Coll),
+    B.Imm(8, mtPtr)), mtPtr)), mtI64));
+  Jump(Test);
+  StartBlock(Test);
+  Branch(B.R(B.Compare(moICmp, mcSLt, ReadVar(Idx), B.R(Len, mtI64)), mtI8), Body, Done);
+  StartBlock(Body);
+  Ch := B.Load(mtI8, B.R(B.Binary(moAdd, mtPtr, ReadVar(Coll),
+    B.R(B.Convert(moBitcast, mtPtr, ReadVar(Idx)), mtPtr)), mtPtr));
+  WriteVar(V, B.R(B.Convert(moZExt, mtI64, B.R(Ch, mtI8)), mtI64), False, 'for-in');
+  FBreakTo.Add(Done);
+  FContinueTo.Add(Next);
+  NoteLoop();
+  LowerStmt(AStmt.Body);
+  FBreakTo.Delete(FBreakTo.Count - 1);
+  FContinueTo.Delete(FContinueTo.Count - 1);
+  Jump(Next);
+  StartBlock(Next);
+  WriteVar(Idx, B.R(B.Binary(moAdd, mtI64, ReadVar(Idx), B.Imm(1, mtI64)), mtI64), False,
+    'for-in');
+  Jump(Head);
+  StartBlock(Done);
+  B.Release(akString, ReadVar(Coll));
+  B.Store(mtPtr, B.Imm(0, mtPtr), B.R(B.SlotAddr(Coll.Slot), mtPtr));
+end;
+
 procedure TLowerStmt.LowerFor(AStmt: TForStmt);
 var
   V: TLocal;
@@ -1277,6 +1343,8 @@ begin
     end;
     StartBlock(Join);
   end
+  else if AStmt is TForInStmt then
+    LowerForInString(TForInStmt(AStmt))
   else if AStmt is TWhileStmt then
   begin
     Head := NewLabel('while');
