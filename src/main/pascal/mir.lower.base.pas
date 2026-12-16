@@ -191,6 +191,7 @@ type
     function LowerFloat(AExpr: TASTExpr; const AWhat: string): TMirOperand; virtual; abstract;
     function LowerValueOf(AExpr: TASTExpr; ADest: TTypeDesc): TMirOperand; virtual; abstract;
     function ArrayStorage(AExpr: TASTExpr; out AArr: TTypeDesc): TMirOperand; virtual; abstract;
+    function ElemAddr(AStorage: TMirOperand; AArr: TTypeDesc; AIdx: TMirOperand): TMirOperand; virtual; abstract;
   public
     FEnv: TMirEnv;                { not owned; may be nil }
     FAddrTaken: TStringList;      { not owned: the variables, in lower case,

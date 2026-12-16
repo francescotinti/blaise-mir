@@ -170,7 +170,8 @@ begin
       if D.IsGlobal or D.IsThreadVar or D.IsBlockScoped or (D.InitConst <> nil) or
          D.IsWeak or D.IsUnretained then
         Unsupported('local declaration that is not a plain variable');
-      if (not IsPlainStaticArray(D.ResolvedType)) and not IsIntf(D.ResolvedType) then
+      if (not IsPlainStaticArray(D.ResolvedType)) and (not IsIntf(D.ResolvedType)) and
+         not IsMethodPtr(D.ResolvedType) then
         OwnedType(D.ResolvedType, 'local');
       for J := 0 to D.Names.Count - 1 do
         AddVar(D.Names.Strings[J], -1, D.ResolvedType, False);
@@ -305,6 +306,17 @@ begin
           V.Reg := B.SlotAddr('r.result');
           B.Store(mtI64, B.Imm(0, mtI64), B.R(V.Reg, mtPtr));
         end;
+        Continue;
+      end;
+      if IsMethodPtr(V.Desc) then
+      begin
+        { a 'procedure of object': two words of the frame, nil at the
+          start, that own nothing }
+        B.AddSlot('m.' + FVarNames.Strings[I], 16, 8);
+        V.Reg := B.SlotAddr('m.' + FVarNames.Strings[I]);
+        B.Store(mtPtr, B.Imm(0, mtPtr), B.R(V.Reg, mtPtr));
+        B.Store(mtPtr, B.Imm(0, mtPtr),
+          B.R(B.Binary(moAdd, mtPtr, B.R(V.Reg, mtPtr), B.Imm(8, mtPtr)), mtPtr));
         Continue;
       end;
       if IntfRet and (FVarNames.Strings[I] = 'result') then

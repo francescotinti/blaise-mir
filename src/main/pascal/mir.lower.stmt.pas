@@ -78,6 +78,19 @@ begin
   if AStmt.FieldInfo.IsWeak and
      ((AStmt.FieldInfo.TypeDesc = nil) or (AStmt.FieldInfo.TypeDesc.Kind <> tyClass)) then
     Unsupported('weak field ' + AStmt.FieldName);
+  if IsMethodPtr(AStmt.FieldInfo.TypeDesc) then
+  begin
+    { a 'procedure of object' field: the place first, then the two words }
+    Base := nil;
+    if AStmt.IsImplicitSelf then
+      Base := AStmt.ImplicitBaseInfo;
+    Recv := LowerReceiver(AStmt.RecordName, AStmt.ObjExpr, Base, RecvType,
+      GlobalKind(AStmt.IsGlobal, AStmt.IsClassAccess));
+    if FOwned or FRecvRecord or not PlaceHolds(RecvType, AStmt.IsClassAccess) then
+      Unsupported('assignment to a method pointer of something that is not a borrowed object');
+    AssignMethodPtr(FieldAddr(Recv, AStmt.FieldInfo), AStmt.Expr);
+    Exit;
+  end;
   Value := LowerValueOf(AStmt.Expr, AStmt.FieldInfo.TypeDesc);
   Owned := FOwned;
   Base := nil;
@@ -147,6 +160,11 @@ begin
   begin
     { a bare field name inside a method }
     Field := TFieldInfo(AStmt.ImplicitSelfField);
+    if IsMethodPtr(Field.TypeDesc) then
+    begin
+      AssignMethodPtr(FieldAddr(SelfValue(), Field), AStmt.Expr);
+      Exit;
+    end;
     if Field.IsWeak then
     begin
       if (Field.TypeDesc = nil) or (Field.TypeDesc.Kind <> tyClass) then
@@ -205,6 +223,13 @@ begin
     Unsupported('assignment to ' + AStmt.Name + ', which is not a local');
   if AStmt.IsUnretainedLhs then
     Unsupported('assignment to an unretained variable');
+  if IsMethodPtr(V.Desc) then
+  begin
+    if V.ByRef or (V.Slot <> '') then
+      Unsupported('assignment to a method pointer that is not a variable of this routine');
+    AssignMethodPtr(B.R(V.Reg, mtPtr), AStmt.Expr);
+    Exit;
+  end;
   if IsIntf(V.Desc) then
   begin
     { an object given to an interface variable: the first word takes it as
@@ -805,7 +830,9 @@ var
   Cond: TMirCond;
 begin
   V := FindVar(AStmt.VarName);
-  if AStmt.IsGlobal or (V = nil) or V.ByRef or (KindOf(V.Desc) <> vkInt) then
+  { a variable reached through its address, because something took it, is
+    read and written there at every step }
+  if AStmt.IsGlobal or (V = nil) or V.IsConst or (KindOf(V.Desc) <> vkInt) then
     Unsupported('for loop over ' + AStmt.VarName);
   WriteVar(V, LowerInt(AStmt.StartExpr, 'for loop bound'), False, 'for loop');
   Limit := B.Copy(mtI64, Narrow(LowerInt(AStmt.EndExpr, 'for loop bound'), V.Desc));
