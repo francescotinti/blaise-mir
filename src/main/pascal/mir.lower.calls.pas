@@ -35,6 +35,7 @@ type
       AIntf: TTypeDesc; const AMethod: string; AArgs: TObjectList;
       ARet: TTypeDesc): TMirOperand;
     function AddressArgument(AExpr: TASTExpr; AParam: TMethodParam; const AName: string): TMirOperand;
+    function FixedArrayArgument(AExpr: TASTExpr; AParam: TMethodParam; const AName: string): TMirOperand;
     function LowerCall(ADecl: TMethodDecl; AArgs: TObjectList; const AName: string;
       ASelf: TMirOperand = nil; AVirtual: Boolean = False;
       const AGlobalSelf: string = ''): TMirOperand;
@@ -155,7 +156,7 @@ var
   PT: TProceduralTypeDesc;
   P: TProcParamInfo;
   Ops: TObjectList;
-  I, Mark, Reg, Fld: Int;
+  I, Mark, RMark, Reg, Fld: Int;
   Op, Callee: TMirOperand;
   Want, Ret: TMirType;
   V: TLocal;
@@ -182,6 +183,7 @@ begin
     Unsupported('call through ' + AName + ' with a result of type ' + PT.ReturnType.Name);
   Ops := TObjectList.Create(False);
   Mark := FHeld.Count;
+  RMark := FRecLive.Count;
   try
     for I := 0 to AArgs.Count - 1 do
     begin
@@ -241,6 +243,7 @@ begin
     if PT.ReturnType <> nil then
       Ret := OwnedType(PT.ReturnType, 'result');
     Reg := B.CallIndList(Callee, Ret, Ops);
+    FlushRecordTemps(RMark);
     DropTemps(Mark);
     if Ret <> mtVoid then
       Result := Narrow(B.R(Reg, Ret), PT.ReturnType);
@@ -645,6 +648,36 @@ end;
 { An argument for a var or out parameter: the address of a variable of this
   routine.  A variable held in a register has none: the routine is lowered
   again with that variable in a frame slot. }
+{ Where the fixed array an argument names is: a variable's, a field's, a
+  module-level one's, or the block a call wrote. }
+function TLowerCalls.FixedArrayArgument(AExpr: TASTExpr; AParam: TMethodParam;
+  const AName: string): TMirOperand;
+var
+  ArrT: TTypeDesc;
+  IsCall: Boolean;
+begin
+  if (AExpr.ResolvedType = nil) or not IsPlainStaticArray(AExpr.ResolvedType) or
+     (AExpr.ResolvedType.RawSize() <> AParam.ResolvedType.RawSize()) or
+     (ElemTypeOf(AExpr.ResolvedType) = nil) or (ElemTypeOf(AParam.ResolvedType) = nil) or
+     (ByteSizeOf(ElemTypeOf(AExpr.ResolvedType)) <> ByteSizeOf(ElemTypeOf(AParam.ResolvedType))) then
+    Unsupported('fixed-array argument to ' + AName + ' of another type');
+  IsCall := ((AExpr is TFuncCallExpr) and (TFuncCallExpr(AExpr).ResolvedDecl <> nil) and
+     (not TFuncCallExpr(AExpr).IsTypeCast)) or
+    ((AExpr is TMethodCallExpr) and (TMethodCallExpr(AExpr).ResolvedMethod <> nil));
+  if IsCall then
+  begin
+    if AParam.IsVarParam or AParam.IsOutParam then
+      Unsupported('fixed-array argument to ' + AName + ' that is not a variable');
+    Result := LowerExpr(AExpr);
+    if (not Result.IsReg) or (Result.Typ <> mtPtr) then
+      Unsupported('fixed-array argument to ' + AName + ' of a kind not covered');
+    Exit;
+  end;
+  Result := ArrayStorage(AExpr, ArrT);
+  if (ArrT = nil) or (ArrT.RawSize() <> AParam.ResolvedType.RawSize()) then
+    Unsupported('fixed-array argument to ' + AName + ' of another type');
+end;
+
 function TLowerCalls.AddressArgument(AExpr: TASTExpr; AParam: TMethodParam;
   const AName: string): TMirOperand;
 var
@@ -806,7 +839,7 @@ function TLowerCalls.LowerCall(ADecl: TMethodDecl; AArgs: TObjectList; const ANa
   ASelf: TMirOperand; AVirtual: Boolean; const AGlobalSelf: string = ''): TMirOperand;
 var
   Ops: TObjectList;
-  I, Reg, Mark, VT, Fn, SelfAt: Int;
+  I, Reg, Mark, RMark, VT, Fn, SelfAt: Int;
   Op: TMirOperand;
   Want, Ret: TMirType;
   RecRet, RecSret, IntfRet: Boolean;
@@ -832,7 +865,23 @@ begin
     Unsupported('call to ' + AName + ' relying on default arguments');
   RecRet := (ADecl.ResolvedReturnType <> nil) and (ADecl.ResolvedReturnType.Kind = tyRecord);
   RecSret := False;
-  if RecRet then
+  if IsPlainStaticArray(ADecl.ResolvedReturnType) then
+  begin
+    { a fixed array comes back as a record does: in a place of the
+      caller's, cleared before the arguments are evaluated }
+    RecRet := True;
+    RecSret := True;
+    if Dest < 0 then
+    begin
+      Inc(FRecTemps);
+      Slot := 'rt' + IntToStr(FRecTemps);
+      B.AddSlot(Slot, ((ADecl.ResolvedReturnType.RawSize() + 7) div 8) * 8, 8);
+      Dest := B.SlotAddr(Slot);
+    end;
+    B.Call('memset', mtVoid, [B.R(Dest, mtPtr), B.Imm(0, mtI64),
+      B.Imm(ADecl.ResolvedReturnType.RawSize(), mtI64)]);
+  end
+  else if RecRet then
   begin
     { A record comes back in a place of the caller's: the variable being
       assigned, or a block of the frame.  One that comes through a buffer
@@ -857,6 +906,10 @@ begin
   end
   else if Dest >= 0 then
     Unsupported('record assigned from a call that does not return one');
+  { a record an argument's call returns is given up when this call
+    returns, as upstream has it; the place of this call's own result is
+    not among them }
+  RMark := FRecLive.Count;
   IntfRet := IsIntf(ADecl.ResolvedReturnType);
   if IntfRet <> (IDest >= 0) then
     Unsupported('interface result of ' + AName + ' that is not assigned to a variable');
@@ -883,6 +936,13 @@ begin
       Ops.Add(ASelf);
     for I := 0 to AArgs.Count - 1 do
     begin
+      if IsPlainStaticArray(TMethodParam(ADecl.Params.Items[I]).ResolvedType) then
+      begin
+        { a fixed array goes by its address whatever the mode }
+        Ops.Add(FixedArrayArgument(TASTExpr(AArgs.Items[I]),
+          TMethodParam(ADecl.Params.Items[I]), AName));
+        Continue;
+      end;
       if TMethodParam(ADecl.Params.Items[I]).IsVarParam or
          TMethodParam(ADecl.Params.Items[I]).IsOutParam then
       begin
@@ -955,6 +1015,7 @@ begin
       Reg := B.CallList(MirRoutineSymbol(ADecl), Ret, Ops);
     if RecRet and not RecSret then
       B.Store(mtI64, B.R(Reg, mtI64), B.R(Dest, mtPtr));
+    FlushRecordTemps(RMark);
     DropTemps(Mark);
     if IntfRet then
       { the address of the two words, for the assignment that asked }
