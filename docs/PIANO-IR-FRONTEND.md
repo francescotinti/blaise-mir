@@ -1049,7 +1049,7 @@ Primo incremento, da 1451 a **936** (889 e 47):
 - **Globali con lo stesso nome in più unit.** L'etichetta non si poteva decidere e la routine restava a upstream. Ora, fra le etichette possibili, vale quella che il corpo fatto da upstream per quella routine nomina, se ne nomina una sola (`TAsmModule.RoutineNames`): come per `itab_` e `__DynElems_`, si legge e non si rifà la regola del backend.
 - **Built-in**: `PosEx`, `GetTempDir`, `Int64ToStr`.
 
-Programmi di prova: `openarr2`, `openarr3`, `openarr4` (ordine di valutazione), `builtins2`: stessa uscita e stessi blocchi nelle due build.
+Programmi di prova: `openarr2`, `openarr3`, `openarr4` (ordine di valutazione), `builtins5`: stessa uscita e stessi blocchi nelle due build.
 
 Verifiche: `unit.sh` 90 test; `check.sh --self` (il compilatore, 3194 routine dall'IR, si ricompila identico; stessi blocchi; frame 957760 byte contro 1274240); `suite.sh` — che qui è la verifica vera, perché esegue proprio le routine appena passate all'IR: stesso resoconto nelle due build (libreria 1210 test OK; compilatore 6369 test con l'unico fallimento di upstream); `workloads.sh` 33 esecuzioni identiche.
 
