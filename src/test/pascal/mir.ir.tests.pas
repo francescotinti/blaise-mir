@@ -546,7 +546,14 @@ var
   I: Int;
 begin
   M := ParseMirModule(ASource);
-  H := TMirHomes.Create(M.Func(0));
+  { the sharing of cells is what these tests are about: without the machine
+    registers no register is transient, and each has a cell }
+  MirHomesPromote := False;
+  try
+    H := TMirHomes.Create(M.Func(0));
+  finally
+    MirHomesPromote := True;
+  end;
   Result := '';
   for I := 0 to M.Func(0).RegCount - 1 do
     Result := Result + IntToStr(H.Cell[I]) + ' ';
@@ -568,7 +575,9 @@ begin
   Result := '';
   for I := 0 to M.Func(0).RegCount - 1 do
   begin
-    if H.Machine[H.Cell[I]] >= 0 then
+    if H.Transient[I] then
+      Result := Result + 't'
+    else if H.Machine[H.Cell[I]] >= 0 then
       Result := Result + IntToStr(H.Machine[H.Cell[I]])
     else
       Result := Result + 'f';
@@ -582,8 +591,10 @@ end;
 procedure TMirIrTests.TestCellsOfALoopLiveInMachineRegisters;
 begin
   { the counter and the total are used in the loop, eight times as heavy:
-    they take the first registers; the parameter, read once, the frame }
-  AssertEquals('f 0 1 2 2', Machines('''
+    they take the first registers; the parameter, read once, the frame.
+    The comparison is read by the branch after it and the sum by the
+    return: transient, they need no place at all }
+  AssertEquals('f 0 1 t t', Machines('''
     func @Sum(%0: i64): i64 {
     entry:
       %1 = copy i64 0
@@ -638,7 +649,7 @@ begin
   { %1 is written inside the try and read after it: in a machine register
     it would be stale once an exception came back.  The values of one
     block are safe there, and the one used often enough takes a register. }
-  AssertEquals('f f 0 f f', Machines('''
+  AssertEquals('f f 0 1 t', Machines('''
     func @Guarded(%0: i64): i64 {
       slot $exc 512 16
     entry:

@@ -600,3 +600,31 @@ Quattro cose nell'emettitore x86-64, nessuna nell'IR:
 I tempi di auto-compilazione di questa tabella non sono confrontabili con quelli della sezione 23: qui la cache dell'RTL è cancellata prima di ogni misura.
 
 Verifiche: `unit.sh` 77 test; `check.sh --self` (ricostruzione identica, conteggi dell'heap uguali, frame); `suite.sh` (1210 e 6369 test, stesso resoconto); `workloads.sh` (33 esecuzioni identiche).
+
+## 27. Tappa 5, terzo passo: registri transitori, forme sul posto, letterali (16 dicembre 2026)
+
+- **Registri transitori** (`mir.homes`): un registro letto una volta sola, dall'istruzione subito dopo quella che lo definisce e come primo operando, non riceve alcun posto: resta nel registro di lavoro. Se l'emettitore non lo trova più lì, rifiuta la routine, che resta quella di upstream: nessuna è stata rifiutata (2828 prima e dopo).
+- **Forme sul posto** (emettitore): operando in memoria (`addq -24(%rbp), %rax`), operandi commutativi scambiati quando il secondo è a portata di mano, copia in una sola mossa, confronto dove il valore vive, aggiornamento sul posto (`I := I + 1` diventa `addq $1, %rbx`).
+- **Soglia della promozione** abbassata: un posto usato due volte va in un registro macchina.
+- **Letterali** (`mir.arc`): tolte le retain e le release il cui operando è, nello stesso blocco, un letterale stringa, che è immortale.
+
+Provato e scartato: il test su nil prima di ogni release toglie chiamate ma non tempo, e fa crescere il binario del 3%.
+
+| Misura | upstream | IR dopo §26 | IR ora |
+|---|---|---|---|
+| Auto-compilazione, CPU, minimo di 3 | 24,39 s | 23,11 s | 22,62 s |
+| Binario del compilatore | 6,97 MB | 7,66 MB | 6,81 MB |
+| Frame di tutte le routine | 1.290.896 byte | 1.038.608 | 1.020.992 |
+| Banco aritmetico | 0,59 s | 0,62 s | 0,62 s |
+| Fibonacci(42) ricorsivo | 1,22 s | 1,50 s | 1,30 s |
+| Chiamate a `_StringRelease` compilando `dynarrays.pas` | 2.084.616 | 1.972.582 | 1.972.582 |
+| Chiamate a `_StringAddRef`, stessa compilazione | 1.404.966 | 1.292.929 | 1.241.634 |
+
+**Criteri d'uscita della tappa 5, allo stato dei fatti.**
+
+- *Meno chiamate a `_StringRelease`*: sì, ma di poco (−5,4% le release, −11,6% le retain), contate con gdb su una compilazione piccola, non sull'auto-compilazione. La differenza sulle release viene dall'abbassamento, non da un'analisi: la cancellazione di coppie vere e proprie non c'è. Nell'IR del compilatore non esiste una sola coppia retain/release dello stesso valore senza una chiamata in mezzo: servono fatti sulla proprietà attraverso le chiamate.
+- *Fibonacci sotto FPC `-O2`*: **no**. FPC 3.2 `-O2` fa 0,96 s, upstream 1,22 s, l'IR 1,30 s. Il codice dell'IR per `Fib` ha meno istruzioni di quello di upstream ma non è più veloce; senza un profilatore sulla macchina (manca `perf`) non so dire perché. Il ciclo aritmetico è ormai più corto di quello di upstream (9 istruzioni nel corpo) e dura uguale: lo domina la catena di dipendenze della moltiplicazione.
+
+**Non fatto della tappa 5:** SSA, eliminazione dei controlli sui limiti, linear scan vero. La promozione attuale sceglie fino a cinque posti per peso; i posti sono già condivisi tra registri che non vivono insieme, quindi il guadagno atteso da un linear scan è nei casi con più di cinque posti caldi.
+
+Verifiche: `unit.sh` 78 test; `check.sh --self`; `suite.sh` (1210 e 6369 test, stesso resoconto); `workloads.sh` (33 esecuzioni identiche).
