@@ -165,6 +165,7 @@ type
   end;
 
 var
+  MirWalked: TStringList;           { the symbols of the routines already met }
   MirUnitNames: TStringList;        { the units of the program, for the labels
                                       of their variables }
 
@@ -280,6 +281,15 @@ begin
     Exit;
   if ADecl.Body = nil then
     Exit;   { a forward or interface declaration: the definition follows }
+  { an instance of a generic type may be listed by more than one unit }
+  Shown := MirRoutineSymbol(ADecl);
+  if MirWalked.IndexOf(Shown) >= 0 then
+    Exit;
+  MirWalked.Add(Shown);
+  { the routines declared inside this one are routines of their own }
+  if ADecl.Body.ProcDecls <> nil then
+    for K := 0 to ADecl.Body.ProcDecls.Count - 1 do
+      MirRoutine(TMethodDecl(ADecl.Body.ProcDecls.Items[K]), AModule, ACPU);
   Inc(MirSeen);
   if (MirSeen <= MirFrom) or (MirSeen > MirUpTo) then
     Exit;
@@ -361,6 +371,32 @@ begin
     if MirReport then
       WriteLn(StdErr, 'keep  ', Shown, ': ', Why);
   end;
+end;
+
+{ The methods of the instances of generic classes and records, and the
+  instances of generic methods, that the semantic pass made for a unit or
+  for the program. }
+procedure MirInstances(AClasses, ARecords, AMethods: TObjectList; AModule: TAsmModule;
+  ACPU: TTargetCPU);
+var
+  I, J: Int;
+begin
+  if AClasses <> nil then
+    for I := 0 to AClasses.Count - 1 do
+      if TGenericInstance(AClasses.Items[I]).ClassDef <> nil then
+        for J := 0 to TGenericInstance(AClasses.Items[I]).ClassDef.Methods.Count - 1 do
+          MirRoutine(TMethodDecl(TGenericInstance(AClasses.Items[I]).ClassDef.Methods.Items[J]),
+            AModule, ACPU);
+  if ARecords <> nil then
+    for I := 0 to ARecords.Count - 1 do
+      if TGenericRecordInstance(ARecords.Items[I]).RecordDef <> nil then
+        for J := 0 to TGenericRecordInstance(ARecords.Items[I]).RecordDef.Methods.Count - 1 do
+          MirRoutine(TMethodDecl(TGenericRecordInstance(ARecords.Items[I]).RecordDef.Methods.Items[J]),
+            AModule, ACPU);
+  if AMethods <> nil then
+    for I := 0 to AMethods.Count - 1 do
+      if TGenericMethodInstance(AMethods.Items[I]).MethodDecl <> nil then
+        MirRoutine(TGenericMethodInstance(AMethods.Items[I]).MethodDecl, AModule, ACPU);
 end;
 
 procedure MirBlock(ABlock: TBlock; AModule: TAsmModule; ACPU: TTargetCPU);
@@ -622,6 +658,8 @@ begin
   if MirEnabled then
   begin
     MirUnitNames := TStringList.Create();
+    MirWalked := TStringList.Create();
+    MirWalked.Sorted := True;
     if Units <> nil then
       for I := 0 to Units.Count - 1 do
         MirUnitNames.Add(TUnit(Units.Items[I]).Name);
@@ -630,8 +668,13 @@ begin
       begin
         MirBlock(TUnit(Units.Items[I]).IntfBlock, Module, Opts.Target.CPU);
         MirBlock(TUnit(Units.Items[I]).ImplBlock, Module, Opts.Target.CPU);
+        MirInstances(TUnit(Units.Items[I]).GenericInstances,
+          TUnit(Units.Items[I]).GenericRecordInstances,
+          TUnit(Units.Items[I]).GenericMethodInstances, Module, Opts.Target.CPU);
       end;
     MirBlock(Prog.Block, Module, Opts.Target.CPU);
+    MirInstances(Prog.GenericInstances, Prog.GenericRecordInstances,
+      Prog.GenericMethodInstances, Module, Opts.Target.CPU);
     if MirReport then
       WriteLn(StdErr, MirDone, ' routine(s) through the IR, ', MirSkipped, ' kept from upstream');
   end;

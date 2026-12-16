@@ -1109,3 +1109,15 @@ Nell'ordine scritto: ogni parte tiene verde la catena (`unit`, `check --self`, `
 Il backend di upstream è di circa 30 000 righe, assemblatore, scrittore ELF e linker altre 8 000; il nostro oggi ne ha 13 000 e copre i corpi delle routine. Le parti 1–5 sono settimane di lavoro, la 6–8 altre settimane. Fuori dal traguardo: arm64, Windows, macOS, front-end e runtime nostri (livello C).
 
 Una forma che obbligherebbe a divergere da upstream nel comportamento non si può più «lasciare a upstream» dopo la parte 5: va decisa caso per caso, e segnalata.
+
+## 52. Parte 1 del §51: il driver percorre tutto (16 dicembre 2026)
+
+Il driver ora abbassa anche i metodi delle istanze di classi e record generici, le istanze di metodi generici (liste `GenericInstances`, `GenericRecordInstances`, `GenericMethodInstances` di ogni unit e del programma) e le routine dichiarate dentro un'altra. Un'istanza elencata da più unit è abbassata una volta sola.
+
+**Il totale vero sul compilatore è 4377 routine con un corpo Pascal: 4008 dall'IR (91,6%), 369 ancora di upstream.** Le 814 in più passate senza scrivere una riga di abbassamento sono quasi tutte metodi di `TList<T>` e `TDictionary<K,V>`.
+
+Le 369 rimaste: parametri che sono closure (273: `Where`, `Sort`, `Map` e simili delle collezioni), routine annidate che usano variabili della routine che le contiene (46), parametri array aperti di oggetti (40), routine generiche (2), indirizzo di qualcosa che non è una variabile (8).
+
+Verifiche: catena completa verde; il compilatore con 4008 routine dall'IR si ricompila identico, con gli stessi blocchi allocati e liberati; le due suite danno lo stesso resoconto.
+
+Insieme, registrati nel commit precedente: `Move`, `FillByte`, `Sleep`, `GetTempFileName`, `DoubleToStr`, `Pointer` di un riferimento a classe, cast di un indirizzo a intero (programma `builtins6`).
