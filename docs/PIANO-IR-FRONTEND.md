@@ -1154,3 +1154,12 @@ Le ultime 16: una routine annidata che chiama sé stessa o una dichiarata accant
 `blaise-mir` stesso, compilato con `--mir`: 4716 routine su 4743; le 27 mancanti sono due forme (`Inc` su un elemento di array, elenco di oggetti scritto in una chiamata con array aperto).
 
 Programma di prova: `nestedsib`. Catena completa verde.
+
+## 55. blaise-mir stesso: 4743 su 4743 (16 dicembre 2026)
+
+- **`Inc`/`Dec` su un elemento intero di un array** (dinamico o fisso, locale o campo): il posto è trovato e controllato una volta, poi il passo, poi lettura, somma e scrittura alla larghezza dell'elemento.
+- **Elenco di oggetti scritto in una chiamata** (`Call('x', [A, R(N), TOp.Create(1)])`): l'elenco prende in prestito; un oggetto creato per l'elenco vive fino alla fine dell'istruzione e lì è reso dall'ultimo al primo (`DeferNativeRelease` di upstream), dopo i temporanei degli argomenti ordinari, che sono resi alla chiamata.
+
+`blaise-mir` compilato con `--mir`: **4743 routine su 4743**. Il compilatore: 4375 su 4375. Nelle due suite restano 895 routine a upstream (857 nella libreria standard, 38 in quella del compilatore), 82 delle quali in assembly scritto a mano.
+
+Programmi di prova: `incelem`, `openarr6`. Catena completa verde (70 programmi).
