@@ -1020,3 +1020,21 @@ Programmi di prova: `f32vals.pas`, `openarr.pas` (comprende l'indice fuori dai l
 Verifiche: `unit.sh` 90 test; `check.sh --self` (56 programmi, auto-ricompilazione identica, stessi blocchi allocati e liberati); `suite.sh` (stesso resoconto nelle due build); `workloads.sh` (33 esecuzioni identiche).
 
 **Restano 3 routine**: `TPeLinker.CollectUnwindRanges` e le sue due closure.
+
+## 48. Closure: tutte le 3194 routine dall'IR (16 dicembre 2026)
+
+Le ultime tre routine erano `TPeLinker.CollectUnwindRanges` e le sue due closure. Il caso coperto è quello che serviva, e solo quello: **closure che con la routine in cui sono scritte non condividono nulla, oppure il solo `Self`**. Nessuna variabile della routine vive allora nell'ambiente. Una closure che cattura una locale o un parametro, un ambiente di blocco, `[Weak Self]`, una closure assegnata a una variabile o ricevuta come parametro restano a upstream.
+
+- **La routine che le contiene.** In un metodo upstream crea comunque un ambiente con `Self`: `_ClassAlloc` con la routine di pulizia `_FieldCleanup_…__env_N`, un riferimento tenuto dal frame, `Self` memorizzato. Se una closure usa davvero `Self` l'ambiente gli prende un riferimento, che la pulizia rende; altrimenti upstream marca il campo come non contato e nessuno tocca il conteggio. All'uscita l'ambiente è rilasciato per primo, prima delle locali.
+- **La closure passata dove è scritta.** Le due parole che il passo semantico le riserva (routine e ambiente) sono un blocco del frame che possiede il riferimento all'ambiente: rilascio di ciò che c'era, indirizzo della routine sollevata, ambiente con un riferimento in più (o `nil` fuori da un metodo); alla chiamata va l'indirizzo delle due parole.
+- **La routine sollevata** (`__closure_N`): una routine qualsiasi il cui primo parametro è l'ambiente; in un metodo `Self` è letto da lì, in prestito.
+
+Il riferimento a `Self` mancava nella prima stesura: il programma di prova (`closures.pas`, con una closure che legge un campo di `Self`) è andato in errore di segmentazione alla seconda chiamata, e il confronto con l'asm di upstream ha mostrato la differenza. Senza quella closure nel programma di prova l'errore non si sarebbe visto, perché le closure del compilatore non usano `Self`.
+
+Programma di prova: `closures.pas` (fuori da un metodo, in un metodo, due closure nella stessa routine, uscita per eccezione): stessa uscita, 1403 blocchi allocati e 1401 liberati in entrambe le build.
+
+Verifiche: `unit.sh` 90 test; `check.sh --self` (57 programmi; il compilatore con **3194 routine dall'IR e 0 da upstream** ricompila il compilatore in modo identico; stessi blocchi allocati e liberati; frame 957760 byte contro 1274240); `suite.sh` (stesso resoconto nelle due build: libreria 1210 test OK, compilatore 6369 test con l'unico fallimento che ha anche upstream); `workloads.sh` (33 esecuzioni identiche).
+
+**Cosa vuol dire e cosa no.** Ogni routine del compilatore Blaise è ora generata dall'IR su x86-64 Linux. Non vuol dire che l'IR copra tutto il linguaggio: ogni forma non coperta continua a essere rifiutata e lasciata a upstream, e un programma diverso dal compilatore può ancora averne. Restano fuori arm64 (serve l'emulatore) e la tappa 6.
+
+Da segnalare a upstream, se e quando si decide di farlo (nulla è stato inviato): la stringa persa da `UpCase` e da `PChar` sul risultato di una chiamata; il riferimento in più sugli elementi calcolati di un letterale passato a un array aperto; le copie di `TParsedLine` per riga nell'assemblatore.

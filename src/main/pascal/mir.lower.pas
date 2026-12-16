@@ -111,7 +111,13 @@ begin
   Body := FDecl.Body;
   if (Body = nil) or FDecl.NoStackFrame or FDecl.IsUnitSection then
     Unsupported('routine without an ordinary body');
-  if (FDecl.EnvCaptured <> nil) and (FDecl.EnvCaptured.Count > 0) then
+  { closures that share nothing with the routine but Self: the environment
+    holds Self alone, and every variable stays where it is }
+  if not EnvOnlySelf(FDecl) then
+    Unsupported('routine whose locals a closure captures');
+  if (FDecl.EnvCaptured <> nil) and (not FDecl.IsAnonThunk) and
+     ((FDecl.OwnerTypeName = '') or FDecl.IsStatic or (FEnv = nil) or
+      not FEnv.HasSymbol(EnvCleanupSymbol(FDecl))) then
     Unsupported('routine whose locals a closure captures');
   if Body.TypeDecls.Count > 0 then
     Unsupported('routine with local types');
@@ -179,13 +185,20 @@ begin
          D.IsWeak or D.IsUnretained then
         Unsupported('local declaration that is not a plain variable');
       if (not IsPlainStaticArray(D.ResolvedType)) and (not IsIntf(D.ResolvedType)) and
-         (not IsMethodPtr(D.ResolvedType)) and (CountedArrayFields(D.ResolvedType) = '') then
+         (not IsMethodPtr(D.ResolvedType)) and (not IsRefProc(D.ResolvedType)) and
+         (CountedArrayFields(D.ResolvedType) = '') then
         OwnedType(D.ResolvedType, 'local');
       for J := 0 to D.Names.Count - 1 do
         AddVar(D.Names.Strings[J], -1, D.ResolvedType, False);
     end;
     { the managed slots, in the order the runtime releases them when an
       exception unwinds the frame: locals, parameters, Result }
+    if (FDecl.EnvCaptured <> nil) and (not FDecl.IsAnonThunk) then
+    begin
+      { the environment, ahead of the locals as upstream has it }
+      FEnvSlot := 'l.__envp';
+      B.AddManagedSlot(FEnvSlot, akClass);
+    end;
     for I := Params to FVars.Count - 1 do
     begin
       V := TLocal(FVars.Items[I]);
@@ -212,6 +225,15 @@ begin
     end;
 
     StartBlock('entry');
+    if FDecl.IsAnonThunk and (FDecl.EnvCaptured <> nil) then
+    begin
+      { a closure written in a method: Self is what the environment holds }
+      V := FindVar('__env');
+      if (V = nil) or V.ByRef or (V.Slot <> '') then
+        Unsupported('closure without its environment');
+      FSelfReg := B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(V.Reg, mtPtr),
+        B.Imm(TRecordTypeDesc(FDecl.EnvType).FindField('Self').Offset, mtPtr)), mtPtr));
+    end;
     for I := 0 to Params - 1 do
     begin
       V := TLocal(FVars.Items[I]);
@@ -335,6 +357,19 @@ begin
         V.Reg := SretReg;
         Continue;
       end;
+      if IsRefProc(V.Desc) then
+      begin
+        { the two words of a closure: nil when the routine starts; the
+          frame owns the reference to the environment in the second }
+        V.Fields := MirArcKindName(akClass) + ' 8';
+        B.AddRecordSlot('k.' + FVarNames.Strings[I], 16, V.Fields);
+        V.Reg := B.SlotAddr('k.' + FVarNames.Strings[I]);
+        V.ByRef := True;
+        B.Store(mtPtr, B.Imm(0, mtPtr), B.R(V.Reg, mtPtr));
+        B.Store(mtPtr, B.Imm(0, mtPtr),
+          B.R(B.Binary(moAdd, mtPtr, B.R(V.Reg, mtPtr), B.Imm(8, mtPtr)), mtPtr));
+        Continue;
+      end;
       if IsIntf(V.Desc) then
       begin
         { two words of the frame, nil when the routine starts; the frame
@@ -434,9 +469,26 @@ begin
       B.AddSlot(FSelfSlot, 8, 8);
       B.Store(mtPtr, B.R(FSelfReg, mtPtr), B.R(B.SlotAddr(FSelfSlot), mtPtr));
     end;
+    if FEnvSlot <> '' then
+    begin
+      { the environment: made, kept by the frame, and given Self.  It
+        takes a reference to Self, which its cleanup gives back, when a
+        closure of the routine uses Self; otherwise upstream marks the
+        field as not counted and neither side touches the count. }
+      J := B.Call('_ClassAlloc', mtPtr, [B.Imm(TRecordTypeDesc(FDecl.EnvType).TotalSize(), mtI64),
+        B.R(B.SymAddr(EnvCleanupSymbol(FDecl)), mtPtr)]);
+      B.Store(mtPtr, B.R(J, mtPtr), B.R(B.SlotAddr(FEnvSlot), mtPtr));
+      B.Retain(akClass, B.R(J, mtPtr));
+      B.Store(mtPtr, B.R(FSelfReg, mtPtr), B.R(B.Binary(moAdd, mtPtr, B.R(J, mtPtr),
+        B.Imm(TRecordTypeDesc(FDecl.EnvType).FindField('Self').Offset, mtPtr)), mtPtr));
+      if not TRecordTypeDesc(FDecl.EnvType).FindField('Self').IsUnretained then
+        B.Retain(akClass, B.R(FSelfReg, mtPtr));
+    end;
     LowerStmts(Body.Stmts);
     Jump('exit');
     StartBlock('exit');
+    if FEnvSlot <> '' then
+      B.Release(akClass, SlotValue(FEnvSlot));
     for I := Params to FVars.Count - 1 do
     begin
       V := TLocal(FVars.Items[I]);

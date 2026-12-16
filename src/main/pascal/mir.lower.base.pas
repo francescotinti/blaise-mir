@@ -104,6 +104,9 @@ type
                                     the statement, or its condition, is done }
     FStmtKinds: array of TMirArcKind;
     FSelfReg: Int;                { -1 outside a method }
+    FEnvSlot: string;             { the frame slot that holds the environment
+                                    the routine's closures run with; '' for
+                                    none }
     FSelfSlot: string;            { the frame slot that holds Self, when a
                                     nested routine is handed its address }
     FIntfDestReg: Int;            { the same for the next call that returns
@@ -211,6 +214,9 @@ function IsPlainRecord(AType: TTypeDesc): Boolean;
 function IsMethodPtr(AType: TTypeDesc): Boolean;
 function IsIntf(AType: TTypeDesc): Boolean;
 function IsPlainStaticArray(AType: TTypeDesc): Boolean;
+function IsRefProc(AType: TTypeDesc): Boolean;
+function EnvOnlySelf(ADecl: TMethodDecl): Boolean;
+function EnvCleanupSymbol(ADecl: TMethodDecl): string;
 function CountedArrayFields(AType: TTypeDesc): string;
 function QuietIndex(AExpr: TASTExpr): Boolean;
 function IsManaged(AType: TTypeDesc): Boolean;
@@ -295,6 +301,35 @@ begin
     (ElemTypeOf(AType) <> nil) and (KindOf(ElemTypeOf(AType)) <> vkNone) and
     (not (ElemTypeOf(AType).Kind in [tyClass, tyString, tyDynArray])) and
     not ArcTypeHasManagedContent(AType);
+end;
+
+{ 'reference to function': two words, the routine's address and then the
+  environment it runs with, which the value keeps a reference to. }
+function IsRefProc(AType: TTypeDesc): Boolean;
+begin
+  Result := (AType <> nil) and (AType.Kind = tyProcedural) and
+    TProceduralTypeDesc(AType).IsReference;
+end;
+
+{ Whether what the routine's closures share with it is nothing, or Self
+  alone: no variable of the routine then lives in the environment. }
+function EnvOnlySelf(ADecl: TMethodDecl): Boolean;
+begin
+  if (ADecl.BlockEnvTypes <> nil) and (ADecl.BlockEnvTypes.Count > 0) then
+    Exit(False);
+  if ADecl.EnvCaptured = nil then
+    Exit(True);
+  { a [Weak Self] goes through the runtime's table of weak places }
+  Result := (ADecl.EnvCaptured.Count = 1) and SameText(ADecl.EnvCaptured.Strings[0], 'Self') and
+    (ADecl.EnvType is TRecordTypeDesc) and
+    (TRecordTypeDesc(ADecl.EnvType).FindField('Self') <> nil) and
+    not TRecordTypeDesc(ADecl.EnvType).FindField('Self').IsWeak;
+end;
+
+{ The routine upstream emits to clear the routine's environment. }
+function EnvCleanupSymbol(ADecl: TMethodDecl): string;
+begin
+  Result := '_FieldCleanup_' + CodegenMangle(TRecordTypeDesc(ADecl.EnvType).Name);
 end;
 
 { For a fixed array of objects or strings that is not too long: its elements
@@ -496,6 +531,7 @@ begin
   FFreeFmt := TStringList.Create();
   FFreeExc := TStringList.Create();
   FSelfReg := -1;
+  FEnvSlot := '';
   FRecDestReg := -1;
   FIntfDestReg := -1;
   FLabels := 0;
@@ -593,6 +629,12 @@ begin
     anything deeper or with a closure's environment, stays upstream's. }
   if ((ADecl.EnclosingDecl <> nil) or ADecl.IsAnonThunk or
       ((ADecl.CapturedVars <> nil) and (ADecl.CapturedVars.Count > 0))) and
+     { the body of a closure that shares nothing with the routine it is
+       written in but Self: an ordinary routine whose first parameter is
+       the environment }
+     not ((not AIsCallee) and ADecl.IsAnonThunk and (ADecl.OwnerTypeName = '') and
+          ((ADecl.CapturedVars = nil) or (ADecl.CapturedVars.Count = 0)) and
+          EnvOnlySelf(ADecl)) and
      not (AIsCallee and (ADecl.EnclosingDecl = FDecl) and (FDecl <> nil) and
           (not ADecl.IsAnonThunk) and (ADecl.OwnerTypeName = '') and
           ((ADecl.EnvCaptured = nil) or (ADecl.EnvCaptured.Count = 0))) then
@@ -626,6 +668,14 @@ begin
            TMethodParam(ADecl.Params.Items[J]).IsOpenArray or
            (KindOf(TMethodParam(ADecl.Params.Items[J]).ResolvedType) in [vkFloat, vkF32]) then
           Unsupported('interface parameter ' + P.ParamName + ' after one that is not one word');
+      Continue;
+    end;
+    if IsRefProc(P.ResolvedType) then
+    begin
+      { the address of the two words of a closure: passed, by a call that
+        writes the closure there (LowerCall); not received }
+      if (not AIsCallee) or P.IsVarParam or P.IsOutParam then
+        Unsupported('parameter ' + P.ParamName + ' that is a closure');
       Continue;
     end;
     if P.IsOpenArray then
