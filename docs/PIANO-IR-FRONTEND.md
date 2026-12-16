@@ -581,3 +581,22 @@ Due differenze incontrate e spiegate, nessuna un errore dell'IR:
 **Le 197 che restano:** 52 driver, linker, unità, 35 altro, 30 front-end, 30 backend/assembler x86-64, 22 arm64, 19 libreria, 9 Mach-O. Sono percorsi rari del compilatore; un errore lì resterebbe invisibile.
 
 **Come leggere il 93%.** Conta l'ingresso nella routine, non i suoi rami. Per le routine di libreria "eseguita" vuol dire eseguita in un altro programma (la suite della libreria o `libtour`), con lo stesso corpo generato dall'IR, non dentro il compilatore, dove sono codice collegato ma mai chiamato.
+
+## 26. Tappa 5, secondo passo: selezione delle istruzioni (16 dicembre 2026)
+
+Quattro cose nell'emettitore x86-64, nessuna nell'IR:
+
+- **operandi diretti:** il secondo operando di un'operazione o di un confronto resta dov'è quando è una costante di 32 bit o un valore in un registro macchina (`addq $3, %rax`, `cmpq %r12, %rax`, `shrq $3, %rax`, `imulq $31, %rax, %rax`);
+- **rax ricordato:** l'emettitore sa quale registro dell'IR `rax` contiene e non lo ricarica; ogni istruzione fuori da un elenco esplicito, e ogni inizio di blocco, azzera il ricordo;
+- **confronto e salto fusi:** un confronto letto solo dal salto che lo segue decide con i flag, senza costruire il valore booleano;
+- **niente salto al blocco successivo.**
+
+| Misura | upstream | IR prima | IR ora |
+|---|---|---|---|
+| Auto-compilazione, CPU, minimo di 3 (cache dell'RTL a freddo) | 24,74 s | 25,66 s | 23,05 s |
+| Banco aritmetico | 0,58 s | 0,78 s | 0,62 s |
+| Binario del compilatore | 6,97 MB | 9,21 MB | 7,66 MB |
+
+I tempi di auto-compilazione di questa tabella non sono confrontabili con quelli della sezione 23: qui la cache dell'RTL è cancellata prima di ogni misura.
+
+Verifiche: `unit.sh` 77 test; `check.sh --self` (ricostruzione identica, conteggi dell'heap uguali, frame); `suite.sh` (1210 e 6369 test, stesso resoconto); `workloads.sh` (33 esecuzioni identiche).

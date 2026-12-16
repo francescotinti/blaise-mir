@@ -56,6 +56,9 @@ type
     FFrame: Int;
     FSlotOfs: array of Int;       { per slot: offset from rbp }
     FHomes: TMirHomes;            { owned: the cell of each register }
+    FUses: array of Int;          { how many times each register is read }
+    FNext: string;                { the block emitted after this one, '' for none }
+    FInRax: Int;                  { the register whose value rax holds, or -1 }
     FMarkers: Int;
   public
     FDebugLines: TStringList;     { not owned; nil when no one asked }
@@ -66,6 +69,10 @@ type
     function LabelOf(const ABlock: string): string;
     procedure CheckType(ATyp: TMirType);
     procedure LoadTo(AOperand: TMirOperand; const AReg: string);
+    function Direct(AOperand: TMirOperand): string;
+    procedure Jump(const ATarget: string);
+    procedure Compare(AInstr: TMirInstr);
+    procedure EmitBranchOn(ACompare, ABranch: TMirInstr);
     procedure ZeroExtend(ATyp: TMirType);
     procedure StoreDest(AInstr: TMirInstr);
     procedure EmitConvert(AInstr: TMirInstr);
@@ -152,15 +159,50 @@ begin
     Unsupported('values of type ' + MirTypeName(ATyp));
 end;
 
+{ rax is every instruction's working register.  FInRax names the register
+  whose value it holds, when it holds one: what was just computed is most
+  often what the next instruction reads, and is then not loaded again.
+  Whatever changes rax says so: StoreDest (rax is the result), a load into
+  rax (rax is that register), or FInRax := -1. }
 procedure TEmitter.LoadTo(AOperand: TMirOperand; const AReg: string);
 begin
   CheckType(AOperand.Typ);
+  if AReg = '%rax' then
+  begin
+    if AOperand.IsReg and (FInRax = AOperand.Reg) then
+      Exit;
+    FInRax := -1;
+    if AOperand.IsReg then
+      FInRax := AOperand.Reg;
+  end;
   if AOperand.IsReg then
     Ins('movq ' + Home(AOperand.Reg) + ', ' + AReg)
   else if (AOperand.Value >= -2147483648) and (AOperand.Value <= 2147483647) then
     Ins('movq $' + IntToStr(AOperand.Value) + ', ' + AReg)
   else
     Ins('movabsq $' + IntToStr(AOperand.Value) + ', ' + AReg);
+end;
+
+{ The operand as an instruction can take it without a register of its own:
+  a constant of 32 bits or a value that lives in a machine register.  '' for
+  one that has to be loaded. }
+function TEmitter.Direct(AOperand: TMirOperand): string;
+begin
+  Result := '';
+  if AOperand.IsReg then
+  begin
+    if (FHomes.Cell[AOperand.Reg] >= 0) and (FHomes.Machine[FHomes.Cell[AOperand.Reg]] >= 0) then
+      Result := Home(AOperand.Reg);
+  end
+  else if (AOperand.Value >= -2147483648) and (AOperand.Value <= 2147483647) then
+    Result := '$' + IntToStr(AOperand.Value);
+end;
+
+{ A jump, unless the target is the block that comes next. }
+procedure TEmitter.Jump(const ATarget: string);
+begin
+  if ATarget <> FNext then
+    Ins('jmp ' + LabelOf(ATarget));
 end;
 
 { Clears the bits of rax above a value of type ATyp. }
@@ -180,6 +222,7 @@ begin
     ZeroExtend(AInstr.Typ);
     Ins('movq %rax, ' + Home(AInstr.Dest));
   end;
+  FInRax := AInstr.Dest;
 end;
 
 procedure TEmitter.EmitConvert(AInstr: TMirInstr);
@@ -190,6 +233,8 @@ begin
   CheckType(From);
   CheckType(AInstr.Typ);
   LoadTo(AInstr.Arg(0), '%rax');
+  if AInstr.Op in [moSExt, moZExt] then
+    FInRax := -1;
   case AInstr.Op of
     moSExt:
       case From of
@@ -208,17 +253,48 @@ begin
 end;
 
 procedure TEmitter.EmitBinary(AInstr: TMirInstr);
+var
+  Src: string;
 begin
   CheckType(AInstr.Typ);
   LoadTo(AInstr.Arg(0), '%rax');
-  LoadTo(AInstr.Arg(1), '%rcx');
+  FInRax := -1;
+  Src := '';
+  if AInstr.Op in [moAdd, moSub, moMul, moAnd, moOr, moXor] then
+  begin
+    { the second operand where it is, when the instruction can take it there }
+    Src := Direct(AInstr.Arg(1));
+    if (AInstr.Op = moMul) and (not AInstr.Arg(1).IsReg) and (Src <> '') then
+    begin
+      Ins('imulq ' + Src + ', %rax, %rax');
+      StoreDest(AInstr);
+      Exit;
+    end;
+  end
+  else if (AInstr.Op in [moShl, moLShr, moAShr]) and (AInstr.Typ = mtI64) and
+          (not AInstr.Arg(1).IsReg) and (AInstr.Arg(1).Value >= 0) and (AInstr.Arg(1).Value <= 63) then
+  begin
+    case AInstr.Op of
+      moShl:  Ins('shlq $' + IntToStr(AInstr.Arg(1).Value) + ', %rax');
+      moLShr: Ins('shrq $' + IntToStr(AInstr.Arg(1).Value) + ', %rax');
+    else
+      Ins('sarq $' + IntToStr(AInstr.Arg(1).Value) + ', %rax');
+    end;
+    StoreDest(AInstr);
+    Exit;
+  end;
+  if Src = '' then
+  begin
+    LoadTo(AInstr.Arg(1), '%rcx');
+    Src := '%rcx';
+  end;
   case AInstr.Op of
-    moAdd: Ins('addq %rcx, %rax');
-    moSub: Ins('subq %rcx, %rax');
-    moMul: Ins('imulq %rcx, %rax');
-    moAnd: Ins('andq %rcx, %rax');
-    moOr:  Ins('orq %rcx, %rax');
-    moXor: Ins('xorq %rcx, %rax');
+    moAdd: Ins('addq ' + Src + ', %rax');
+    moSub: Ins('subq ' + Src + ', %rax');
+    moMul: Ins('imulq ' + Src + ', %rax');
+    moAnd: Ins('andq ' + Src + ', %rax');
+    moOr:  Ins('orq ' + Src + ', %rax');
+    moXor: Ins('xorq ' + Src + ', %rax');
   else
     if AInstr.Typ <> mtI64 then
       Unsupported(MirOpName(AInstr.Op) + ' of ' + MirTypeName(AInstr.Typ));
@@ -247,11 +323,56 @@ begin
   StoreDest(AInstr);
 end;
 
-procedure TEmitter.EmitCompare(AInstr: TMirInstr);
+function CondCode(ACond: TMirCond): string;
+begin
+  case ACond of
+    mcEq:  Result := 'e';
+    mcNe:  Result := 'ne';
+    mcSLt: Result := 'l';
+    mcSLe: Result := 'le';
+    mcSGt: Result := 'g';
+    mcSGe: Result := 'ge';
+    mcULt: Result := 'b';
+    mcULe: Result := 'be';
+    mcUGt: Result := 'a';
+  else
+    Result := 'ae';
+  end;
+end;
+
+function Opposite(ACond: TMirCond): TMirCond;
+begin
+  case ACond of
+    mcEq:  Result := mcNe;
+    mcNe:  Result := mcEq;
+    mcSLt: Result := mcSGe;
+    mcSLe: Result := mcSGt;
+    mcSGt: Result := mcSLe;
+    mcSGe: Result := mcSLt;
+    mcULt: Result := mcUGe;
+    mcULe: Result := mcUGt;
+    mcUGt: Result := mcULe;
+  else
+    Result := mcULt;
+  end;
+end;
+
+{ Sets the flags for the comparison. }
+procedure TEmitter.Compare(AInstr: TMirInstr);
 var
-  CC: string;
+  Src: string;
 begin
   LoadTo(AInstr.Arg(0), '%rax');
+  if AInstr.Arg(0).Typ in [mtI64, mtPtr] then
+  begin
+    Src := Direct(AInstr.Arg(1));
+    if Src <> '' then
+    begin
+      Ins('cmpq ' + Src + ', %rax');
+      Exit;
+    end;
+  end;
+  FInRax := -1;
   LoadTo(AInstr.Arg(1), '%rcx');
   { A narrow value is zero-extended in its home, which already orders it
     as unsigned; a signed comparison of 8 or 16 bits extends the sign first.
@@ -278,21 +399,28 @@ begin
   else
     Ins('cmpq %rcx, %rax');
   end;
-  case AInstr.Cond of
-    mcEq:  CC := 'e';
-    mcNe:  CC := 'ne';
-    mcSLt: CC := 'l';
-    mcSLe: CC := 'le';
-    mcSGt: CC := 'g';
-    mcSGe: CC := 'ge';
-    mcULt: CC := 'b';
-    mcULe: CC := 'be';
-    mcUGt: CC := 'a';
-  else
-    CC := 'ae';
-  end;
-  Ins('set' + CC + ' %al');
+end;
+
+procedure TEmitter.EmitCompare(AInstr: TMirInstr);
+begin
+  Compare(AInstr);
+  FInRax := -1;
+  Ins('set' + CondCode(AInstr.Cond) + ' %al');
   StoreDest(AInstr);
+end;
+
+{ A comparison read only by the branch that follows it: the flags decide,
+  and no truth value is made. }
+procedure TEmitter.EmitBranchOn(ACompare, ABranch: TMirInstr);
+begin
+  Compare(ACompare);
+  if ABranch.Target = FNext then
+    Ins('j' + CondCode(Opposite(ACompare.Cond)) + ' ' + LabelOf(ABranch.ElseTarget))
+  else
+  begin
+    Ins('j' + CondCode(ACompare.Cond) + ' ' + LabelOf(ABranch.Target));
+    Jump(ABranch.ElseTarget);
+  end;
 end;
 
 procedure TEmitter.EmitCall(AInstr: TMirInstr);
@@ -302,6 +430,7 @@ begin
   First := 0;
   if AInstr.Op = moCallInd then
     First := 1;     { the callee comes before the arguments }
+  FInRax := -1;
   { the seventh argument onwards goes on the stack, the seventh lowest, in
     a block that keeps the stack aligned to 16 }
   OnStack := 0;
@@ -327,6 +456,7 @@ begin
     Ins('callq ' + AInstr.Sym);
   if OnStack > 0 then
     Ins('addq $' + IntToStr(OnStack) + ', %rsp');
+  FInRax := -1;
   if AInstr.Dest >= 0 then
   begin
     CheckType(AInstr.Typ);
@@ -351,6 +481,7 @@ begin
     Ins('callq ' + Routine + 'AddRef')
   else
     Ins('callq ' + Routine + 'Release');
+  FInRax := -1;
 end;
 
 procedure TEmitter.EmitInstr(AInstr: TMirInstr);
@@ -388,11 +519,13 @@ begin
             if TMirSlot(FFunc.Slots.Items[I]).Name = AInstr.Sym then
               Ins('leaq ' + IntToStr(FSlotOfs[I]) + '(%rbp), %rax');
           Ins('movq %rax, ' + Home(AInstr.Dest));
+          FInRax := AInstr.Dest;
         end;
       moSymAddr:
         begin
           Ins('leaq ' + AInstr.Sym + '(%rip), %rax');
           Ins('movq %rax, ' + Home(AInstr.Dest));
+          FInRax := AInstr.Dest;
         end;
       moLoad:
         begin
@@ -406,6 +539,7 @@ begin
             Ins('movq (%rax), %rax');
           end;
           Ins('movq %rax, ' + Home(AInstr.Dest));
+          FInRax := AInstr.Dest;
         end;
       moStore:
         begin
@@ -421,13 +555,18 @@ begin
           end;
         end;
       moBr:
-        Ins('jmp ' + LabelOf(AInstr.Target));
+        Jump(AInstr.Target);
       moCondBr:
         begin
           LoadTo(AInstr.Arg(0), '%rax');
           Ins('testq %rax, %rax');
-          Ins('jne ' + LabelOf(AInstr.Target));
-          Ins('jmp ' + LabelOf(AInstr.ElseTarget));
+          if AInstr.Target = FNext then
+            Ins('je ' + LabelOf(AInstr.ElseTarget))
+          else
+          begin
+            Ins('jne ' + LabelOf(AInstr.Target));
+            Jump(AInstr.ElseTarget);
+          end;
         end;
       moTry:
         begin
@@ -445,7 +584,7 @@ begin
           Ins('callq _blaise_setjmp');
           Ins('testl %eax, %eax');
           Ins('jnz ' + LabelOf(AInstr.ElseTarget));
-          Ins('jmp ' + LabelOf(AInstr.Target));
+          Jump(AInstr.Target);
         end;
       moRet:
         begin
@@ -464,17 +603,39 @@ begin
     else
       Unsupported(MirOpName(AInstr.Op));
     end;
+  { only these leave in rax a value FInRax describes }
+  if not (MirIsIntBinary(AInstr.Op) or
+          (AInstr.Op in [moCopy, moSExt, moZExt, moTrunc, moBitcast, moICmp, moLine,
+                         moSlotAddr, moSymAddr, moLoad, moStore, moCondBr])) then
+    FInRax := -1;
 end;
 
 procedure TEmitter.Run;
 var
-  I, J, Ofs: Int;
+  I, J, K, Ofs: Int;
   Managed: Boolean;
   S: TMirSlot;
   P: TMirParam;
   Blk: TMirBlock;
+  Ins1, Ins2: TMirInstr;
 begin
   FHomes := TMirHomes.Create(FFunc);
+  FInRax := -1;
+  FNext := '';
+  SetLength(FUses, FFunc.RegCount);
+  for I := 0 to FFunc.RegCount - 1 do
+    FUses[I] := 0;
+  for I := 0 to FFunc.Blocks.Count - 1 do
+  begin
+    Blk := FFunc.Block(I);
+    for J := 0 to Blk.Instrs.Count - 1 do
+    begin
+      Ins1 := Blk.Instr(J);
+      for K := 0 to Ins1.Args.Count - 1 do
+        if Ins1.Arg(K).IsReg then
+          FUses[Ins1.Arg(K).Reg] := FUses[Ins1.Arg(K).Reg] + 1;
+    end;
+  end;
   Ofs := 8 * (FHomes.MachineUsed + FHomes.FrameCount);
   SetLength(FSlotOfs, FFunc.Slots.Count);
   for I := 0 to FFunc.Slots.Count - 1 do
@@ -547,8 +708,28 @@ begin
   begin
     Blk := FFunc.Block(I);
     FOut.Add(LabelOf(Blk.Name) + ':');
-    for J := 0 to Blk.Instrs.Count - 1 do
-      EmitInstr(Blk.Instr(J));
+    FInRax := -1;
+    FNext := '';
+    if I + 1 < FFunc.Blocks.Count then
+      FNext := FFunc.Block(I + 1).Name;
+    J := 0;
+    while J < Blk.Instrs.Count do
+    begin
+      Ins1 := Blk.Instr(J);
+      if (Ins1.Op = moICmp) and (J + 1 < Blk.Instrs.Count) and (Ins1.Dest >= 0) and
+         (FUses[Ins1.Dest] = 1) then
+      begin
+        Ins2 := Blk.Instr(J + 1);
+        if (Ins2.Op = moCondBr) and Ins2.Arg(0).IsReg and (Ins2.Arg(0).Reg = Ins1.Dest) then
+        begin
+          EmitBranchOn(Ins1, Ins2);
+          J := J + 2;
+          Continue;
+        end;
+      end;
+      EmitInstr(Ins1);
+      J := J + 1;
+    end;
   end;
 end;
 
