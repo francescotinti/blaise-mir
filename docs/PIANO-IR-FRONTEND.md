@@ -813,3 +813,30 @@ Programmi di prova: `weakrec.pas`, `quietindex.pas`, `threadvars.pas` (con due t
 **Restano 61 routine**: virgola mobile (16), interfacce (8), array aperti (5), closure (3), e casi singoli.
 
 Verifiche: `unit.sh` 85 test; `check.sh --self` (43 programmi, auto-ricompilazione identica, stessi blocchi allocati e liberati); `suite.sh` (1210 e 6369 test, stesso resoconto); `workloads.sh` (33 esecuzioni identiche).
+
+## 37. Virgola mobile a 64 bit: da 3133 a 3141 routine (16 dicembre 2026)
+
+**Scelta di progetto.** Un `Float64` vive dove vivrebbe un intero, come sequenza di bit: in un registro generale o in una cella del frame. Passa da `%xmm0`/`%xmm1` solo per la durata di un'operazione, e dai registri `%xmm` della convenzione quando è argomento o risultato. Così l'analisi di vita, l'assegnazione dei registri e le copie restano quelle degli interi, senza una seconda classe di registri. Costa un `movq` in più per operando; il compilatore usa i float pochissimo, quindi qui conta la copertura, non la velocità.
+
+**IR.** Due istruzioni nuove: `fconst f64 <testo>` (il numero come lo legge l'assemblatore: upstream passa il testo del letterale a `.double`, e lo stesso testo dà gli stessi bit) e `fpround` (arrotondamento al più vicino con i pari, `cvtsd2si`; `fptosi` tronca). `fadd`/`fsub`/`fmul`/`fdiv`, `fcmp`, `sitofp` c'erano già nell'IR ma l'emettitore non le conosceva.
+
+**Uguale a upstream, verificato leggendone il codice:**
+
+- confronti secondo IEEE 754: con un NaN tutto è falso tranne `<>`; `<` e `<=` sono chiesti come `>` e `>=` a lati scambiati, `=` richiede anche il flag di parità spento;
+- negazione girando il bit del segno (quindi `-0.0` e il segno di un NaN), non con `0 - x`;
+- un intero dove serve un float è convertito con `cvtsi2sdq`; un letterale intero è il numero `N.0`;
+- `mod` fra float è `_BlaiseFMod`; `Trunc` tronca, `Round` usa il modo di arrotondamento del processore;
+- argomenti: ogni specie conta i suoi registri (interi `%rdi`…, float `%xmm0`…).
+
+**Non coperto, resta a upstream:** `Float32`; float passati sullo stack (più di 8, o con più di 6 interi); `Abs`, `Sqrt` e gli altri built-in matematici; `Format` e `Write` con float; conversione da interi senza segno a 32 e 64 bit.
+
+Programma di prova: `floats.pas` (bit esatti dei risultati, NaN, infinito, `-0.0`, otto float e sei interi nella stessa chiamata, campi, record, array). Test unitari: 88.
+
+| | Routine dall'IR | Su 3194 |
+|---|---|---|
+| Dopo la sezione 36 | 3133 | 98,1% |
+| Dopo questa sezione | 3141 | 98,3% |
+
+**Un test instabile corretto.** `builtins3.pas` leggeva l'uscita di un processo figlio mentre girava: i pezzi letti, e quindi i blocchi allocati, dipendevano dal tempismo (una volta 41 contro 40, nella build di *upstream*). Ora aspetta la fine del figlio e poi legge: 40 esecuzioni su 40 uguali.
+
+Verifiche: `unit.sh` 88 test; `check.sh --self` (44 programmi, auto-ricompilazione identica); `suite.sh` (1210 e 6369 test, stesso resoconto: la libreria standard esercita i float nella formattazione e nella matematica); `workloads.sh` (33 esecuzioni identiche).

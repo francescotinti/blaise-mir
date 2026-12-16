@@ -48,8 +48,11 @@ begin
   P.Parameters.Add(AWhat);
   P.Parameters.Add('x' + AWhat);
   P.Execute();
-  Result := P.ReadOutput();
+  { the child is let finish first, so that all it wrote is read at once:
+    read while it runs, the output comes in as many pieces as the timing
+    gives, and the number of blocks allocated varies with it }
   P.WaitOnExit();
+  Result := P.ReadOutput();
   Result := Trim(Result) + ' ' + IntToStr(P.ExitCode);
   if P.Running then
     Result := Result + ' running';

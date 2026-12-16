@@ -56,6 +56,8 @@ type
     procedure TestEmitterFramesEveryRegister;
     procedure TestEmitterReturnsEarlyWithoutAFrame;
     procedure TestThreadVariableIsReachedThroughTheThreadBlock;
+    procedure TestFloatsTravelInTheFloatRegisters;
+    procedure TestFloatComparisonIsFalseForANaN;
   end;
 
 implementation
@@ -505,9 +507,10 @@ end;
 
 procedure TMirLowerTests.TestFloatParameterIsRefused;
 begin
-  AssertEquals('parameter X of type Float64', Refusal('''
+  { a 64-bit float is covered; the 32-bit one is not }
+  AssertEquals('parameter X of type Float32', Refusal('''
     program P;
-    function Half(X: Float64): Int;
+    function Half(X: Float32): Int;
     begin
       Result := 0;
     end;
@@ -1226,6 +1229,101 @@ begin
   EmitX86_64(F, 4, L);
   AssertContains('movq %fs:0, %rax', L.Text);
   AssertContains('leaq GDepth@tpoff(%rax), %rax', L.Text);
+  L.Free();
+  F.Free();
+end;
+
+procedure TMirLowerTests.TestFloatsTravelInTheFloatRegisters;
+var
+  A: TAnalysed;
+  F: TMirFunction;
+  L: TStringList;
+  T: string;
+begin
+  A := TAnalysed.Create('''
+    program P;
+    function Scale(N: Int64; A: Float64; K: Float64): Float64;
+    begin
+      Result := A * K + N;
+    end;
+    function Twice(V: Float64): Float64;
+    begin
+      Result := Scale(3, V, 2.0);
+    end;
+    begin
+    end.
+    ''');
+  F := LowerRoutine(A.Routine('Scale'));
+  T := MirFunctionText(F);
+  AssertContains('func @Scale(%0: i64, %1: f64, %2: f64): f64', T);
+  AssertContains('fmul f64 %1, %2', T);
+  AssertContains('sitofp i64 %0 to f64', T);
+  L := TStringList.Create();
+  EmitX86_64(F, 4, L);
+  T := L.Text;
+  { each kind counts its own registers: the integer is the first of its
+    kind, the floats the first and second of theirs }
+  AssertContains('%xmm0, ', T);
+  AssertContains('%xmm1, ', T);
+  AssertContains('mulsd %xmm0, %xmm1', T);
+  AssertContains('cvtsi2sdq %rax, %xmm0', T);
+  { the result goes back in the float register }
+  AssertContains('movq %rax, %xmm0', T);
+  L.Free();
+  F.Free();
+  F := LowerRoutine(A.Routine('Twice'));
+  T := MirFunctionText(F);
+  AssertContains('fconst f64 2.0', T);
+  AssertContains('call f64 @Scale(i64 3, f64 %0, f64 ', T);
+  L := TStringList.Create();
+  EmitX86_64(F, 5, L);
+  T := L.Text;
+  AssertContains('.double 2.0', T);
+  AssertContains('movq $3, %rdi', T);
+  AssertContains('callq Scale', T);
+  AssertContains('movq %xmm0, %rax', T);
+  L.Free();
+  F.Free();
+end;
+
+procedure TMirLowerTests.TestFloatComparisonIsFalseForANaN;
+var
+  A: TAnalysed;
+  F: TMirFunction;
+  L: TStringList;
+  T: string;
+begin
+  A := TAnalysed.Create('''
+    program P;
+    function Same(A, B: Float64): Boolean;
+    begin
+      Result := A = B;
+    end;
+    function Below(A, B: Float64): Boolean;
+    begin
+      Result := A < B;
+    end;
+    begin
+    end.
+    ''');
+  F := LowerRoutine(A.Routine('Same'));
+  AssertContains('fcmp eq f64 %0, %1', MirFunctionText(F));
+  L := TStringList.Create();
+  EmitX86_64(F, 4, L);
+  T := L.Text;
+  { equal and ordered: an unordered comparison sets the parity flag }
+  AssertContains('ucomisd %xmm0, %xmm1', T);
+  AssertContains('sete %al', T);
+  AssertContains('setnp %cl', T);
+  L.Free();
+  F.Free();
+  F := LowerRoutine(A.Routine('Below'));
+  L := TStringList.Create();
+  EmitX86_64(F, 5, L);
+  T := L.Text;
+  { asked as B above A, so that the unordered case reads false }
+  AssertContains('ucomisd %xmm1, %xmm0', T);
+  AssertContains('seta %al', T);
   L.Free();
   F.Free();
 end;

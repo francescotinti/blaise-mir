@@ -305,7 +305,12 @@ begin
       on E: EMirUnsupported do
         Why := E.Message;
       on E: EMirEmitUnsupported do
+      begin
         Why := 'emitter: ' + E.Message;
+        { what the emitter was given, for whoever asked to see the IR }
+        if EmitMir then
+          WriteLn(MirFunctionText(Fn));
+      end;
       on E: ESpliceError do
         Why := E.Message;
     end;

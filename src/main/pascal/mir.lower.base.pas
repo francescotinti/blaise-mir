@@ -41,7 +41,7 @@ type
     function ThreadLabel(const AName: string): string; virtual;
   end;
 
-  TValKind = (vkNone, vkInt, vkBool, vkPtr);
+  TValKind = (vkNone, vkInt, vkBool, vkPtr, vkFloat);
 
   { A try statement being lowered: the finally block a jump out of it has to
     run, nil for a try/except. }
@@ -176,6 +176,8 @@ type
     function FieldPlace(AExpr: TASTExpr; const AWhat: string; out AField: TFieldInfo; AIndexed: Boolean = False): TMirOperand; virtual; abstract;
     function StringOperand(AExpr: TASTExpr): TMirOperand; virtual; abstract;
     function LowerInt(AExpr: TASTExpr; const AWhat: string): TMirOperand; virtual; abstract;
+    function LowerFloat(AExpr: TASTExpr; const AWhat: string): TMirOperand; virtual; abstract;
+    function LowerValueOf(AExpr: TASTExpr; ADest: TTypeDesc): TMirOperand; virtual; abstract;
     function ArrayStorage(AExpr: TASTExpr; out AArr: TTypeDesc): TMirOperand; virtual; abstract;
   public
     FEnv: TMirEnv;                { not owned; may be nil }
@@ -227,6 +229,9 @@ begin
       Result := vkInt;
     tyBoolean:
       Result := vkBool;
+    tyDouble:
+      { a 64-bit float.  The 32-bit one is not covered. }
+      Result := vkFloat;
     tyPointer, tyPChar, tyNil, tyClass, tyString, tyDynArray:
       Result := vkPtr;
     tyProcedural:
@@ -361,6 +366,8 @@ function StorageType(AType: TTypeDesc): TMirType;
 begin
   if KindOf(AType) = vkPtr then
     Exit(mtPtr);
+  if KindOf(AType) = vkFloat then
+    Exit(mtF64);
   case ByteSizeOf(AType) of
     1: Result := mtI8;
     2: Result := mtI16;
@@ -476,6 +483,7 @@ begin
     vkInt:  Result := mtI64;
     vkBool: Result := mtI8;
     vkPtr:  Result := mtPtr;
+    vkFloat: Result := mtF64;
   else
     if AType = nil then
       Unsupported(AWhat + ' with no resolved type')

@@ -52,6 +52,9 @@ type
     function SymAddr(const ASym: string): Int;
     { The address, in the running thread, of the thread variable ASym. }
     function TlsAddr(const ASym: string): Int;
+    { The 64-bit float the assembler reads in AText, as upstream hands its
+      literals to it: the same text gives the same bits. }
+    function FConst(const AText: string): Int;
     { Returns -1 for a void call. }
     function Call(const ASym: string; ATyp: TMirType;
       const AArgs: array of TMirOperand): Int;
@@ -262,6 +265,15 @@ var
 begin
   I := Emit(moTlsAddr, mtPtr, True);
   I.Sym := ASym;
+  Result := I.Dest;
+end;
+
+function TMirBuilder.FConst(const AText: string): Int;
+var
+  I: TMirInstr;
+begin
+  I := Emit(moFConst, mtF64, True);
+  I.Sym := AText;
   Result := I.Dest;
 end;
 

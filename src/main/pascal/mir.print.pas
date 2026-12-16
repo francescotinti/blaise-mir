@@ -74,6 +74,8 @@ begin
         Result := Head + ' $' + AInstr.Sym;
       moSymAddr, moTlsAddr:
         Result := Head + ' @' + AInstr.Sym;
+      moFConst:
+        Result := Head + ' ' + T + ' ' + AInstr.Sym;
       moCall:
         Result := Head + ' ' + T + ' @' + AInstr.Sym + '(' + TypedArgs(AInstr, 0) + ')';
       moCallInd:

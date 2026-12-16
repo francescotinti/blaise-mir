@@ -375,6 +375,11 @@ begin
           I.Typ := mtPtr;
           I.Sym := ParseName('@');
         end;
+      moFConst:
+        begin
+          I.Typ := ParseType();
+          I.Sym := Next();
+        end;
       moCall:
         begin
           I.Typ := ParseType();

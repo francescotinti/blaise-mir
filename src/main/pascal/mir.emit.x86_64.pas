@@ -62,6 +62,7 @@ type
     FPendReg: Int;                { a transient register not computed yet, or -1 }
     FPend: string;                { the address expression that is its value }
     FMarkers: Int;
+    FFloatConsts: Int;        { the float constants emitted so far }
   public
     FDebugLines: TStringList;     { not owned; nil when no one asked }
   private
@@ -86,6 +87,12 @@ type
     procedure EmitConvert(AInstr: TMirInstr);
     procedure EmitBinary(AInstr: TMirInstr);
     procedure EmitCompare(AInstr: TMirInstr);
+    procedure ToXmm(AOperand: TMirOperand; const AXmm: string);
+    procedure EmitFloatBinary(AInstr: TMirInstr);
+    procedure EmitFloatCompare(AInstr: TMirInstr);
+    procedure EmitFloatConvert(AInstr: TMirInstr);
+    procedure EmitFloatCall(AInstr: TMirInstr; AFirst: Int);
+    function TakesOrGivesFloats: Boolean;
     procedure EmitCall(AInstr: TMirInstr);
     procedure EmitArc(AInstr: TMirInstr);
     procedure EmitInstr(AInstr: TMirInstr);
@@ -163,9 +170,13 @@ begin
   Result := '.Lmir' + IntToStr(FId) + '_' + ABlock;
 end;
 
+{ A 64-bit float lives where an integer would, as its bits: a general
+  register or a place in the frame.  It visits %xmm0 and %xmm1 for the time
+  of an operation, and the %xmm registers the convention names when it is
+  an argument or a result. }
 procedure TEmitter.CheckType(ATyp: TMirType);
 begin
-  if (not MirIsInt(ATyp)) and (ATyp <> mtPtr) then
+  if (not MirIsInt(ATyp)) and (ATyp <> mtPtr) and (ATyp <> mtF64) then
     Unsupported('values of type ' + MirTypeName(ATyp));
 end;
 
@@ -191,7 +202,7 @@ begin
     if AOperand.IsReg and (FInRax = AOperand.Reg) then
       Exit;
     if AOperand.IsReg and FHomes.Transient[AOperand.Reg] then
-      Unsupported('a transient register that is no longer at hand');
+      Unsupported('a transient register that is no longer at hand: %' + IntToStr(AOperand.Reg) + ' wanted in ' + AReg);
     FInRax := -1;
     if AOperand.IsReg then
       FInRax := AOperand.Reg;
@@ -202,7 +213,7 @@ begin
     Exit;
   end
   else if AOperand.IsReg and FHomes.Transient[AOperand.Reg] then
-    Unsupported('a transient register that is no longer at hand');
+    Unsupported('a transient register that is no longer at hand: %' + IntToStr(AOperand.Reg) + ' wanted in ' + AReg);
   if AOperand.IsReg then
     Ins('movq ' + Home(AOperand.Reg) + ', ' + AReg)
   else if (AOperand.Value >= -2147483648) and (AOperand.Value <= 2147483647) then
@@ -565,6 +576,100 @@ begin
   end;
 end;
 
+procedure TEmitter.ToXmm(AOperand: TMirOperand; const AXmm: string);
+begin
+  LoadTo(AOperand, '%rax');
+  Ins('movq %rax, ' + AXmm);
+end;
+
+{ Left in %xmm1 and right in %xmm0, as upstream has them. }
+procedure TEmitter.EmitFloatBinary(AInstr: TMirInstr);
+begin
+  if AInstr.Typ <> mtF64 then
+    Unsupported('arithmetic on ' + MirTypeName(AInstr.Typ));
+  ToXmm(AInstr.Arg(0), '%xmm1');
+  ToXmm(AInstr.Arg(1), '%xmm0');
+  case AInstr.Op of
+    moFAdd: Ins('addsd %xmm0, %xmm1');
+    moFSub: Ins('subsd %xmm0, %xmm1');
+    moFMul: Ins('mulsd %xmm0, %xmm1');
+  else
+    Ins('divsd %xmm0, %xmm1');
+  end;
+  Ins('movapd %xmm1, %xmm0');
+  Ins('movq %xmm0, %rax');
+  FInRax := -1;
+  StoreDest(AInstr);
+end;
+
+{ As IEEE 754 and upstream have it: with a NaN on either side every
+  comparison is false, except <> which is true.  Below and at-most are asked
+  as above and at-least with the sides exchanged, so that the unordered
+  case, which sets the carry, reads false. }
+procedure TEmitter.EmitFloatCompare(AInstr: TMirInstr);
+begin
+  if AInstr.Arg(0).Typ <> mtF64 then
+    Unsupported('comparison of ' + MirTypeName(AInstr.Arg(0).Typ));
+  ToXmm(AInstr.Arg(0), '%xmm1');
+  ToXmm(AInstr.Arg(1), '%xmm0');
+  FInRax := -1;
+  if AInstr.Cond in [mcSLt, mcSLe] then
+    Ins('ucomisd %xmm1, %xmm0')
+  else
+    Ins('ucomisd %xmm0, %xmm1');
+  case AInstr.Cond of
+    mcEq:
+      begin
+        Ins('sete %al');
+        Ins('setnp %cl');
+        Ins('andl %ecx, %eax');
+      end;
+    mcNe:
+      begin
+        Ins('setne %al');
+        Ins('setp %cl');
+        Ins('orl %ecx, %eax');
+      end;
+    mcSLt, mcSGt: Ins('seta %al');
+    mcSLe, mcSGe: Ins('setae %al');
+  else
+    Unsupported('float comparison ' + MirCondName(AInstr.Cond));
+  end;
+  StoreDest(AInstr);
+end;
+
+procedure TEmitter.EmitFloatConvert(AInstr: TMirInstr);
+begin
+  case AInstr.Op of
+    moSIToFP:
+      begin
+        if (AInstr.Arg(0).Typ <> mtI64) or (AInstr.Typ <> mtF64) then
+          Unsupported('conversion of ' + MirTypeName(AInstr.Arg(0).Typ) + ' to ' +
+            MirTypeName(AInstr.Typ));
+        LoadTo(AInstr.Arg(0), '%rax');
+        Ins('cvtsi2sdq %rax, %xmm0');
+        Ins('movq %xmm0, %rax');
+      end;
+    moFPToSI, moFPRound:
+      begin
+        if (AInstr.Arg(0).Typ <> mtF64) or (AInstr.Typ <> mtI64) then
+          Unsupported('conversion of ' + MirTypeName(AInstr.Arg(0).Typ) + ' to ' +
+            MirTypeName(AInstr.Typ));
+        ToXmm(AInstr.Arg(0), '%xmm0');
+        { towards zero, or to the nearest with ties to even: the rounding
+          the processor is in unless a program changed it }
+        if AInstr.Op = moFPToSI then
+          Ins('cvttsd2si %xmm0, %rax')
+        else
+          Ins('cvtsd2si %xmm0, %rax');
+      end;
+  else
+    Unsupported(MirOpName(AInstr.Op));
+  end;
+  FInRax := -1;
+  StoreDest(AInstr);
+end;
+
 procedure TEmitter.EmitCompare(AInstr: TMirInstr);
 begin
   Compare(AInstr);
@@ -587,13 +692,83 @@ begin
   end;
 end;
 
+{ A call with a float among its arguments: each kind counts its own
+  registers, the floats %xmm0 onwards.  Nothing goes on the stack. }
+procedure TEmitter.EmitFloatCall(AInstr: TMirInstr; AFirst: Int);
+var
+  I, Ints, Floats: Int;
+  A: TMirOperand;
+begin
+  Ints := 0;
+  Floats := 0;
+  for I := AFirst to AInstr.Args.Count - 1 do
+    if AInstr.Arg(I).Typ = mtF64 then
+      Inc(Floats)
+    else
+      Inc(Ints);
+  if (Ints > 6) or (Floats > 8) then
+    Unsupported('a call with floats and arguments on the stack');
+  { the floats first: none of them is the value the working register may
+    be holding for an integer argument (MirTakesFirst) }
+  Floats := 0;
+  for I := AFirst to AInstr.Args.Count - 1 do
+  begin
+    A := AInstr.Arg(I);
+    if A.Typ <> mtF64 then
+      Continue;
+    if not A.IsReg then
+      Unsupported('a constant float argument');
+    if FInRax = A.Reg then
+      Ins('movq %rax, %xmm' + IntToStr(Floats))
+    else if FHomes.Transient[A.Reg] then
+      Unsupported('a transient float argument that is no longer at hand')
+    else if IsMemory(Home(A.Reg)) then
+      Ins('movsd ' + Home(A.Reg) + ', %xmm' + IntToStr(Floats))
+    else
+      Ins('movq ' + Home(A.Reg) + ', %xmm' + IntToStr(Floats));
+    Inc(Floats);
+  end;
+  Ints := 0;
+  for I := AFirst to AInstr.Args.Count - 1 do
+    if AInstr.Arg(I).Typ <> mtF64 then
+    begin
+      LoadTo(AInstr.Arg(I), ArgReg(Ints));
+      Inc(Ints);
+    end;
+end;
+
 procedure TEmitter.EmitCall(AInstr: TMirInstr);
 var
   I, First, OnStack: Int;
+  HasFloat: Boolean;
 begin
   First := 0;
   if AInstr.Op = moCallInd then
     First := 1;     { the callee comes before the arguments }
+  HasFloat := False;
+  for I := First to AInstr.Args.Count - 1 do
+    if AInstr.Arg(I).Typ = mtF64 then
+      HasFloat := True;
+  if HasFloat then
+  begin
+    EmitFloatCall(AInstr, First);
+    if AInstr.Op = moCallInd then
+    begin
+      LoadTo(AInstr.Arg(0), '%rax');
+      Ins('callq *%rax');
+    end
+    else
+      Ins('callq ' + AInstr.Sym);
+    FInRax := -1;
+    if AInstr.Dest >= 0 then
+    begin
+      CheckType(AInstr.Typ);
+      if AInstr.Typ = mtF64 then
+        Ins('movq %xmm0, %rax');
+      StoreDest(AInstr);
+    end;
+    Exit;
+  end;
   { the seventh argument onwards goes on the stack, the seventh lowest, in
     a block that keeps the stack aligned to 16 }
   OnStack := 0;
@@ -623,6 +798,8 @@ begin
   if AInstr.Dest >= 0 then
   begin
     CheckType(AInstr.Typ);
+    if AInstr.Typ = mtF64 then
+      Ins('movq %xmm0, %rax');
     StoreDest(AInstr);
   end;
 end;
@@ -653,8 +830,29 @@ var
 begin
   if MirIsIntBinary(AInstr.Op) then
     EmitBinary(AInstr)
+  else if MirIsFloatBinary(AInstr.Op) then
+    EmitFloatBinary(AInstr)
   else
     case AInstr.Op of
+      moFCmp:
+        EmitFloatCompare(AInstr);
+      moSIToFP, moFPToSI, moFPRound:
+        EmitFloatConvert(AInstr);
+      moFConst:
+        begin
+          { the number as the assembler reads it, beside the code as
+            upstream puts its own }
+          Inc(FFloatConsts);
+          Ins('movsd .Lmirf' + IntToStr(FId) + '_' + IntToStr(FFloatConsts) + '(%rip), %xmm0');
+          FOut.Add('.section .rodata');
+          FOut.Add('.balign 8');
+          FOut.Add('.Lmirf' + IntToStr(FId) + '_' + IntToStr(FFloatConsts) + ':');
+          Ins('.double ' + AInstr.Sym);
+          FOut.Add('.text');
+          Ins('movq %xmm0, %rax');
+          FInRax := -1;
+          StoreDest(AInstr);
+        end;
       moCopy:
         if not CopyInPlace(AInstr) then
         begin
@@ -761,7 +959,11 @@ begin
       moRet:
         begin
           if AInstr.Args.Count > 0 then
+          begin
             LoadTo(AInstr.Arg(0), '%rax');
+            if AInstr.Arg(0).Typ = mtF64 then
+              Ins('movq %rax, %xmm0');
+          end;
           for I := 0 to FHomes.MachineUsed - 1 do
             Ins('movq ' + IntToStr(-8 * (I + 1)) + '(%rbp), ' + MachineReg(I));
           Ins('movq %rbp, %rsp');
@@ -776,7 +978,8 @@ begin
       Unsupported(MirOpName(AInstr.Op));
     end;
   { only these leave in rax a value FInRax describes }
-  if not (MirIsIntBinary(AInstr.Op) or
+  if not (MirIsIntBinary(AInstr.Op) or MirIsFloatBinary(AInstr.Op) or
+          (AInstr.Op in [moFCmp, moSIToFP, moFPToSI, moFPRound, moFConst]) or
           (AInstr.Op in [moCopy, moSExt, moZExt, moTrunc, moBitcast, moICmp, moLine,
                          moSlotAddr, moSymAddr, moTlsAddr, moLoad, moStore, moCondBr, moCall, moCallInd,
                          moRetain, moRelease])) then
@@ -792,6 +995,16 @@ end;
   constant, or unknown.  Copies, jumps and line markers are stepped over;
   one comparison of an argument with an argument or a constant, read by the
   branch after it, is the test; anything else ends the attempt. }
+function TEmitter.TakesOrGivesFloats: Boolean;
+var
+  I: Int;
+begin
+  Result := MirIsFloat(FFunc.RetType);
+  for I := 0 to FFunc.Params.Count - 1 do
+    if MirIsFloat(TMirParam(FFunc.Params.Items[I]).Typ) then
+      Result := True;
+end;
+
 procedure TEmitter.EmitFastPath;
 var
   Kind, Kind2: array of Int;     { 0 unknown, 1 an argument, 2 a constant }
@@ -970,7 +1183,7 @@ procedure TEmitter.Run;
 var
   I, J, K, Ofs: Int;
   AK: TMirArcKind;
-  Managed: Boolean;
+  Managed, HasFloat: Boolean;
   S: TMirSlot;
   P: TMirParam;
   Blk: TMirBlock;
@@ -1010,7 +1223,8 @@ begin
 
   { not when lines are marked for a debugger: a breakpoint on a line of the
     short way would not be reached }
-  if MirHomesPromote and (FDebugLines = nil) then
+  { nor with floats, whose arguments are not in the registers it reads }
+  if MirHomesPromote and (FDebugLines = nil) and not TakesOrGivesFloats() then
     EmitFastPath();
   Ins('pushq %rbp');
   Ins('movq %rsp, %rbp');
@@ -1019,6 +1233,44 @@ begin
   { the caller's values of the machine registers this routine uses }
   for I := 0 to FHomes.MachineUsed - 1 do
     Ins('movq ' + MachineReg(I) + ', ' + IntToStr(-8 * (I + 1)) + '(%rbp)');
+  HasFloat := False;
+  for I := 0 to FFunc.Params.Count - 1 do
+    if TMirParam(FFunc.Params.Items[I]).Typ = mtF64 then
+      HasFloat := True;
+  if HasFloat then
+  begin
+    { each kind counts its own registers }
+    J := 0;
+    K := 0;
+    for I := 0 to FFunc.Params.Count - 1 do
+    begin
+      P := TMirParam(FFunc.Params.Items[I]);
+      CheckType(P.Typ);
+      if P.Typ = mtF64 then
+      begin
+        if K >= 8 then
+          Unsupported('a float parameter on the stack');
+        if IsMemory(Home(P.Reg)) then
+          Ins('movsd %xmm' + IntToStr(K) + ', ' + Home(P.Reg))
+        else
+          Ins('movq %xmm' + IntToStr(K) + ', ' + Home(P.Reg));
+        Inc(K);
+        Continue;
+      end;
+      if J >= 6 then
+        Unsupported('a parameter on the stack beside float parameters');
+      if (P.Typ <> mtI64) and (P.Typ <> mtPtr) then
+      begin
+        Ins('movq ' + ArgReg(J) + ', %rax');
+        ZeroExtend(P.Typ);
+        Ins('movq %rax, ' + Home(P.Reg));
+      end
+      else
+        Ins('movq ' + ArgReg(J) + ', ' + Home(P.Reg));
+      Inc(J);
+    end;
+  end
+  else
   for I := 0 to FFunc.Params.Count - 1 do
   begin
     P := TMirParam(FFunc.Params.Items[I]);
