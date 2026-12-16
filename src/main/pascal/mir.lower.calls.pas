@@ -27,7 +27,8 @@ type
     procedure AssignMethodPtr(ADest: TMirOperand; AExpr: TASTExpr);
     function LowerSupports(AExpr: TSupportsExpr): TMirOperand;
     function ClosureArgument(AExpr: TASTExpr; const AName: string): TMirOperand;
-    procedure OpenArrayArgument(AExpr: TASTExpr; const AName: string; AOps: TObjectList);
+    procedure OpenArrayArgument(AExpr: TASTExpr; AParam: TMethodParam; const AName: string;
+      out AData, AHigh: TMirOperand);
     function MethodPtrPlace(AExpr: TASTExpr): TMirOperand;
     function IntfVar(AExpr: TASTExpr; const AName, AWhat: string): TLocal;
     function LowerIntfCall(const AObjName: string; AObjExpr: TASTExpr; AIsGlobal: Boolean;
@@ -327,40 +328,81 @@ end;
   words, the routine's address and the object.  @Obj.Method builds them in
   a block of the frame, the object borrowed; a variable of this routine
   that holds such a value gives its own. }
-{ An argument for an open-array parameter: [A, B, C] with every element a
-  string written in the program.  The elements go in a block of the frame
-  (upstream makes room for them on the stack) and the call gets the block's
-  address and the last index.  Such strings are never counted, so nothing
-  is taken or given back.  Anything else, an element that is computed among
-  them, is not covered. }
-procedure TLowerCalls.OpenArrayArgument(AExpr: TASTExpr; const AName: string;
-  AOps: TObjectList);
+{ An argument for an open-array parameter: two operands, where the elements
+  start and the last index.
+    [A, B, C]: the elements go in a block of the frame (upstream makes room
+      for them on the stack), each at its type's width.  An element a call
+      made is held until the call this argument is for has returned, as any
+      argument is.
+    an open array this routine received: its own two words.
+    a dynamic array: its elements, and its length less one.
+  The elements are evaluated where the argument stands among the others. }
+procedure TLowerCalls.OpenArrayArgument(AExpr: TASTExpr; AParam: TMethodParam;
+  const AName: string; out AData, AHigh: TMirOperand);
 var
   Lit: TArrayLiteralExpr;
-  I, A: Int;
+  Elem: TTypeDesc;
+  I, A, Size: Int;
   Slot: string;
-  E: TASTExpr;
+  Op, P: TMirOperand;
+  V: TLocal;
 begin
-  if not (AExpr is TArrayLiteralExpr) then
-    Unsupported('open-array argument to ' + AName + ' that is not a list of strings');
-  Lit := TArrayLiteralExpr(AExpr);
-  if Lit.IsConstArray or (Lit.Elements.Count = 0) then
-    Unsupported('open-array argument to ' + AName + ' that is not a list of strings');
-  for I := 0 to Lit.Elements.Count - 1 do
+  if not (AParam.ResolvedType is TOpenArrayTypeDesc) then
+    Unsupported('open-array argument to ' + AName + ' of a kind not covered');
+  Elem := TOpenArrayTypeDesc(AParam.ResolvedType).ElementType;
+  if not OpenElemCovered(Elem) then
+    Unsupported('open-array argument to ' + AName + ' of a kind not covered');
+  if AExpr is TArrayLiteralExpr then
   begin
-    E := TASTExpr(Lit.Elements.Items[I]);
-    if (not (E is TStringLiteral)) or TStringLiteral(E).IsCharCoerce then
-      Unsupported('open-array argument to ' + AName + ' that is not a list of strings');
+    Lit := TArrayLiteralExpr(AExpr);
+    if Lit.IsConstArray then
+      Unsupported('open-array argument to ' + AName + ' of a kind not covered');
+    Size := Elem.RawSize();
+    Inc(FRecTemps);
+    Slot := 'oa' + IntToStr(FRecTemps);
+    I := ((Lit.Elements.Count * Size + 7) div 8) * 8;
+    if I < 8 then
+      I := 8;
+    B.AddSlot(Slot, I, 8);
+    A := B.SlotAddr(Slot);
+    for I := 0 to Lit.Elements.Count - 1 do
+    begin
+      Op := LowerValueOf(TASTExpr(Lit.Elements.Items[I]), Elem);
+      if Op.Typ <> ValueType(Elem, 'element') then
+        Unsupported('open-array argument to ' + AName + ' with an element of another type');
+      if FOwned then
+        HoldTemp(Op, Elem);
+      { the list borrows what it holds }
+      StoreAt(B.R(B.Binary(moAdd, mtPtr, B.R(A, mtPtr), B.Imm(I * Size, mtPtr)), mtPtr),
+        Elem, Dup(Op), False, True, 'element');
+    end;
+    AData := B.R(A, mtPtr);
+    AHigh := B.Imm(Lit.Elements.Count - 1, mtI64);
+    Exit;
   end;
-  Inc(FRecTemps);
-  Slot := 'oa' + IntToStr(FRecTemps);
-  B.AddSlot(Slot, Lit.Elements.Count * 8, 8);
-  A := B.SlotAddr(Slot);
-  for I := 0 to Lit.Elements.Count - 1 do
-    B.Store(mtPtr, LowerExpr(TASTExpr(Lit.Elements.Items[I])),
-      B.R(B.Binary(moAdd, mtPtr, B.R(A, mtPtr), B.Imm(I * 8, mtPtr)), mtPtr));
-  AOps.Add(B.R(A, mtPtr));
-  AOps.Add(B.Imm(Lit.Elements.Count - 1, mtI64));
+  if (AExpr.ResolvedType <> nil) and (AExpr.ResolvedType.Kind = tyOpenArray) then
+  begin
+    if TOpenArrayTypeDesc(AExpr.ResolvedType).ElementType <> Elem then
+      Unsupported('open-array argument to ' + AName + ' with elements of another type');
+    V := OpenArrayVar(AExpr);
+    AData := B.R(V.Reg, mtPtr);
+    AHigh := B.R(V.High, mtI64);
+    Exit;
+  end;
+  if (AExpr.ResolvedType <> nil) and (AExpr.ResolvedType.Kind = tyDynArray) and
+     (ElemTypeOf(AExpr.ResolvedType) = Elem) then
+  begin
+    P := LowerExpr(AExpr);
+    if P.Typ <> mtPtr then
+      Unsupported('open-array argument to ' + AName + ' of a kind not covered');
+    if FOwned then
+      HoldTemp(P, AExpr.ResolvedType);
+    AData := P;
+    AHigh := B.R(B.Binary(moSub, mtI64,
+      B.R(B.Call('_DynArrayLength', mtI64, [Dup(P)]), mtI64), B.Imm(1, mtI64)), mtI64);
+    Exit;
+  end;
+  Unsupported('open-array argument to ' + AName + ' of a kind not covered');
 end;
 
 { A closure written where it is passed: the two words the semantic pass set
@@ -690,6 +732,7 @@ var
   Op: TMirOperand;
   Want, Ret: TMirType;
   RecRet, RecSret, IntfRet: Boolean;
+  OAData, OAHigh: TMirOperand;
   Dest, IDest: Int;
   Slot: string;
   IV: TLocal;
@@ -776,7 +819,10 @@ begin
       end;
       if TMethodParam(ADecl.Params.Items[I]).IsOpenArray then
       begin
-        OpenArrayArgument(TASTExpr(AArgs.Items[I]), AName, Ops);
+        OpenArrayArgument(TASTExpr(AArgs.Items[I]), TMethodParam(ADecl.Params.Items[I]), AName,
+          OAData, OAHigh);
+        Ops.Add(OAData);
+        Ops.Add(OAHigh);
         Continue;
       end;
       if IsMethodPtr(TMethodParam(ADecl.Params.Items[I]).ResolvedType) then
@@ -969,10 +1015,14 @@ begin
       Unsupported('procedure ' + ACall.Name + ' used as a value');
     Exit;
   end;
-  if IsBuiltinCall(ACall, 'GetCurrentDir') and (ACall.Args.Count = 0) then
+  if (IsBuiltinCall(ACall, 'GetCurrentDir') or IsBuiltinCall(ACall, 'GetTempDir')) and
+     (ACall.Args.Count = 0) then
   begin
     { a string the runtime makes }
-    Result := FreshString(B.CallList('_GetCurrentDir', mtPtr, FNoArgs));
+    if IsBuiltinCall(ACall, 'GetTempDir') then
+      Result := FreshString(B.CallList('_GetTempDir', mtPtr, FNoArgs))
+    else
+      Result := FreshString(B.CallList('_GetCurrentDir', mtPtr, FNoArgs));
     FCallOwned := True;
     FCallFresh := True;
     Exit;
@@ -1289,6 +1339,18 @@ begin
   begin
     Result := LowerFormat(ACall);
     AFresh := True;
+    Exit;
+  end;
+  if (not ACall.IsTypeCast) and (ACall.Args.Count = 3) and (Name = 'posex') and
+     (TASTExpr(ACall.Args.Items[2]).ResolvedType <> nil) and
+     (TASTExpr(ACall.Args.Items[2]).ResolvedType.Kind = tyInt64) then
+  begin
+    { what is looked for, where, and from which index on }
+    Arg := StringOperand(TASTExpr(ACall.Args.Items[0]));
+    Arg2 := StringOperand(TASTExpr(ACall.Args.Items[1]));
+    Result := LowerInt(TASTExpr(ACall.Args.Items[2]), 'PosEx');
+    Result := B.R(B.Call('_StringPosEx', mtI64, [Arg, Arg2, Result]), mtI64);
+    DropTemps(Mark);
     Exit;
   end;
   if (not ACall.IsTypeCast) and (ACall.Args.Count = 2) and
@@ -1614,6 +1676,14 @@ begin
       Result := B.R(B.Call('_StringTrim', mtPtr, [Arg]), mtPtr);
     DropTemps(Mark);
     Result := FreshString(Result.Reg);
+    AFresh := True;
+    Exit;
+  end;
+  if (not ACall.IsTypeCast) and (Name = 'int64tostr') and (ArgType <> nil) and
+     (ArgType.Kind = tyInt64) then
+  begin
+    Arg := LowerInt(TASTExpr(ACall.Args.Items[0]), 'Int64ToStr');
+    Result := FreshString(B.Call('_Int64ToStr', mtPtr, [Arg]));
     AFresh := True;
     Exit;
   end;

@@ -30,8 +30,9 @@ type
     function StringLabel(const AValue: string): string; virtual;
     function HasSymbol(const AName: string): Boolean; virtual;
     { The label of the module-level variable AName, '' unless exactly one
-      label can be it. }
-    function GlobalLabel(const AName: string): string; virtual;
+      label can be it.  When variables of several units have the name, the
+      one upstream's body of ARoutine names. }
+    function GlobalLabel(const AName, ARoutine: string): string; virtual;
     { The routine upstream made to retain and release the elements of the
       one array of records the routine ARoutine resizes; '' when it cannot
       be told. }
@@ -45,7 +46,7 @@ type
     function ItabHook(const ARoutine: string): string; virtual;
     { The label of the thread variable AName, '' unless exactly one label
       can be it. }
-    function ThreadLabel(const AName: string): string; virtual;
+    function ThreadLabel(const AName, ARoutine: string): string; virtual;
   end;
 
   TValKind = (vkNone, vkInt, vkBool, vkPtr, vkFloat, vkF32);
@@ -199,6 +200,7 @@ type
     function ArrayStorage(AExpr: TASTExpr; out AArr: TTypeDesc): TMirOperand; virtual; abstract;
     function ElemAddr(AStorage: TMirOperand; AArr: TTypeDesc; AIdx: TMirOperand): TMirOperand; virtual; abstract;
     function OpenArrayVar(AExpr: TASTExpr): TLocal; virtual; abstract;
+    function OpenElemCovered(AElem: TTypeDesc): Boolean;
   public
     FEnv: TMirEnv;                { not owned; may be nil }
     FAddrTaken: TStringList;      { not owned: the variables, in lower case,
@@ -680,12 +682,12 @@ begin
     end;
     if P.IsOpenArray then
     begin
-      { two words: where the elements start, and the last index.  Only a
-        const one of strings, which the routine reads and never keeps. }
-      if (not P.IsConstParam) or P.IsVarParam or P.IsOutParam or
+      { two words: where the elements start, and the last index.  The
+        routine reads the caller's elements and never keeps them, const or
+        not: upstream makes no copy of one passed by value. }
+      if P.IsVarParam or P.IsOutParam or
          not (P.ResolvedType is TOpenArrayTypeDesc) or
-         (TOpenArrayTypeDesc(P.ResolvedType).ElementType = nil) or
-         (TOpenArrayTypeDesc(P.ResolvedType).ElementType.Kind <> tyString) then
+         not OpenElemCovered(TOpenArrayTypeDesc(P.ResolvedType).ElementType) then
         Unsupported('open-array parameter ' + P.ParamName);
       if (ADecl.CapturedVars <> nil) and (ADecl.CapturedVars.Count > 0) then
         Unsupported('open-array parameter ' + P.ParamName + ' of a nested routine');
@@ -720,6 +722,14 @@ begin
     else
       OwnedType(ADecl.ResolvedReturnType, 'result');
   end;
+end;
+
+{ The element types of an open array the IR passes and reads: integers,
+  booleans, characters, enumerations and strings. }
+function TLowerBase.OpenElemCovered(AElem: TTypeDesc): Boolean;
+begin
+  Result := (AElem <> nil) and
+    ((AElem.Kind = tyString) or (KindOf(AElem) in [vkInt, vkBool]));
 end;
 
 { The counted fields of a record, in the order upstream's backend walks
@@ -1235,7 +1245,7 @@ var
 begin
   Lbl := '';
   if FEnv <> nil then
-    Lbl := FEnv.ThreadLabel(AName);
+    Lbl := FEnv.ThreadLabel(AName, FFunc.Name);
   if Lbl = '' then
     Unsupported('thread variable ' + AName + ' whose label is not certain');
   Result := B.R(B.TlsAddr(Lbl), mtPtr);
@@ -1247,7 +1257,7 @@ var
 begin
   Lbl := '';
   if FEnv <> nil then
-    Lbl := FEnv.GlobalLabel(AName);
+    Lbl := FEnv.GlobalLabel(AName, FFunc.Name);
   if Lbl = '' then
     Unsupported('global variable ' + AName + ' whose label is not certain');
   Result := B.R(B.SymAddr(Lbl), mtPtr);
@@ -1278,7 +1288,7 @@ begin
   Result := '';
 end;
 
-function TMirEnv.GlobalLabel(const AName: string): string;
+function TMirEnv.GlobalLabel(const AName, ARoutine: string): string;
 begin
   Result := '';
 end;
@@ -1298,7 +1308,7 @@ begin
   Result := '';
 end;
 
-function TMirEnv.ThreadLabel(const AName: string): string;
+function TMirEnv.ThreadLabel(const AName, ARoutine: string): string;
 begin
   Result := '';
 end;

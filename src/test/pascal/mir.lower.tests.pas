@@ -75,7 +75,7 @@ type
   public
     function StringLabel(const AValue: string): string; override;
     function HasSymbol(const AName: string): Boolean; override;
-    function GlobalLabel(const AName: string): string; override;
+    function GlobalLabel(const AName, ARoutine: string): string; override;
   end;
 
   TAnalysed = class
@@ -105,7 +105,7 @@ begin
 end;
 
 { Only GKnown has a label that is certain. }
-function TTestEnv.GlobalLabel(const AName: string): string;
+function TTestEnv.GlobalLabel(const AName, ARoutine: string): string;
 begin
   if AName = 'GKnown' then
     Result := 'P_GKnown'
