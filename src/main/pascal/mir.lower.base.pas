@@ -262,7 +262,9 @@ begin
       { a 32-bit float: held, passed and converted to and from 64 bits,
         which is where every computation is done }
       Result := vkF32;
-    tyPointer, tyPChar, tyNil, tyClass, tyString, tyDynArray:
+    tyPointer, tyPChar, tyNil, tyClass, tyString, tyDynArray, tyMetaClass:
+      { a class reference is the address of the class's type information:
+        a plain pointer, nothing counted }
       Result := vkPtr;
     tyProcedural:
       { a routine's address; a method pointer and a closure are two words }
