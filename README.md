@@ -61,6 +61,10 @@ The cells a routine uses most live in the machine registers a call preserves (`r
 
 `./tests/suite.sh` builds upstream's own test suite twice, with upstream and through the IR, and requires the two runs to report the same, test by test. It reaches code the self-rebuild never runs (the arm64 backend, the Mach-O and PE writers, error paths). `--coverage` also counts the IR routines the suite executes, with `tests/ircoverage.sh` (gdb with Python) over the labels `blaise-mir --mir-symbols` prints.
 
+## The compiler run other ways
+
+`./tests/workloads.sh` runs upstream's compiler and the one built with IR routines with the same arguments (the other targets, incremental builds, dumps, faulty sources) and requires the same files, streams and exit code. `--coverage` lists the IR routines no workload runs.
+
 ## The front end, split by a program
 
 `./tools/split-semantic.sh` writes upstream's `uSemantic.pas` (one class, 449 methods, 30,000 lines) as sixteen units in `target/split`, a chain of classes with `TSemanticAnalyser` on top, following the table in `tools/split-semantic.rules`. No method body is rewritten and upstream is not touched. It then proves the split changes nothing: the compiler built from the split units compiles the unsplit sources to the same bytes as upstream's, and with `--suite` upstream's tests report the same on it. It is a program and not a patch, to be run again when the pin moves. Needs `python3`. See section 24 of the plan for what it measures (123 of the 449 methods are called from a lower layer) and what it does not solve.

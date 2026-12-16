@@ -559,3 +559,25 @@ Tempo dell'auto-compilazione: 21,13 s contro 21,29 s di upstream, cioè nessuna 
 - Non è stato proposto nulla a upstream. `CONTRIBUTING` chiede una discussione prima del codice e richieste sotto le 1.500 righe: questo materiale serve ad aprire quella discussione con numeri veri, non a essere inviato così.
 
 **Seguire upstream.** Lo strumento non è una patch: a ogni spostamento del pin si rilancia. Un metodo nuovo che nessuna regola nomina finisce nel nucleo senza rompere nulla; una dichiarazione `forward` fra le routine libere, che oggi non c'è, lo farebbe fermare con un messaggio.
+
+## 25. Le routine mai eseguite: carichi mirati (16 dicembre 2026)
+
+L'elenco esatto, alla copertura di 2828 routine, diceva **375 mai eseguite** da auto-ricompilazione e suite del compilatore. Tre prove nuove le riducono a **197 (7,0%)**:
+
+| Prova | Mai eseguite dopo |
+|---|---|
+| Auto-ricompilazione e suite dei test del compilatore | 375 |
+| `tests/workloads.sh`: 33 esecuzioni del compilatore con le routine dell'IR in modi che l'auto-ricompilazione non tocca | 308 |
+| Suite della libreria standard (un altro programma, le stesse routine) | 269 |
+| `tests/programs/libtour.pas`: chiama le routine di libreria che nessuna suite chiama | 197 |
+
+**`workloads.sh`** esegue il compilatore di upstream e quello con le routine dell'IR con gli stessi argomenti e pretende lo stesso risultato: ogni file scritto, i due flussi, il codice d'uscita. I carichi: gli altri cinque target (assembly e binario), compilazione incrementale a freddo e a caldo, `--static`, `--dynamic`, `--debug`, `--debug-opdf`, `--dump-ast`, `--check`, `--emit-xref`, `--emit-tokens`, `--emit-iface`, `--warn-narrowing`, assemblatore e linker esterni, sorgenti con errori di sintassi e di semantica, sorgente mancante, l'intero compilatore emesso per macOS arm64. Tutti identici; 8 finiscono in errore, lo stesso nei due compilatori.
+
+Due differenze incontrate e spiegate, nessuna un errore dell'IR:
+
+- con assemblatore e linker esterni il binario cambia da un'esecuzione all'altra anche con il solo compilatore di upstream: lì si confronta ciò che il programma prodotto stampa;
+- i file `.bif` registrano un'impronta del binario del compilatore, che è per forza diversa: viene neutralizzata nel confronto.
+
+**Le 197 che restano:** 52 driver, linker, unità, 35 altro, 30 front-end, 30 backend/assembler x86-64, 22 arm64, 19 libreria, 9 Mach-O. Sono percorsi rari del compilatore; un errore lì resterebbe invisibile.
+
+**Come leggere il 93%.** Conta l'ingresso nella routine, non i suoi rami. Per le routine di libreria "eseguita" vuol dire eseguita in un altro programma (la suite della libreria o `libtour`), con lo stesso corpo generato dall'IR, non dentro il compilatore, dove sono codice collegato ma mai chiamato.
