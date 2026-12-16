@@ -489,8 +489,12 @@ begin
   end;
   if (Arr = nil) or not (Arr.Kind in [tyDynArray, tyStaticArray]) or (ElemTypeOf(Arr) = nil) then
     Unsupported('element write to something that is not an array');
-  if (IndexExpr = nil) or not QuietIndex(IndexExpr) then
-    Unsupported('array index that may call');
+  { An index that runs code is in upstream's order already: into a fixed
+    array the value comes first, then the index and the place; into a
+    dynamic one the index and its check, the value, then the place read
+    again and checked again. }
+  if IndexExpr = nil then
+    Unsupported('element write with no index');
   if Arr.Kind = tyDynArray then
   begin
     Idx := LowerInt(IndexExpr, 'array index');
@@ -1175,12 +1179,33 @@ begin
       Unsupported('Free of a field that does not own a class instance');
     Addr := FieldAddr(SelfValue(), AStmt.ImplicitBaseInfo);
   end
+  else if (AStmt.ObjExpr is TFieldAccessExpr) and
+          (TFieldAccessExpr(AStmt.ObjExpr).PropIndexExpr <> nil) and
+          (TFieldAccessExpr(AStmt.ObjExpr).PropRead = nil) and
+          (TFieldAccessExpr(AStmt.ObjExpr).FieldInfo <> nil) and
+          (TFieldAccessExpr(AStmt.ObjExpr).LoweredSubscript = nil) and
+          (not TFieldAccessExpr(AStmt.ObjExpr).IsMethodCall) and
+          (TFieldAccessExpr(AStmt.ObjExpr).FieldInfo.TypeDesc <> nil) and
+          (TFieldAccessExpr(AStmt.ObjExpr).FieldInfo.TypeDesc.Kind in
+             [tyDynArray, tyStaticArray]) then
+  begin
+    { an element of an array that is a field: the same, at its address }
+    if not QuietIndex(TFieldAccessExpr(AStmt.ObjExpr).PropIndexExpr) then
+      Unsupported('array index that may call');
+    Addr := FieldPlace(AStmt.ObjExpr, 'Free', Field, True);
+    if Field.IsWeak or (ElemTypeOf(Field.TypeDesc) = nil) or
+       (ElemTypeOf(Field.TypeDesc).Kind <> tyClass) then
+      Unsupported('Free of an array element that is not a class instance');
+    Addr := ElemAddr(Addr, Field.TypeDesc,
+      LowerInt(TFieldAccessExpr(AStmt.ObjExpr).PropIndexExpr, 'array index'));
+  end
   else if (AStmt.ObjExpr is TStringSubscriptExpr) and
           (TStringSubscriptExpr(AStmt.ObjExpr).IndexExpr <> nil) and
           (TStringSubscriptExpr(AStmt.ObjExpr).StrExpr.ResolvedType <> nil) and
-          (TStringSubscriptExpr(AStmt.ObjExpr).StrExpr.ResolvedType.Kind = tyDynArray) then
+          (TStringSubscriptExpr(AStmt.ObjExpr).StrExpr.ResolvedType.Kind in
+             [tyDynArray, tyStaticArray]) then
   begin
-    { an element of a dynamic array of objects: the same release and clear,
+    { an element of an array of objects, dynamic or fixed: the same release and clear,
       at the element's address, its index checked }
     Sub := TStringSubscriptExpr(AStmt.ObjExpr);
     if (ElemTypeOf(Sub.StrExpr.ResolvedType) = nil) or
