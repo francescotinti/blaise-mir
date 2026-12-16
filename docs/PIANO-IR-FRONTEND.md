@@ -1071,3 +1071,41 @@ Verifiche: `unit.sh` 90 test; `check.sh --self` (64 programmi con gli stessi blo
 Da notare, non verificato oltre: upstream confronta i riferimenti a classe a 32 bit (`cmpl`); con indirizzi oltre i 4 GB due classi diverse potrebbero risultare uguali. Possibile segnalazione, da verificare prima.
 
 Restano (803): routine senza corpo ordinario (82, le atomiche), metodi di record (`TAtomicInt64`, `TUuid`, `TRandom`: circa 94), membri di una globale (48), built-in (`Move`, `FillByte`, `Sleep`, `GetTempFileName`, `DoubleToStr`: circa 41), parametri `var` di array fissi (circa 60), closure che catturano variabili (44), una globale `GHandler` ancora ambigua (24), cast `Int32` di un puntatore (19), chiamate attraverso un riferimento a classe (15), e una coda di casi singoli.
+
+## 51. Nuovo traguardo: generatore indipendente ed emissione binaria (16 dicembre 2026)
+
+**Decisione.** Il traguardo non è più «zero rifiuti nelle due suite» ma il **livello B**: upstream non genera più né codice né dati, e non assembla né collega. Di upstream restano, usati come libreria e non modificati: lexer, parser, analisi semantica, caricamento delle unit, e i sorgenti di runtime e libreria standard. Resta anche come **termine di confronto** nelle verifiche, non come pezzo della compilazione.
+
+### Correzione al §48: «tutte le 3194 routine» non è tutto il compilatore
+
+Il driver conta e abbassa le routine che incontra percorrendo le dichiarazioni. Nel binario del compilatore le etichette di codice sono **4777**. Oltre alle 3194 ci sono:
+
+| Cosa | Quante | Oggi |
+|---|---|---|
+| Metodi delle istanze di classi generiche (`TList<…>`, `TDictionary<…>`, …) | circa 1135 | mai percorsi: sempre di upstream |
+| Routine annidate | circa 46 | mai percorse come routine a sé |
+| `main`, `blaise_program_teardown` | 2 | di upstream |
+| Routine fatte dal backend: `_FieldCleanup_*` (348), `__DynElems_*` (6), `itab_*` nel codice (28), inizializzazione e chiusura delle unit (18) | 400 | di upstream |
+
+Quindi il §48 va letto così: **3194 delle circa 4375 routine con un corpo Pascal** (73%), non tutte. Le suite hanno la stessa lacuna, in più dei rifiuti contati al §50.
+
+### Che cosa manca, per parti
+
+1. **Percorrere tutto.** Istanze generiche e routine annidate nel conteggio e nell'abbassamento. Da qui il totale è quello vero.
+2. **Tutto il linguaggio usato.** Zero rifiuti su compilatore e due suite (le fasi del piano precedente: built-in, metodi di record, globali, array fissi, interfacce, closure che catturano, coda). Le 82 routine in assembly scritto a mano si copiano come sono.
+3. **Routine che il backend inventa.** Pulizia dei campi, rilascio degli elementi, tabelle delle interfacce, inizializzazione e chiusura delle unit, `main`.
+4. **Dati.** Pool delle stringhe, informazioni di tipo, vtable, tabelle dei metodi pubblicati, nomi delle classi, globali, variabili per thread, tabelle di costanti, importazioni, tabelle di unwind, informazioni di debug.
+5. **Modulo intero senza upstream (livello A).** `blaise-mir` scrive tutto l'assembly; una forma non coperta diventa un errore di compilazione. Il generatore di upstream non è più chiamato.
+6. **Codificatore x86-64 nostro.** Dalle istruzioni ai byte, verificato byte per byte contro l'assemblatore di upstream sullo stesso testo.
+7. **Oggetti ELF e collegamento nostri.** Compresi gli oggetti del runtime (oggi compilati chiamando il compilatore upstream) e il collegamento dinamico con libc quando serve.
+8. **`blaise-mir` compila sé stesso.** Tolto il compilatore upstream anche dalla costruzione.
+
+### Ordine e verifica
+
+Nell'ordine scritto: ogni parte tiene verde la catena (`unit`, `check --self`, `suite`, `workloads`), che confronta con upstream uscita e blocchi allocati e liberati. Fino alla parte 5 il ripiego su upstream resta acceso e misura ciò che manca; alla 5 si spegne. La 6 ha un confronto esatto (stessi byte); la 7 si verifica sull'esecuzione.
+
+### Dimensione, detta chiaramente
+
+Il backend di upstream è di circa 30 000 righe, assemblatore, scrittore ELF e linker altre 8 000; il nostro oggi ne ha 13 000 e copre i corpi delle routine. Le parti 1–5 sono settimane di lavoro, la 6–8 altre settimane. Fuori dal traguardo: arm64, Windows, macOS, front-end e runtime nostri (livello C).
+
+Una forma che obbligherebbe a divergere da upstream nel comportamento non si può più «lasciare a upstream» dopo la parte 5: va decisa caso per caso, e segnalata.
