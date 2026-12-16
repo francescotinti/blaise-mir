@@ -22,6 +22,8 @@ type
     function Machines(const ASource: string): string;
   published
     procedure TestCellsOfALoopLiveInMachineRegisters;
+    procedure TestCellsLiveAcrossACallTakeRegistersACallPreserves;
+    procedure TestCopyNothingReadsIsDropped;
     procedure TestVariablesOfARoutineWithATryStayInTheFrame;
     procedure TestRetainAndReleaseOfALiteralAreDropped;
     procedure TestRegistersDeadInTheirBlockShareCells;
@@ -66,7 +68,7 @@ implementation
 
 uses
   SysUtils, Classes, mir.types, mir.instr, mir.build, mir.print, mir.parse,
-  mir.verify, mir.homes, mir.arc;
+  mir.verify, mir.homes, mir.arc, mir.live;
 
 const
   FIB = '''
@@ -593,10 +595,12 @@ end;
 procedure TMirIrTests.TestCellsOfALoopLiveInMachineRegisters;
 begin
   { the counter and the total are used in the loop, eight times as heavy:
-    they take the first registers; the parameter, read once, the frame.
-    The comparison is read by the branch after it and the sum by the
-    return: transient, they need no place at all }
-  AssertEquals('f 0 1 t t', Machines('''
+    they take the first registers, and with no call in the routine those
+    are the two a call does not preserve, which cost nothing to use; the
+    parameter, read once, the frame.  The comparison is read by the branch
+    after it and the sum by the return: transient, they need no place at
+    all }
+  AssertEquals('f 5 6 t t', Machines('''
     func @Sum(%0: i64): i64 {
     entry:
       %1 = copy i64 0
@@ -612,6 +616,71 @@ begin
       ret i64 %4
     }
     '''));
+end;
+
+procedure TMirIrTests.TestCellsLiveAcrossACallTakeRegistersACallPreserves;
+begin
+  { the same loop with a call in it: the counter and the total have to
+    come through the call }
+  AssertEquals('f 0 1 t t', Machines('''
+    func @Sum(%0: i64): i64 {
+    entry:
+      %1 = copy i64 0
+      %2 = copy i64 0
+      br loop
+    loop:
+      call void @Tick()
+      %2 = add i64 %2, %1
+      %1 = add i64 %1, 1
+      %3 = icmp slt i64 %1, 10
+      condbr %3, loop, done
+    done:
+      %4 = add i64 %2, %0
+      ret i64 %4
+    }
+    '''));
+end;
+
+procedure TMirIrTests.TestCopyNothingReadsIsDropped;
+var
+  M: TMirModule;
+  T: string;
+begin
+  { the zero %1 starts with is written over on both ways to the return;
+    in @Kept one way reads it }
+  M := ParseMirModule('''
+    func @Pick(%0: i64): i64 {
+    entry:
+      %1 = copy i64 0
+      %2 = icmp slt i64 %0, 2
+      condbr %2, small, big
+    small:
+      %1 = copy i64 %0
+      br done
+    big:
+      %1 = copy i64 7
+      br done
+    done:
+      ret i64 %1
+    }
+
+    func @Kept(%0: i64): i64 {
+    entry:
+      %1 = copy i64 0
+      %2 = icmp slt i64 %0, 2
+      condbr %2, small, done
+    small:
+      %1 = copy i64 %0
+      br done
+    done:
+      ret i64 %1
+    }
+    ''');
+  AssertEquals(1, MirDropDeadCopies(M.Func(0)));
+  T := MirFunctionText(M.Func(0));
+  AssertFalse('the zero is still there', Pos('copy i64 0', T) >= 0);
+  AssertEquals(0, MirDropDeadCopies(M.Func(1)));
+  M.Free();
 end;
 
 procedure TMirIrTests.TestRetainAndReleaseOfALiteralAreDropped;

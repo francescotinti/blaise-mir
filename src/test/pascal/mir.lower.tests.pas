@@ -54,6 +54,7 @@ type
     procedure TestGlobalIsReadAndWrittenAtItsLabel;
     procedure TestTemporariesOfFinishedStatementsShareASlot;
     procedure TestEmitterFramesEveryRegister;
+    procedure TestEmitterReturnsEarlyWithoutAFrame;
   end;
 
 implementation
@@ -1187,21 +1188,60 @@ begin
   L := TStringList.Create();
   EmitX86_64(F, 4, L);
   T := L.Text;
-  { three registers have a place: Result in a machine register, whose
-    caller's value is saved first, and the two parameters in the frame.  24
+  { three registers have a place.  The routine calls nothing, so two of
+    them take the registers a call does not preserve, with nothing to save:
+    Result and the first parameter.  The other parameter is in the frame: 8
     bytes, rounded up to keep the stack 16-byte aligned.  The two
     temporaries are read by the instruction after the one that makes them. }
-  AssertContains('subq $32, %rsp', T);
-  AssertContains('movq %rbx, -8(%rbp)', T);
-  AssertContains('movq %rdi, -16(%rbp)', T);
-  AssertContains('movq %rsi, -24(%rbp)', T);
+  AssertContains('subq $16, %rsp', T);
+  AssertContains('movq %rdi, %r11', T);
+  AssertContains('movq %rsi, -8(%rbp)', T);
+  AssertFalse('a saved register', Pos('%rbx', T) >= 0);
   AssertContains('.Lmir4_entry:', T);
   { the exit block comes next: no jump to it; the constant is an operand }
   AssertContains('.Lmir4_exit:', T);
   AssertFalse('a jump to the next block', Pos('jmp .Lmir4_exit', T) >= 0);
   { the second operand is taken where it lives, the constant as it is }
-  AssertContains('addq -24(%rbp), %rax', T);
+  AssertContains('addq -8(%rbp), %rax', T);
   AssertContains('addq $3, %rax', T);
+  L.Free();
+  F.Free();
+end;
+
+procedure TMirLowerTests.TestEmitterReturnsEarlyWithoutAFrame;
+var
+  A: TAnalysed;
+  F: TMirFunction;
+  L: TStringList;
+  T: string;
+begin
+  A := TAnalysed.Create('''
+    program P;
+    function Down(N: Int): Int;
+    begin
+      if N < 2 then
+        Result := N
+      else
+        Result := Down(N - 1) + N;
+    end;
+    begin
+    end.
+    ''');
+  F := LowerRoutine(A.Routine('Down'));
+  L := TStringList.Create();
+  EmitX86_64(F, 4, L);
+  T := L.Text;
+  { the way that returns the argument comes first, before any frame: the
+    test on the argument's register, the value, the return }
+  AssertTrue('the test comes before the frame',
+    (Pos('cmpq $2, %rdi', T) >= 0) and (Pos('cmpq $2, %rdi', T) < Pos('pushq %rbp', T)));
+  AssertContains('jge .Lmir4.whole', T);
+  AssertContains('movq %rdi, %rax', T);
+  AssertContains('.Lmir4.whole:', T);
+  { N lives across the call, in a register a call preserves; N - 1 is
+    computed straight into the register the argument goes in }
+  AssertContains('movq %rdi, %rbx', T);
+  AssertContains('leaq -1(%rbx), %rdi', T);
   L.Free();
   F.Free();
 end;

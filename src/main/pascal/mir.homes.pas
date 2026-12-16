@@ -40,10 +40,13 @@ unit mir.homes;
 interface
 
 uses
-  mir.instr;
+  mir.instr, mir.live;
 
 const
   MIR_MACHINE_REGS = 5;
+  { the registers a call does not preserve that the emitters leave alone:
+    numbered after the others }
+  MIR_CALLER_REGS = 2;
 
 var
   { False keeps every cell in the frame: for finding a fault. }
@@ -58,11 +61,15 @@ type
                               working register, between two instructions }
     Count: Int;             { cells in all }
     Machine: array of Int;  { per cell: the machine register it lives in, 0 to
-                              MIR_MACHINE_REGS - 1, or -1 for the frame }
+                              MIR_MACHINE_REGS - 1 for one a call preserves,
+                              from MIR_MACHINE_REGS for one it does not, or
+                              -1 for the frame }
+    Crosses: array of Boolean; { per cell: it holds a value across a call }
     Frame: array of Int;    { per cell: its place in the frame, from 0; -1 for
                               a cell in a machine register }
     FrameCount: Int;        { cells in the frame }
-    MachineUsed: Int;       { machine registers in use: 0 to MachineUsed - 1 }
+    MachineUsed: Int;       { machine registers a call preserves in use: 0 to
+                              MachineUsed - 1 }
     constructor Create(AFunc: TMirFunction);
   private
     procedure Promote(AFunc: TMirFunction; AFirstPool: Int);
@@ -177,6 +184,22 @@ begin
             Weight[Cell[Ins.Arg(K).Reg]] := Weight[Cell[Ins.Arg(K).Reg]] + W;
       end;
     end;
+    { a cell that holds nothing across a call can live in a register calls
+      do not preserve: nothing to save, so any use at all is worth it }
+    for T := 0 to MIR_CALLER_REGS - 1 do
+    begin
+      Best := -1;
+      W := 0;
+      for C := 0 to Count - 1 do
+        if (Machine[C] < 0) and (not Crosses[C]) and (Weight[C] > W) then
+        begin
+          Best := C;
+          W := Weight[C];
+        end;
+      if Best < 0 then
+        Break;
+      Machine[Best] := MIR_MACHINE_REGS + T;
+    end;
     for T := 0 to MIR_MACHINE_REGS - 1 do
     begin
       { saving and restoring a register costs two moves: a cell used less
@@ -208,9 +231,10 @@ end;
 
 constructor TMirHomes.Create(AFunc: TMirFunction);
 var
-  DefBlock, DefPos, LastUse, Free, Reads: array of Int;
+  DefBlock, DefPos, LastUse, Free, FreeX, Reads: array of Int;
   Own: array of Boolean;
-  N, I, J, K, R, FreeCount, Next, First: Int;
+  N, I, J, K, R, FreeCount, FreeXCount, Next, NextX, MaxPlain, MaxX, First: Int;
+  L: TMirLive;
   Blk: TMirBlock;
   Ins: TMirInstr;
   Op: TMirOperand;
@@ -221,7 +245,9 @@ begin
   SetLength(DefPos, N);
   SetLength(LastUse, N);
   SetLength(Free, N);
+  SetLength(FreeX, N);
   SetLength(Own, N);
+  L := TMirLive.Create(AFunc);
   SetLength(Reads, N);
   SetLength(Transient, N);
   for R := 0 to N - 1 do
@@ -288,18 +314,37 @@ begin
       Inc(Count);
     end;
   First := Count;
+  { two pools, numbered apart until both are counted: the cells of the
+    registers that hold nothing across a call, and those of the others }
+  MaxPlain := 0;
+  MaxX := 0;
   for I := 0 to AFunc.Blocks.Count - 1 do
   begin
     Blk := AFunc.Block(I);
     FreeCount := 0;
-    Next := First;
+    FreeXCount := 0;
+    Next := 0;
+    NextX := 0;
     for J := 0 to Blk.Instrs.Count - 1 do
     begin
       Ins := Blk.Instr(J);
       R := Ins.Dest;
       if (R >= 0) and (not Own[R]) and (not Transient[R]) then
       begin
-        if FreeCount > 0 then
+        if L.AcrossCall[R] then
+        begin
+          if FreeXCount > 0 then
+          begin
+            Dec(FreeXCount);
+            Cell[R] := FreeX[FreeXCount];
+          end
+          else
+          begin
+            Cell[R] := NextX;
+            Inc(NextX);
+          end;
+        end
+        else if FreeCount > 0 then
         begin
           Dec(FreeCount);
           Cell[R] := Free[FreeCount];
@@ -319,20 +364,54 @@ begin
             instruction on.  Marked, so that a register read twice by this
             instruction gives its cell back once. }
           LastUse[Op.Reg] := -2;
-          Free[FreeCount] := Cell[Op.Reg];
-          Inc(FreeCount);
+          if L.AcrossCall[Op.Reg] then
+          begin
+            FreeX[FreeXCount] := Cell[Op.Reg];
+            Inc(FreeXCount);
+          end
+          else
+          begin
+            Free[FreeCount] := Cell[Op.Reg];
+            Inc(FreeCount);
+          end;
         end;
       end;
       if (R >= 0) and (not Own[R]) and (not Transient[R]) and (LastUse[R] = -1) then
       begin
         { defined and never read }
-        Free[FreeCount] := Cell[R];
-        Inc(FreeCount);
+        if L.AcrossCall[R] then
+        begin
+          FreeX[FreeXCount] := Cell[R];
+          Inc(FreeXCount);
+        end
+        else
+        begin
+          Free[FreeCount] := Cell[R];
+          Inc(FreeCount);
+        end;
       end;
     end;
-    if Next > Count then
-      Count := Next;
+    if Next > MaxPlain then
+      MaxPlain := Next;
+    if NextX > MaxX then
+      MaxX := NextX;
   end;
+  for R := 0 to N - 1 do
+    if (not Own[R]) and (Cell[R] >= 0) then
+    begin
+      if L.AcrossCall[R] then
+        Cell[R] := First + MaxPlain + Cell[R]
+      else
+        Cell[R] := First + Cell[R];
+    end;
+  Count := First + MaxPlain + MaxX;
+  SetLength(Crosses, Count);
+  for I := 0 to Count - 1 do
+    Crosses[I] := I >= First + MaxPlain;
+  for R := 0 to N - 1 do
+    if Own[R] and L.AcrossCall[R] then
+      Crosses[Cell[R]] := True;
+  L.Free();
   Promote(AFunc, First);
 end;
 

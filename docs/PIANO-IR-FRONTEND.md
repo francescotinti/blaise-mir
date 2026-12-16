@@ -713,3 +713,33 @@ Programma di prova: `casts2.pas`.
 | Dopo questa sezione | 3072 | 98,0% | 96,2% |
 
 **Cosa resta (122 routine, di cui 59 senza corpo):** virgola mobile (circa 15), parametri e locali di tipo procedura (circa 15), puntatori a valori contati (11), interfacce (5), array aperti (5), `for in` (2), più casi singoli.
+
+## 32. Tappa 5, quarto passo: analisi di vita, registri che una chiamata non conserva, uscita rapida (16 dicembre 2026)
+
+Nuova unità `mir.live`: per i registri che non sono locali a un blocco (parametri, variabili, valori che escono dal blocco; fino a 64 per routine, un bit ciascuno) calcola con le equazioni all'indietro quali sono vivi dove. Una routine con un `try` è lasciata com'era: i percorsi delle eccezioni non sono nei terminatori dei blocchi.
+
+Su questa analisi poggiano quattro cose:
+
+- **Copie morte** (`MirDropDeadCopies`): la copia in un registro che nessun percorso legge prima di riscriverlo è tolta. È lo zero con cui partono `Result` e le variabili quando ogni percorso le assegna.
+- **Registri che una chiamata non conserva** (`mir.homes`): un posto che non tiene un valore attraverso una chiamata vive in `r10` o `r11`, senza nulla da salvare e ripristinare. I posti condivisi dei valori di un solo blocco sono ora due gruppi, quelli che attraversano una chiamata e quelli che no.
+- **`lea`** (emettitore): registro macchina più o meno costante in un'istruzione sola; se il risultato lo legge solo l'istruzione dopo, è calcolato direttamente dove quella lo vuole (il registro di un argomento, il posto di una variabile).
+- **Uscita rapida senza frame** (emettitore): se la routine comincia confrontando un argomento con un argomento o una costante e, da un lato, restituisce un argomento o una costante passando solo per copie e salti, quel lato è emesso prima del prologo: confronto, salto, valore, `ret`. Il resto della routine segue intero. Non è applicata quando si generano le righe per il debugger. Nel compilatore la prendono **21 routine**: è una forma rara, e va detto che l'ho cercata guardando Fibonacci.
+
+| Misura | upstream | IR al §27 | IR ora |
+|---|---|---|---|
+| Auto-compilazione, CPU, minimo di 3 | 22,50 s | 22,62 s | 18,72 s |
+| Binario del compilatore | 6,97 MB | 6,81 MB | 6,71 MB |
+| Frame di tutte le routine | 1.275.424 byte | 1.020.992 | 972.272 |
+| Banco aritmetico | 0,58 s | 0,62 s | 0,56 s |
+| Fibonacci(42) ricorsivo | 1,23 s | 1,30 s | 0,89 s |
+
+Le colonne non sono del tutto confrontabili: tra il §27 e ora sono passate dall'IR altre 244 routine (2828 → 3072), e la macchina oggi misura upstream a 22,5 s dove allora misurava 24,4. Il confronto pulito è tra le due colonne di oggi: **−17% di tempo nell'auto-compilazione** rispetto a upstream.
+
+**Criteri d'uscita della tappa 5.**
+
+- *Fibonacci sotto FPC `-O2`*: **sì, di poco**: 0,89 s contro 0,96 s (FPC 3.2). Il margine viene quasi tutto dall'uscita rapida: metà delle chiamate di Fibonacci sono casi base.
+- *Meno chiamate a `_StringRelease`*: invariato dal §27 (−5,4%), non c'è stato lavoro su questo.
+
+**Ancora non fatto della tappa 5:** SSA, eliminazione dei controlli sui limiti, cancellazione di coppie retain/release attraverso le chiamate, linear scan vero.
+
+Verifiche: `unit.sh` 83 test (tre nuovi: registri attraverso una chiamata, copia morta, uscita rapida); `check.sh --self` (36 programmi, auto-ricompilazione identica, 3072 routine); `suite.sh` (1210 e 6369 test, stesso resoconto); `workloads.sh` (33 esecuzioni identiche).
