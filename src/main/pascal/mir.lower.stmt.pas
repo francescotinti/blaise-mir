@@ -718,7 +718,38 @@ var
   Field: TFieldInfo;
   PlaceType: TTypeDesc;
   Op: TMirOp;
+  Sub: TStringSubscriptExpr;
+  Arr: TTypeDesc;
 begin
+  if (ACall.Args.Count >= 1) and (ACall.Args.Count <= 2) and (not ACall.IsPointerStepScaled) and
+     (ACall.Args.Items[0] is TStringSubscriptExpr) and
+     (TStringSubscriptExpr(ACall.Args.Items[0]).StrExpr.ResolvedType <> nil) and
+     (TStringSubscriptExpr(ACall.Args.Items[0]).IndexExpr <> nil) and
+     ((TStringSubscriptExpr(ACall.Args.Items[0]).StrExpr.ResolvedType.Kind = tyDynArray) or
+      IsPlainStaticArray(TStringSubscriptExpr(ACall.Args.Items[0]).StrExpr.ResolvedType)) and
+     (KindOf(ElemTypeOf(TStringSubscriptExpr(ACall.Args.Items[0]).StrExpr.ResolvedType)) = vkInt) then
+  begin
+    { an integer element of an array: its place, found and checked once,
+      then the step, then the element read, changed and written at its
+      width }
+    Sub := TStringSubscriptExpr(ACall.Args.Items[0]);
+    if not QuietIndex(Sub.IndexExpr) then
+      Unsupported('array index that may call');
+    Addr := ArrayStorage(Sub.StrExpr, Arr);
+    Addr := ElemAddr(Addr, Arr, LowerInt(Sub.IndexExpr, 'array index'));
+    PlaceType := ElemTypeOf(Arr);
+    if Addr.IsReg then
+      Addr := B.R(B.Copy(mtPtr, Addr), mtPtr);
+    if ACall.Args.Count = 2 then
+      Step := LowerInt(TASTExpr(ACall.Args.Items[1]), 'step')
+    else
+      Step := B.Imm(1, mtI64);
+    Old := LoadAt(Dup(Addr), PlaceType, 'place');
+    if AIsInc then Op := moAdd else Op := moSub;
+    StoreAt(Dup(Addr), PlaceType, B.R(B.Binary(Op, mtI64, Old, Step), mtI64), False,
+      False, 'Inc or Dec');
+    Exit;
+  end;
   if (ACall.Args.Count >= 1) and (ACall.Args.Count <= 2) and (not ACall.IsPointerStepScaled) and
      (IsFieldPlace(TASTExpr(ACall.Args.Items[0])) or
       IsGlobalPlace(TASTExpr(ACall.Args.Items[0]))) then

@@ -364,7 +364,7 @@ begin
     Lit := TArrayLiteralExpr(AExpr);
     { a list of objects or pointers written at the call is not covered:
       only one received or held in a dynamic array is passed on }
-    if Lit.IsConstArray or not OpenElemCovered(Elem) then
+    if Lit.IsConstArray or not (OpenElemCovered(Elem) or (Elem.Kind = tyClass)) then
       Unsupported('open-array argument to ' + AName + ' of a kind not covered');
     Size := Elem.RawSize();
     Inc(FRecTemps);
@@ -380,7 +380,15 @@ begin
       if Op.Typ <> ValueType(Elem, 'element') then
         Unsupported('open-array argument to ' + AName + ' with an element of another type');
       if FOwned then
-        HoldTemp(Op, Elem);
+      begin
+        { an object made for the list lives to the end of the statement,
+          where what was made last is given back first (upstream's
+          DeferNativeRelease) }
+        if Elem.Kind = tyClass then
+          HoldForStatement(Op, Elem)
+        else
+          HoldTemp(Op, Elem);
+      end;
       { the list borrows what it holds }
       StoreAt(B.R(B.Binary(moAdd, mtPtr, B.R(A, mtPtr), B.Imm(I * Size, mtPtr)), mtPtr),
         Elem, Dup(Op), False, True, 'element');
