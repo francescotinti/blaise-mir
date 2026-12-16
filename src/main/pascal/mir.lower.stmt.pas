@@ -412,6 +412,8 @@ var
   IndexExpr, ValueExpr: TASTExpr;
   Local: TLocal;
   GlobalName: string;
+  Uniq: Int;
+  LFail, LOk, LChk: string;
 
   function Storage(): TMirOperand;
   var
@@ -468,6 +470,46 @@ begin
       Addr := B.R(B.Binary(moAdd, mtPtr, ReadVar(Local),
         B.R(B.Convert(moBitcast, mtPtr, Idx), mtPtr)), mtPtr);
       B.Store(mtI8, Value, Addr);
+      Exit;
+    end;
+    if (Local <> nil) and (Local.Desc <> nil) and (Local.Desc.Kind = tyString) and
+       ((Local.Slot <> '') or Local.ByRef) and (not Local.IsConst) and (not Local.IsOpen) then
+    begin
+      { a character of a string variable: the index, the byte, then the
+        string made this variable's alone (the runtime copies one that is
+        shared), put back in its place, checked and written }
+      Idx := LowerInt(ASub.IndexExpr, 'string index');
+      if (ASub.ValueExpr is TFuncCallExpr) and
+         IsBuiltinCall(TFuncCallExpr(ASub.ValueExpr), 'Chr') and
+         (TFuncCallExpr(ASub.ValueExpr).Args.Count = 1) then
+        Value := LowerInt(TASTExpr(TFuncCallExpr(ASub.ValueExpr).Args.Items[0]),
+          'byte stored in a string')
+      else if (ASub.ValueExpr is TStringLiteral) and
+              (Length(TStringLiteral(ASub.ValueExpr).Value) = 1) then
+        Value := B.Imm(Ord(TStringLiteral(ASub.ValueExpr).Value[0]), mtI64)
+      else
+        Value := LowerInt(ASub.ValueExpr, 'byte stored in a string');
+      if Value.IsReg then
+        Value := B.R(B.Convert(moTrunc, mtI8, Value), mtI8)
+      else
+        Value := B.Imm(WrapConst(Value.Value, 1, False), mtI8);
+      Addr := AddrOf(Local);
+      Uniq := B.Call('_StringUnique', mtPtr, [B.R(B.Load(mtPtr, Addr), mtPtr)]);
+      B.Store(mtPtr, B.R(Uniq, mtPtr), Dup(Addr));
+      LFail := NewLabel('rngfail');
+      LOk := NewLabel('rngok');
+      LChk := NewLabel('rngchk');
+      Branch(B.R(B.Compare(moICmp, mcEq, B.R(Uniq, mtPtr), B.Imm(0, mtPtr)), mtI8), LFail, LChk);
+      StartBlock(LChk);
+      Branch(B.R(B.Compare(moICmp, mcULt, Dup(Idx),
+        B.R(B.Load(mtI64, B.R(B.Binary(moAdd, mtPtr, B.R(Uniq, mtPtr), B.Imm(-8, mtPtr)), mtPtr)),
+          mtI64)), mtI8), LOk, LFail);
+      StartBlock(LFail);
+      B.CallList('_Raise_RangeError', mtVoid, FNoArgs);
+      Jump(LOk);
+      StartBlock(LOk);
+      B.Store(mtI8, Value, B.R(B.Binary(moAdd, mtPtr, B.R(Uniq, mtPtr),
+        B.R(B.Convert(moBitcast, mtPtr, Dup(Idx)), mtPtr)), mtPtr));
       Exit;
     end;
     if (Local = nil) or (Local.Desc = nil) or

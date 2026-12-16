@@ -1054,3 +1054,20 @@ Programmi di prova: `openarr2`, `openarr3`, `openarr4` (ordine di valutazione), 
 Verifiche: `unit.sh` 90 test; `check.sh --self` (il compilatore, 3194 routine dall'IR, si ricompila identico; stessi blocchi; frame 957760 byte contro 1274240); `suite.sh` — che qui è la verifica vera, perché esegue proprio le routine appena passate all'IR: stesso resoconto nelle due build (libreria 1210 test OK; compilatore 6369 test con l'unico fallimento di upstream); `workloads.sh` 33 esecuzioni identiche.
 
 Restano, in ordine di frequenza: parametri e valori `class of` (circa 130), routine senza corpo ordinario (82, le atomiche), scrittura di un carattere in una stringa ricevuta per riferimento (57), metodi di record (93), membri di una globale (48), parametri `var` di array fissi (58), closure che catturano variabili (44).
+
+## 50. Riferimenti a classe, caratteri nelle stringhe, e un difetto nelle routine annidate (16 dicembre 2026)
+
+Secondo incremento sulla misura delle due suite: da 936 a **803** routine lasciate a upstream (758 e 45).
+
+- **Riferimenti a classe (`class of`) come valori.** Il valore è l'indirizzo di `typeinfo_<classe>`: un puntatore semplice, niente di contato. Parametri, locali, risultati, campi, il nome di una classe usato come valore, il confronto `=`/`<>` (anche con `nil`), che upstream fa sulle metà basse a 32 bit e l'IR ripete. La chiamata attraverso un riferimento a classe (`C.Create()`) resta a upstream.
+- **Scrittura di un carattere in una variabile stringa** (`S[I] := …` su una locale, su `Result`, su un parametro `var`): indice, byte, poi `_StringUnique` sulla stringa, rimessa al suo posto, controllo (stringa vuota o indice oltre la lunghezza: `_Raise_RangeError`) e scrittura.
+- **Un difetto che c'era già.** Una routine annidata che usa un parametro `var` o `out` della routine che la contiene riceve da upstream il posto del frame che tiene l'indirizzo, e lo segue due volte; l'IR le passava l'indirizzo stesso. Nel compilatore il caso non c'è, quindi l'auto-ricompilazione non poteva vederlo; l'ha visto `suite.sh` appena `TScramServer.HandleClientFinal` è passata all'IR (errore di segmentazione nel runner della libreria). Ora l'IR tiene l'indirizzo in un posto del frame e passa quello. Il programma `nestedref` lo copre: con la build precedente va in errore di segmentazione, ora dà l'uscita e i blocchi di upstream. **Le build pubblicate prima di questo commit hanno il difetto** per i programmi con quella forma.
+- **Un errore mio nel commit precedente**, già corretto in `d660985`: il nuovo programma di prova aveva preso il nome di uno esistente (`builtins2`) e l'aveva sostituito.
+
+Programmi di prova: `classrefs`, `strwrite` (anche i due errori di indice), `nestedref`.
+
+Verifiche: `unit.sh` 90 test; `check.sh --self` (64 programmi con gli stessi blocchi; il compilatore, 3194 routine dall'IR, si ricompila identico); `suite.sh` stesso resoconto nelle due build (libreria 1210 test OK; compilatore 6369 test con l'unico fallimento di upstream); `workloads.sh` 33 esecuzioni identiche.
+
+Da notare, non verificato oltre: upstream confronta i riferimenti a classe a 32 bit (`cmpl`); con indirizzi oltre i 4 GB due classi diverse potrebbero risultare uguali. Possibile segnalazione, da verificare prima.
+
+Restano (803): routine senza corpo ordinario (82, le atomiche), metodi di record (`TAtomicInt64`, `TUuid`, `TRandom`: circa 94), membri di una globale (48), built-in (`Move`, `FillByte`, `Sleep`, `GetTempFileName`, `DoubleToStr`: circa 41), parametri `var` di array fissi (circa 60), closure che catturano variabili (44), una globale `GHandler` ancora ambigua (24), cast `Int32` di un puntatore (19), chiamate attraverso un riferimento a classe (15), e una coda di casi singoli.

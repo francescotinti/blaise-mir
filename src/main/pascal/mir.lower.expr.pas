@@ -316,6 +316,20 @@ begin
   else
     if Unsigned then Cond := mcUGe else Cond := mcSGe;
   end;
+  if (L.Typ = mtPtr) and ((LT.Kind = tyMetaClass) or (RT.Kind = tyMetaClass)) then
+  begin
+    { upstream compares class references on their low halves }
+    if not (AExpr.Op in [boEQ, boNE]) then
+      Unsupported('ordering of class references');
+    if L.IsReg then
+      L := Low32(B.R(B.Convert(moBitcast, mtI64, L), mtI64))
+    else
+      L := B.Imm(WrapConst(L.Value, 4, False), mtI32);
+    if R.IsReg then
+      R := Low32(B.R(B.Convert(moBitcast, mtI64, R), mtI64))
+    else
+      R := B.Imm(WrapConst(R.Value, 4, False), mtI32);
+  end;
   if L.Typ = mtI64 then
   begin
     if IsWideType(LT) or IsWideType(RT) then
@@ -876,6 +890,16 @@ begin
     Id := TIdentExpr(AExpr);
     if Id.LoweredExpr <> nil then
       Unsupported('property read ' + Id.Name);
+    if Id.IsMetaclassRef then
+    begin
+      { a class named as a value: where its type information is }
+      if (Id.ResolvedType is TMetaClassTypeDesc) and
+         (TMetaClassTypeDesc(Id.ResolvedType).BaseClass <> nil) and
+         (TMetaClassTypeDesc(Id.ResolvedType).BaseClass.Kind = tyClass) then
+        Exit(B.R(B.SymAddr('typeinfo_' +
+          ClassStem(TMetaClassTypeDesc(Id.ResolvedType).BaseClass)), mtPtr));
+      Unsupported('class reference ' + Id.Name);
+    end;
     if Id.IsConstant then
     begin
       if KindOf(Id.ResolvedType) = vkBool then

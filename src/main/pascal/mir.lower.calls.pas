@@ -692,6 +692,8 @@ end;
 function TLowerCalls.CaptureAddress(const AName, ACallee: string): TMirOperand;
 var
   V: TLocal;
+  I: Int;
+  IsRefParam: Boolean;
 begin
   if SameText(AName, 'Self') then
   begin
@@ -708,7 +710,25 @@ begin
   if (V = nil) or (V.Desc = nil) or
      ((KindOf(V.Desc) = vkNone) and not IsManaged(V.Desc)) or (V.Desc.Kind = tyRecord) then
     Unsupported('variable ' + AName + ' captured by ' + ACallee);
-  if V.ByRef then
+  IsRefParam := False;
+  for I := 0 to FDecl.Params.Count - 1 do
+    if SameText(TMethodParam(FDecl.Params.Items[I]).ParamName, AName) and
+       (TMethodParam(FDecl.Params.Items[I]).IsVarParam or
+        TMethodParam(FDecl.Params.Items[I]).IsOutParam) then
+      IsRefParam := True;
+  if V.ByRef and IsRefParam then
+  begin
+    { a var or out parameter: upstream hands the nested routine the place
+      in the frame that holds the caller's address, and the nested routine
+      follows it twice }
+    if V.Slot <> '' then
+      Unsupported('variable ' + AName + ' captured by ' + ACallee);
+    Inc(FRecTemps);
+    B.AddSlot('cp' + IntToStr(FRecTemps), 8, 8);
+    Result := B.R(B.SlotAddr('cp' + IntToStr(FRecTemps)), mtPtr);
+    B.Store(mtPtr, B.R(V.Reg, mtPtr), Dup(Result));
+  end
+  else if V.ByRef then
     Result := B.R(V.Reg, mtPtr)
   else if V.Slot <> '' then
     Result := B.R(B.SlotAddr(V.Slot), mtPtr)
