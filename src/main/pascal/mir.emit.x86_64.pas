@@ -71,6 +71,11 @@ type
     procedure LoadTo(AOperand: TMirOperand; const AReg: string);
     function Direct(AOperand: TMirOperand): string;
     procedure Jump(const ATarget: string);
+    procedure Keep(ADest: Int);
+    function InMachine(AReg: Int): Boolean;
+    function At(AOperand: TMirOperand): string;
+    function CopyInPlace(AInstr: TMirInstr): Boolean;
+    function UpdateInPlace(AInstr: TMirInstr; AVar: Int): Boolean;
     procedure Compare(AInstr: TMirInstr);
     procedure EmitBranchOn(ACompare, ABranch: TMirInstr);
     procedure ZeroExtend(ATyp: TMirType);
@@ -171,10 +176,19 @@ begin
   begin
     if AOperand.IsReg and (FInRax = AOperand.Reg) then
       Exit;
+    if AOperand.IsReg and FHomes.Transient[AOperand.Reg] then
+      Unsupported('a transient register that is no longer at hand');
     FInRax := -1;
     if AOperand.IsReg then
       FInRax := AOperand.Reg;
-  end;
+  end
+  else if AOperand.IsReg and (FInRax = AOperand.Reg) then
+  begin
+    Ins('movq %rax, ' + AReg);
+    Exit;
+  end
+  else if AOperand.IsReg and FHomes.Transient[AOperand.Reg] then
+    Unsupported('a transient register that is no longer at hand');
   if AOperand.IsReg then
     Ins('movq ' + Home(AOperand.Reg) + ', ' + AReg)
   else if (AOperand.Value >= -2147483648) and (AOperand.Value <= 2147483647) then
@@ -184,18 +198,110 @@ begin
 end;
 
 { The operand as an instruction can take it without a register of its own:
-  a constant of 32 bits or a value that lives in a machine register.  '' for
-  one that has to be loaded. }
+  a constant of 32 bits or the place where a value lives.  '' for one that
+  has to be loaded. }
 function TEmitter.Direct(AOperand: TMirOperand): string;
 begin
   Result := '';
   if AOperand.IsReg then
   begin
-    if (FHomes.Cell[AOperand.Reg] >= 0) and (FHomes.Machine[FHomes.Cell[AOperand.Reg]] >= 0) then
+    { a machine register or a place in the frame: the instructions that ask
+      take either }
+    if FHomes.Cell[AOperand.Reg] >= 0 then
       Result := Home(AOperand.Reg);
   end
   else if (AOperand.Value >= -2147483648) and (AOperand.Value <= 2147483647) then
     Result := '$' + IntToStr(AOperand.Value);
+end;
+
+{ Stores the working register as the value of ADest, unless the next
+  instruction takes it from there and nothing else reads it. }
+procedure TEmitter.Keep(ADest: Int);
+begin
+  if not FHomes.Transient[ADest] then
+    Ins('movq %rax, ' + Home(ADest));
+end;
+
+function TEmitter.InMachine(AReg: Int): Boolean;
+begin
+  Result := (FHomes.Cell[AReg] >= 0) and (FHomes.Machine[FHomes.Cell[AReg]] >= 0);
+end;
+
+{ Where an instruction can read the operand: the working register when it
+  is there, else as Direct says. }
+function TEmitter.At(AOperand: TMirOperand): string;
+begin
+  if AOperand.IsReg and (FInRax = AOperand.Reg) then
+    Result := '%rax'
+  else
+    Result := Direct(AOperand);
+end;
+
+function IsMemory(const APlace: string): Boolean;
+begin
+  Result := (Length(APlace) > 0) and (APlace[Length(APlace) - 1] = ')');
+end;
+
+{ A copy of a whole word made in one move, from where the value is to where
+  it goes, the working register left alone.  False when it takes two. }
+function TEmitter.CopyInPlace(AInstr: TMirInstr): Boolean;
+var
+  S: TMirOperand;
+  Src: string;
+begin
+  Result := False;
+  S := AInstr.Arg(0);
+  if (AInstr.Dest < 0) or FHomes.Transient[AInstr.Dest] or
+     not (AInstr.Typ in [mtI64, mtPtr]) or not (S.Typ in [mtI64, mtPtr]) then
+    Exit;
+  if S.IsReg and ((FInRax = S.Reg) or (S.Reg = AInstr.Dest)) then
+    Exit;
+  Src := Direct(S);
+  if (Src = '') or (IsMemory(Src) and not InMachine(AInstr.Dest)) then
+    Exit;
+  Ins('movq ' + Src + ', ' + Home(AInstr.Dest));
+  if FInRax = AInstr.Dest then
+    FInRax := -1;
+  Result := True;
+end;
+
+{ AVar := AVar op X, computed where AVar lives.  AInstr is the operation,
+  whose result nothing reads but the copy into AVar.  False when it cannot
+  be done in one instruction; nothing is emitted then. }
+function TEmitter.UpdateInPlace(AInstr: TMirInstr; AVar: Int): Boolean;
+var
+  A, B: TMirOperand;
+  Src, Op: string;
+begin
+  Result := False;
+  A := AInstr.Arg(0);
+  B := AInstr.Arg(1);
+  if not (A.IsReg and (A.Reg = AVar)) then
+  begin
+    if (AInstr.Op = moSub) or not (B.IsReg and (B.Reg = AVar)) then
+      Exit;
+    A := AInstr.Arg(1);
+    B := AInstr.Arg(0);
+  end;
+  if B.IsReg and (B.Reg = AVar) then
+    Exit;
+  if not (A.Typ in [mtI64, mtPtr]) or not (B.Typ in [mtI64, mtPtr]) then
+    Exit;
+  Src := At(B);
+  if (Src = '') or (IsMemory(Src) and not InMachine(AVar)) then
+    Exit;
+  case AInstr.Op of
+    moAdd: Op := 'addq ';
+    moSub: Op := 'subq ';
+    moAnd: Op := 'andq ';
+    moOr:  Op := 'orq ';
+  else
+    Op := 'xorq ';
+  end;
+  Ins(Op + Src + ', ' + Home(AVar));
+  if FInRax = AVar then
+    FInRax := -1;
+  Result := True;
 end;
 
 { A jump, unless the target is the block that comes next. }
@@ -220,7 +326,7 @@ begin
   if AInstr.Dest >= 0 then
   begin
     ZeroExtend(AInstr.Typ);
-    Ins('movq %rax, ' + Home(AInstr.Dest));
+    Keep(AInstr.Dest);
   end;
   FInRax := AInstr.Dest;
 end;
@@ -255,16 +361,26 @@ end;
 procedure TEmitter.EmitBinary(AInstr: TMirInstr);
 var
   Src: string;
+  A, B: TMirOperand;
 begin
   CheckType(AInstr.Typ);
-  LoadTo(AInstr.Arg(0), '%rax');
+  A := AInstr.Arg(0);
+  B := AInstr.Arg(1);
+  { when the order does not matter, the operand at hand goes first }
+  if (AInstr.Op in [moAdd, moMul, moAnd, moOr, moXor]) and B.IsReg and (FInRax = B.Reg) and
+     not (A.IsReg and (A.Reg = B.Reg)) then
+  begin
+    A := AInstr.Arg(1);
+    B := AInstr.Arg(0);
+  end;
+  LoadTo(A, '%rax');
   FInRax := -1;
   Src := '';
   if AInstr.Op in [moAdd, moSub, moMul, moAnd, moOr, moXor] then
   begin
     { the second operand where it is, when the instruction can take it there }
-    Src := Direct(AInstr.Arg(1));
-    if (AInstr.Op = moMul) and (not AInstr.Arg(1).IsReg) and (Src <> '') then
+    Src := Direct(B);
+    if (AInstr.Op = moMul) and (not B.IsReg) and (Src <> '') then
     begin
       Ins('imulq ' + Src + ', %rax, %rax');
       StoreDest(AInstr);
@@ -272,20 +388,20 @@ begin
     end;
   end
   else if (AInstr.Op in [moShl, moLShr, moAShr]) and (AInstr.Typ = mtI64) and
-          (not AInstr.Arg(1).IsReg) and (AInstr.Arg(1).Value >= 0) and (AInstr.Arg(1).Value <= 63) then
+          (not B.IsReg) and (B.Value >= 0) and (B.Value <= 63) then
   begin
     case AInstr.Op of
-      moShl:  Ins('shlq $' + IntToStr(AInstr.Arg(1).Value) + ', %rax');
-      moLShr: Ins('shrq $' + IntToStr(AInstr.Arg(1).Value) + ', %rax');
+      moShl:  Ins('shlq $' + IntToStr(B.Value) + ', %rax');
+      moLShr: Ins('shrq $' + IntToStr(B.Value) + ', %rax');
     else
-      Ins('sarq $' + IntToStr(AInstr.Arg(1).Value) + ', %rax');
+      Ins('sarq $' + IntToStr(B.Value) + ', %rax');
     end;
     StoreDest(AInstr);
     Exit;
   end;
   if Src = '' then
   begin
-    LoadTo(AInstr.Arg(1), '%rcx');
+    LoadTo(B, '%rcx');
     Src := '%rcx';
   end;
   case AInstr.Op of
@@ -361,7 +477,19 @@ end;
 procedure TEmitter.Compare(AInstr: TMirInstr);
 var
   Src: string;
+  A: TMirOperand;
 begin
+  { a value that has a place is compared there }
+  A := AInstr.Arg(0);
+  if A.IsReg and (A.Typ in [mtI64, mtPtr]) and (FInRax <> A.Reg) and (FHomes.Cell[A.Reg] >= 0) then
+  begin
+    Src := At(AInstr.Arg(1));
+    if (Src <> '') and not (IsMemory(Src) and not InMachine(A.Reg)) then
+    begin
+      Ins('cmpq ' + Src + ', ' + Home(A.Reg));
+      Exit;
+    end;
+  end;
   LoadTo(AInstr.Arg(0), '%rax');
   if AInstr.Arg(0).Typ in [mtI64, mtPtr] then
   begin
@@ -430,7 +558,6 @@ begin
   First := 0;
   if AInstr.Op = moCallInd then
     First := 1;     { the callee comes before the arguments }
-  FInRax := -1;
   { the seventh argument onwards goes on the stack, the seventh lowest, in
     a block that keeps the stack aligned to 16 }
   OnStack := 0;
@@ -493,6 +620,7 @@ begin
   else
     case AInstr.Op of
       moCopy:
+        if not CopyInPlace(AInstr) then
         begin
           LoadTo(AInstr.Arg(0), '%rax');
           StoreDest(AInstr);
@@ -518,13 +646,13 @@ begin
           for I := 0 to FFunc.Slots.Count - 1 do
             if TMirSlot(FFunc.Slots.Items[I]).Name = AInstr.Sym then
               Ins('leaq ' + IntToStr(FSlotOfs[I]) + '(%rbp), %rax');
-          Ins('movq %rax, ' + Home(AInstr.Dest));
+          Keep(AInstr.Dest);
           FInRax := AInstr.Dest;
         end;
       moSymAddr:
         begin
           Ins('leaq ' + AInstr.Sym + '(%rip), %rax');
-          Ins('movq %rax, ' + Home(AInstr.Dest));
+          Keep(AInstr.Dest);
           FInRax := AInstr.Dest;
         end;
       moLoad:
@@ -538,7 +666,7 @@ begin
           else
             Ins('movq (%rax), %rax');
           end;
-          Ins('movq %rax, ' + Home(AInstr.Dest));
+          Keep(AInstr.Dest);
           FInRax := AInstr.Dest;
         end;
       moStore:
@@ -606,7 +734,8 @@ begin
   { only these leave in rax a value FInRax describes }
   if not (MirIsIntBinary(AInstr.Op) or
           (AInstr.Op in [moCopy, moSExt, moZExt, moTrunc, moBitcast, moICmp, moLine,
-                         moSlotAddr, moSymAddr, moLoad, moStore, moCondBr])) then
+                         moSlotAddr, moSymAddr, moLoad, moStore, moCondBr, moCall, moCallInd,
+                         moRetain, moRelease])) then
     FInRax := -1;
 end;
 
@@ -716,6 +845,18 @@ begin
     while J < Blk.Instrs.Count do
     begin
       Ins1 := Blk.Instr(J);
+      if (Ins1.Op in [moAdd, moSub, moAnd, moOr, moXor]) and (Ins1.Dest >= 0) and
+         FHomes.Transient[Ins1.Dest] and (Ins1.Typ in [mtI64, mtPtr]) then
+      begin
+        { transient: the instruction after it is its one reader }
+        Ins2 := Blk.Instr(J + 1);
+        if (Ins2.Op = moCopy) and (Ins2.Typ in [mtI64, mtPtr]) and (Ins2.Dest >= 0) and
+           (not FHomes.Transient[Ins2.Dest]) and UpdateInPlace(Ins1, Ins2.Dest) then
+        begin
+          J := J + 2;
+          Continue;
+        end;
+      end;
       if (Ins1.Op = moICmp) and (J + 1 < Blk.Instrs.Count) and (Ins1.Dest >= 0) and
          (FUses[Ins1.Dest] = 1) then
       begin

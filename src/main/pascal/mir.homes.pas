@@ -23,6 +23,11 @@ unit mir.homes;
   own result is placed before that.
 
   The cells used most, counted with the loops they are in, are then kept in
+  A register read once, by the instruction right after the one that defines
+  it and as the operand that instruction takes first, needs no cell at all:
+  the emitters leave a result in their working register, and it is still
+  there.  Such a register is Transient.
+
   machine registers instead of the frame: MIR_MACHINE_REGS of them, the
   registers a call preserves, so that nothing has to be saved around a call.
   The exception frame saves those registers too, and an exception coming
@@ -47,7 +52,10 @@ var
 type
   TMirHomes = class
   public
-    Cell: array of Int;     { the cell of each register; -1 for one never defined }
+    Cell: array of Int;     { the cell of each register; -1 for one never defined
+                              and for a transient one }
+    Transient: array of Boolean; { per register: lives only in the emitter's
+                              working register, between two instructions }
     Count: Int;             { cells in all }
     Machine: array of Int;  { per cell: the machine register it lives in, 0 to
                               MIR_MACHINE_REGS - 1, or -1 for the frame }
@@ -60,7 +68,33 @@ type
     procedure Promote(AFunc: TMirFunction; AFirstPool: Int);
   end;
 
+{ True when AInstr takes register AReg as the operand an emitter loads into
+  its working register first, and reads it nowhere else. }
+function MirTakesFirst(AInstr: TMirInstr; AReg: Int): Boolean;
+
 implementation
+
+function MirTakesFirst(AInstr: TMirInstr; AReg: Int): Boolean;
+var
+  K, Times: Int;
+begin
+  Result := False;
+  Times := 0;
+  for K := 0 to AInstr.Args.Count - 1 do
+    if AInstr.Arg(K).IsReg and (AInstr.Arg(K).Reg = AReg) then
+      Inc(Times);
+  if Times <> 1 then
+    Exit;
+  if AInstr.Op = moCall then
+    { the arguments go to their registers one by one, the working register
+      untouched; an argument on the stack passes through it }
+    Result := AInstr.Args.Count <= 6
+  else if MirIsIntBinary(AInstr.Op) or
+          (AInstr.Op in [moCopy, moSExt, moZExt, moTrunc, moBitcast, moICmp, moLoad, moStore,
+                         moCondBr, moRet, moRetain, moRelease]) then
+    Result := (AInstr.Arg(0).IsReg and (AInstr.Arg(0).Reg = AReg)) or
+              (AInstr.Op in [moAdd, moMul, moAnd, moOr, moXor]);   { either operand }
+end;
 
 { Chooses the cells that live in machine registers. }
 procedure TMirHomes.Promote(AFunc: TMirFunction; AFirstPool: Int);
@@ -148,7 +182,7 @@ begin
       { saving and restoring a register costs two moves: a cell used less
         than that is better left in the frame }
       Best := -1;
-      W := 3;
+      W := 1;
       for C := 0 to Count - 1 do
         if (Machine[C] < 0) and (Weight[C] > W) and ((not HasTry) or (C >= AFirstPool)) then
         begin
@@ -174,7 +208,7 @@ end;
 
 constructor TMirHomes.Create(AFunc: TMirFunction);
 var
-  DefBlock, DefPos, LastUse, Free: array of Int;
+  DefBlock, DefPos, LastUse, Free, Reads: array of Int;
   Own: array of Boolean;
   N, I, J, K, R, FreeCount, Next, First: Int;
   Blk: TMirBlock;
@@ -188,8 +222,12 @@ begin
   SetLength(LastUse, N);
   SetLength(Free, N);
   SetLength(Own, N);
+  SetLength(Reads, N);
+  SetLength(Transient, N);
   for R := 0 to N - 1 do
   begin
+    Reads[R] := 0;
+    Transient[R] := False;
     Cell[R] := -1;
     DefBlock[R] := -1;
     DefPos[R] := -1;
@@ -230,6 +268,7 @@ begin
         if not Op.IsReg then
           Continue;
         R := Op.Reg;
+        Inc(Reads[R]);
         if (DefBlock[R] <> I) or (DefPos[R] >= J) then
           Own[R] := True
         else if J > LastUse[R] then
@@ -237,6 +276,10 @@ begin
       end;
     end;
   end;
+  if MirHomesPromote then
+    for R := 0 to N - 1 do
+      if (not Own[R]) and (DefBlock[R] >= 0) and (Reads[R] = 1) and (LastUse[R] = DefPos[R] + 1) then
+        Transient[R] := MirTakesFirst(AFunc.Block(DefBlock[R]).Instr(LastUse[R]), R);
   Count := 0;
   for R := 0 to N - 1 do
     if Own[R] then
@@ -254,7 +297,7 @@ begin
     begin
       Ins := Blk.Instr(J);
       R := Ins.Dest;
-      if (R >= 0) and (not Own[R]) then
+      if (R >= 0) and (not Own[R]) and (not Transient[R]) then
       begin
         if FreeCount > 0 then
         begin
@@ -270,7 +313,7 @@ begin
       for K := 0 to Ins.Args.Count - 1 do
       begin
         Op := Ins.Arg(K);
-        if Op.IsReg and (not Own[Op.Reg]) and (LastUse[Op.Reg] = J) then
+        if Op.IsReg and (not Own[Op.Reg]) and (not Transient[Op.Reg]) and (LastUse[Op.Reg] = J) then
         begin
           { read here for the last time: its cell is free from the next
             instruction on.  Marked, so that a register read twice by this
@@ -280,7 +323,7 @@ begin
           Inc(FreeCount);
         end;
       end;
-      if (R >= 0) and (not Own[R]) and (LastUse[R] = -1) then
+      if (R >= 0) and (not Own[R]) and (not Transient[R]) and (LastUse[R] = -1) then
       begin
         { defined and never read }
         Free[FreeCount] := Cell[R];
