@@ -1,0 +1,20 @@
+# Which unit each method of TSemanticAnalyser goes to: "layer  regular expression
+# on the method's name".  The first line that matches wins; a method no line
+# matches stays in the core, so a method upstream adds never breaks the split.
+# The layers are a chain of classes, in this order, each in a unit of its own:
+# a method may call any method of its own layer or of one below directly, and
+# one above through a declaration in the core.
+facts     ^(Is|Has)[A-Z]
+scope     ^(Lookup|Find|Define|Register)
+access    (Visible|Shadow)
+types     ^(Resolve|Infer|Same|Retype)
+consts    ^(Const|Fold|Eval)
+checks    ^(Check|Reject|Validate|Warn)
+xref      ^Note
+generics  ^(Instantiate|Subst|Bind)|Generic
+overloads ^(Arg[A-Z]|Pick|Gather|Widening|MinArity|Append.*Args|Transfer|Clone|ArrayLiteralScore)
+closures  (Anon|Capture|Arrow|Thunk|Nested)
+rewrite   ^Lower
+stmts     ^Analyse.*(Stmt|Assign|ProcCall|MethodCall$|Raise|Try|For|While|Repeat|Case|With|Exit|Write)
+exprs     ^Analyse.*(Expr|Access|Subscript|Literal|Lambda|Anon|Call|Cast|Arg)
+decls     ^Analyse
