@@ -48,7 +48,7 @@ type
     function ThreadLabel(const AName: string): string; virtual;
   end;
 
-  TValKind = (vkNone, vkInt, vkBool, vkPtr, vkFloat);
+  TValKind = (vkNone, vkInt, vkBool, vkPtr, vkFloat, vkF32);
 
   { A try statement being lowered: the finally block a jump out of it has to
     run, nil for a try/except. }
@@ -68,6 +68,9 @@ type
                            their kinds and offsets, as TMirSlot.Fields }
     Itab: Int;           { for an interface parameter: the register its
                            second word arrives in }
+    IsOpen: Boolean;     { an open-array parameter: Reg is where its
+                           elements start, the caller's and borrowed }
+    High: Int;           { for one, the register its last index arrives in }
   end;
 
   TLowerBase = class
@@ -192,6 +195,7 @@ type
     function LowerValueOf(AExpr: TASTExpr; ADest: TTypeDesc): TMirOperand; virtual; abstract;
     function ArrayStorage(AExpr: TASTExpr; out AArr: TTypeDesc): TMirOperand; virtual; abstract;
     function ElemAddr(AStorage: TMirOperand; AArr: TTypeDesc; AIdx: TMirOperand): TMirOperand; virtual; abstract;
+    function OpenArrayVar(AExpr: TASTExpr): TLocal; virtual; abstract;
   public
     FEnv: TMirEnv;                { not owned; may be nil }
     FAddrTaken: TStringList;      { not owned: the variables, in lower case,
@@ -207,6 +211,7 @@ function IsPlainRecord(AType: TTypeDesc): Boolean;
 function IsMethodPtr(AType: TTypeDesc): Boolean;
 function IsIntf(AType: TTypeDesc): Boolean;
 function IsPlainStaticArray(AType: TTypeDesc): Boolean;
+function CountedArrayFields(AType: TTypeDesc): string;
 function QuietIndex(AExpr: TASTExpr): Boolean;
 function IsManaged(AType: TTypeDesc): Boolean;
 function ArcKindOf(AType: TTypeDesc): TMirArcKind;
@@ -244,8 +249,11 @@ begin
     tyBoolean:
       Result := vkBool;
     tyDouble:
-      { a 64-bit float.  The 32-bit one is not covered. }
       Result := vkFloat;
+    tySingle:
+      { a 32-bit float: held, passed and converted to and from 64 bits,
+        which is where every computation is done }
+      Result := vkF32;
     tyPointer, tyPChar, tyNil, tyClass, tyString, tyDynArray:
       Result := vkPtr;
     tyProcedural:
@@ -287,6 +295,31 @@ begin
     (ElemTypeOf(AType) <> nil) and (KindOf(ElemTypeOf(AType)) <> vkNone) and
     (not (ElemTypeOf(AType).Kind in [tyClass, tyString, tyDynArray])) and
     not ArcTypeHasManagedContent(AType);
+end;
+
+{ For a fixed array of objects or strings that is not too long: its elements
+  as the counted fields of a record, in order, which is how upstream walks
+  them when the routine ends.  '' for any other type. }
+function CountedArrayFields(AType: TTypeDesc): string;
+var
+  E: TTypeDesc;
+  I, N: Int;
+begin
+  Result := '';
+  if (AType = nil) or (AType.Kind <> tyStaticArray) then
+    Exit;
+  E := ElemTypeOf(AType);
+  if (E = nil) or not (E.Kind in [tyClass, tyString]) or (E.RawSize() <> 8) then
+    Exit;
+  N := AType.RawSize() div 8;
+  if (N < 1) or (N > 64) then
+    Exit;
+  for I := 0 to N - 1 do
+  begin
+    if I > 0 then
+      Result := Result + ' ';
+    Result := Result + MirArcKindName(ArcKindOf(E)) + ' ' + IntToStr(I * 8);
+  end;
 end;
 
 { An index whose evaluation cannot change the array it indexes: free of
@@ -390,6 +423,8 @@ begin
     Exit(mtPtr);
   if KindOf(AType) = vkFloat then
     Exit(mtF64);
+  if KindOf(AType) = vkF32 then
+    Exit(mtF32);
   case ByteSizeOf(AType) of
     1: Result := mtI8;
     2: Result := mtI16;
@@ -507,6 +542,7 @@ begin
     vkBool: Result := mtI8;
     vkPtr:  Result := mtPtr;
     vkFloat: Result := mtF64;
+    vkF32:  Result := mtF32;
   else
     if AType = nil then
       Unsupported(AWhat + ' with no resolved type')
@@ -587,12 +623,27 @@ begin
         Unsupported('interface parameter ' + P.ParamName + ' that may be passed on the stack');
       for J := 0 to I - 1 do
         if IsIntf(TMethodParam(ADecl.Params.Items[J]).ResolvedType) or
-           (KindOf(TMethodParam(ADecl.Params.Items[J]).ResolvedType) = vkFloat) then
+           TMethodParam(ADecl.Params.Items[J]).IsOpenArray or
+           (KindOf(TMethodParam(ADecl.Params.Items[J]).ResolvedType) in [vkFloat, vkF32]) then
           Unsupported('interface parameter ' + P.ParamName + ' after one that is not one word');
       Continue;
     end;
     if P.IsOpenArray then
-      Unsupported('open-array parameter ' + P.ParamName);
+    begin
+      { two words: where the elements start, and the last index.  Only a
+        const one of strings, which the routine reads and never keeps. }
+      if (not P.IsConstParam) or P.IsVarParam or P.IsOutParam or
+         not (P.ResolvedType is TOpenArrayTypeDesc) or
+         (TOpenArrayTypeDesc(P.ResolvedType).ElementType = nil) or
+         (TOpenArrayTypeDesc(P.ResolvedType).ElementType.Kind <> tyString) then
+        Unsupported('open-array parameter ' + P.ParamName);
+      if (ADecl.CapturedVars <> nil) and (ADecl.CapturedVars.Count > 0) then
+        Unsupported('open-array parameter ' + P.ParamName + ' of a nested routine');
+      for J := 0 to ADecl.Params.Count - 1 do
+        if KindOf(TMethodParam(ADecl.Params.Items[J]).ResolvedType) in [vkFloat, vkF32] then
+          Unsupported('open-array parameter ' + P.ParamName + ' beside a float');
+      Continue;
+    end;
     if P.IsVarParam or P.IsOutParam then
       OwnedType(P.ResolvedType, 'var parameter ' + P.ParamName)
     else if P.IsConstParam or AIsCallee then

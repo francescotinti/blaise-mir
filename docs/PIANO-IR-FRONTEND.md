@@ -1006,3 +1006,17 @@ Programmi di prova: `methodptr2.pas` (188 blocchi allocati, 186 liberati in entr
 Verifiche: `unit.sh` 90 test; `check.sh --self` (53 programmi, auto-ricompilazione identica, stessi blocchi allocati e liberati); `suite.sh` (stesso resoconto nelle due build); `workloads.sh` (33 esecuzioni identiche).
 
 **Restano 16 routine** (99,5% dall'IR): 2 con `Format` di un float, 5 con array aperti, 4 con `Float32`, 3 legate alle closure, `CopyStream` (`Supports`) e `TElfObjectWriter.Finish` (array fisso locale di oggetti).
+
+## 47. `Float32`, array aperti e ultimi casi singoli: da 3178 a 3191 routine (16 dicembre 2026)
+
+- **`Float32`.** L'IR aveva già il tipo `f32`; mancava l'emettitore. Un valore a 32 bit sta dove starebbe un intero, nella metà bassa; nessuna operazione calcola su di esso tranne le due conversioni (`fptrunc` = `cvtsd2ss`, `fpext` = `cvtss2sd`): i calcoli si fanno a 64 bit, come in upstream. Parametro e argomento viaggiano nei registri `%xmm`. Nel lowering: parametri, locali, `Float32(X)`, lettura dove serve un valore a 64 bit (i due `SingleBits`, i due `HandleDirective`).
+- **Array aperti.** Il parametro sono due parole: dove iniziano gli elementi e l'ultimo indice. Lato chiamato: `High`, `Length`, `Low`, lettura di un elemento con il controllo dei limiti che upstream fa (indice senza segno minore dell'ultimo più uno); solo `const array of string`. Lato chiamante: solo un elenco di stringhe scritte nel programma, messe in un blocco del frame (upstream fa posto sullo stack). Un elemento calcolato non è accettato: upstream in quel caso prende un riferimento in più sul risultato di una chiamata e non lo rende, altra perdita da segnalare (`IndexStr`, `IndexText`, `JoinStr`, `DefinePointerAliases`, `RegisterBuiltins`).
+- **`Format` con un float a 64 bit**: etichetta 2 e i bit del valore (`FloatSigDigits`, `FloatToStrF`).
+- **Array fisso di oggetti o di stringhe come locale**: un blocco del frame i cui elementi sono rilasciati all'uscita in ordine, al posto che la variabile ha fra le altre, come upstream (`TElfObjectWriter.Finish`). Il programma di prova lo verifica con un distruttore che registra l'ordine.
+- **`Supports(Obj, IIntf, Dest)`**: `_ImplementsInterface`, poi `_GetItab`; riferimento all'oggetto, rilascio di ciò che la destinazione teneva, tabella e oggetto memorizzati in quest'ordine (`CopyStream`).
+
+Programmi di prova: `f32vals.pas`, `openarr.pas` (comprende l'indice fuori dai limiti), `tail2.pas`; stessa uscita e stessi blocchi di upstream. Il test unitario che si aspettava il rifiuto del `Float32` ora verifica le due conversioni.
+
+Verifiche: `unit.sh` 90 test; `check.sh --self` (56 programmi, auto-ricompilazione identica, stessi blocchi allocati e liberati); `suite.sh` (stesso resoconto nelle due build); `workloads.sh` (33 esecuzioni identiche).
+
+**Restano 3 routine**: `TPeLinker.CollectUnwindRanges` e le sue due closure.

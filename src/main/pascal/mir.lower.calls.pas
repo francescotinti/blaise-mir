@@ -25,6 +25,8 @@ type
     function MethodPtrArgument(AExpr: TASTExpr; const AName: string;
       ADest: TMirOperand = nil): TMirOperand;
     procedure AssignMethodPtr(ADest: TMirOperand; AExpr: TASTExpr);
+    function LowerSupports(AExpr: TSupportsExpr): TMirOperand;
+    procedure OpenArrayArgument(AExpr: TASTExpr; const AName: string; AOps: TObjectList);
     function MethodPtrPlace(AExpr: TASTExpr): TMirOperand;
     function IntfVar(AExpr: TASTExpr; const AName, AWhat: string): TLocal;
     function LowerIntfCall(const AObjName: string; AObjExpr: TASTExpr; AIsGlobal: Boolean;
@@ -282,7 +284,7 @@ begin
   Ret := mtVoid;
   if ARet <> nil then
   begin
-    if (KindOf(ARet) = vkNone) or (KindOf(ARet) = vkFloat) then
+    if KindOf(ARet) in [vkNone, vkFloat, vkF32] then
       Unsupported('interface call ' + AMethod + ' with a result of type ' + ARet.Name);
     Ret := OwnedType(ARet, 'result');
   end;
@@ -292,8 +294,8 @@ begin
     for I := 0 to N - 1 do
     begin
       P := TIntfParamInfo(Params.Items[I]);
-      if P.IsVar or P.IsOpenArray or (P.TypeDesc = nil) or (KindOf(P.TypeDesc) = vkNone) or
-         (KindOf(P.TypeDesc) = vkFloat) then
+      if P.IsVar or P.IsOpenArray or (P.TypeDesc = nil) or
+         (KindOf(P.TypeDesc) in [vkNone, vkFloat, vkF32]) then
         Unsupported('argument of a kind not covered in the interface call ' + AMethod);
       Op := LowerExpr(TASTExpr(AArgs.Items[I]));
       if Op.Typ <> ValueType(P.TypeDesc, 'argument') then
@@ -324,6 +326,83 @@ end;
   words, the routine's address and the object.  @Obj.Method builds them in
   a block of the frame, the object borrowed; a variable of this routine
   that holds such a value gives its own. }
+{ An argument for an open-array parameter: [A, B, C] with every element a
+  string written in the program.  The elements go in a block of the frame
+  (upstream makes room for them on the stack) and the call gets the block's
+  address and the last index.  Such strings are never counted, so nothing
+  is taken or given back.  Anything else, an element that is computed among
+  them, is not covered. }
+procedure TLowerCalls.OpenArrayArgument(AExpr: TASTExpr; const AName: string;
+  AOps: TObjectList);
+var
+  Lit: TArrayLiteralExpr;
+  I, A: Int;
+  Slot: string;
+  E: TASTExpr;
+begin
+  if not (AExpr is TArrayLiteralExpr) then
+    Unsupported('open-array argument to ' + AName + ' that is not a list of strings');
+  Lit := TArrayLiteralExpr(AExpr);
+  if Lit.IsConstArray or (Lit.Elements.Count = 0) then
+    Unsupported('open-array argument to ' + AName + ' that is not a list of strings');
+  for I := 0 to Lit.Elements.Count - 1 do
+  begin
+    E := TASTExpr(Lit.Elements.Items[I]);
+    if (not (E is TStringLiteral)) or TStringLiteral(E).IsCharCoerce then
+      Unsupported('open-array argument to ' + AName + ' that is not a list of strings');
+  end;
+  Inc(FRecTemps);
+  Slot := 'oa' + IntToStr(FRecTemps);
+  B.AddSlot(Slot, Lit.Elements.Count * 8, 8);
+  A := B.SlotAddr(Slot);
+  for I := 0 to Lit.Elements.Count - 1 do
+    B.Store(mtPtr, LowerExpr(TASTExpr(Lit.Elements.Items[I])),
+      B.R(B.Binary(moAdd, mtPtr, B.R(A, mtPtr), B.Imm(I * 8, mtPtr)), mtPtr));
+  AOps.Add(B.R(A, mtPtr));
+  AOps.Add(B.Imm(Lit.Elements.Count - 1, mtI64));
+end;
+
+{ Supports(Obj, IIntf, Dest): whether the object's class implements the
+  interface, and when it does Dest gets the object and the table of the
+  interface's methods for that class.  As upstream has it: the runtime is
+  asked, then asked for the table; the object gets a reference, what Dest
+  held gives its own back, the table is stored and then the object. }
+function TLowerCalls.LowerSupports(AExpr: TSupportsExpr): TMirOperand;
+var
+  Obj, Info: TMirOperand;
+  IV: TLocal;
+  Res, Tab, Yes: Int;
+  IsOne, Done: string;
+begin
+  if (AExpr.OutVarName = '') or AExpr.OutVarIsGlobal or (AExpr.ResolvedIntfType = nil) or
+     (AExpr.ResolvedIntfType.Kind <> tyInterface) or (AExpr.Obj.ResolvedType = nil) or
+     (AExpr.Obj.ResolvedType.Kind <> tyClass) then
+    Unsupported('Supports of a form not covered');
+  IV := IntfVar(nil, AExpr.OutVarName, 'Supports into something');
+  Obj := LowerExpr(AExpr.Obj);
+  if FOwned or (Obj.Typ <> mtPtr) or (not Obj.IsReg) then
+    Unsupported('Supports of a call''s result');
+  Info := B.R(B.SymAddr('typeinfo_' + ClassStem(AExpr.ResolvedIntfType)), mtPtr);
+  Res := B.Copy(mtI8, B.Imm(0, mtI8));
+  IsOne := NewLabel('supports');
+  Done := NewLabel('supported');
+  Yes := B.Call('_ImplementsInterface', mtI64, [Dup(Obj), Info]);
+  Branch(B.R(B.Compare(moICmp, mcNe, Low32(B.R(Yes, mtI64)), B.Imm(0, mtI32)), mtI8),
+    IsOne, Done);
+  StartBlock(IsOne);
+  Tab := B.Call('_GetItab', mtPtr, [Dup(Obj), Dup(Info)]);
+  B.Retain(akClass, Dup(Obj));
+  B.Release(akClass, B.R(B.Load(mtPtr, B.R(IV.Reg, mtPtr)), mtPtr));
+  B.Store(mtPtr, B.R(Tab, mtPtr),
+    B.R(B.Binary(moAdd, mtPtr, B.R(IV.Reg, mtPtr), B.Imm(8, mtPtr)), mtPtr));
+  B.Store(mtPtr, Dup(Obj), B.R(IV.Reg, mtPtr));
+  B.CopyTo(Res, mtI8, B.Imm(1, mtI8));
+  Jump(Done);
+  StartBlock(Done);
+  FCallOwned := False;
+  Result := B.R(Res, mtI8);
+end;
+
 { Where a variable of this routine or a field of Self keeps the two words
   of a 'procedure of object' value. }
 function TLowerCalls.MethodPtrPlace(AExpr: TASTExpr): TMirOperand;
@@ -649,6 +728,11 @@ begin
           TMethodParam(ADecl.Params.Items[I]), AName));
         Continue;
       end;
+      if TMethodParam(ADecl.Params.Items[I]).IsOpenArray then
+      begin
+        OpenArrayArgument(TASTExpr(AArgs.Items[I]), AName, Ops);
+        Continue;
+      end;
       if IsMethodPtr(TMethodParam(ADecl.Params.Items[I]).ResolvedType) then
       begin
         Ops.Add(MethodPtrArgument(TASTExpr(AArgs.Items[I]), AName));
@@ -723,7 +807,8 @@ function TLowerCalls.ClassStem(AType: TTypeDesc): string;
 var
   I: Int;
 begin
-  if (AType = nil) or (AType.Kind <> tyClass) or (AType.Name = '') or (FEnv = nil) then
+  if (AType = nil) or not (AType.Kind in [tyClass, tyInterface]) or (AType.Name = '') or
+     (FEnv = nil) then
     Unsupported('symbols of something that is not a class');
   Result := '';
   { an instance of a generic class has no unit in its name; a unit's dots
@@ -1079,6 +1164,12 @@ begin
         Tag := 0;
         V := LowerInt(Arg, 'Format argument');
       end
+      else if Arg.ResolvedType.Kind = tyDouble then
+      begin
+        { a 64-bit float goes as its bits }
+        Tag := 2;
+        V := LowerFloat(Arg, 'Format argument');
+      end
       else
         Unsupported('Format argument of another type');
       Block := B.R(B.SlotAddr(Slot), mtPtr);
@@ -1129,6 +1220,20 @@ begin
     if Name = 'trunc' then
       Exit(B.R(B.Convert(moFPToSI, mtI64, Arg), mtI64));
     Exit(B.R(B.Convert(moFPRound, mtI64, Arg), mtI64));
+  end;
+  if ACall.IsTypeCast and (ACall.Args.Count = 1) and (ACall.ResolvedType <> nil) and
+     (ACall.ResolvedType.Kind = tySingle) then
+  begin
+    { Float32(X): the 64-bit value rounded to 32 bits, or X itself }
+    if (ArgType <> nil) and (ArgType.Kind = tySingle) then
+    begin
+      Result := LowerExpr(TASTExpr(ACall.Args.Items[0]));
+      if FOwned or (Result.Typ <> mtF32) then
+        Unsupported('cast to ' + ACall.Name);
+      Exit;
+    end;
+    Arg := LowerFloat(TASTExpr(ACall.Args.Items[0]), 'cast to ' + ACall.Name);
+    Exit(B.R(B.Convert(moFPTrunc, mtF32, Arg), mtF32));
   end;
   if ACall.IsTypeCast and (ACall.Args.Count = 1) and (ACall.ResolvedType <> nil) and
      (ACall.ResolvedType.Kind = tyDouble) then
@@ -1374,6 +1479,17 @@ begin
     if KindOf(ArgType) = vkBool then
       Exit(B.Imm(Bound, mtI8));
     Exit(B.Imm(Bound, mtI64));
+  end;
+  if (not ACall.IsTypeCast) and (ArgType <> nil) and (ArgType.Kind = tyOpenArray) and
+     ((Name = 'length') or (Name = 'high') or (Name = 'low')) then
+  begin
+    { an open array carries its last index }
+    if Name = 'low' then
+      Exit(B.Imm(0, mtI64));
+    Result := B.R(B.Copy(mtI64, B.R(OpenArrayVar(TASTExpr(ACall.Args.Items[0])).High, mtI64)), mtI64);
+    if Name = 'length' then
+      Result := B.R(B.Binary(moAdd, mtI64, Result, B.Imm(1, mtI64)), mtI64);
+    Exit;
   end;
   if (not ACall.IsTypeCast) and (ArgType <> nil) and
      (ArgType.Kind in [tyDynArray, tyStaticArray]) and
