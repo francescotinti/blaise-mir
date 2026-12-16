@@ -19,7 +19,10 @@ type
     function Errors(const ASource: string): string;
     procedure AssertRejects(const AExpected, ASource: string);
     function Cells(const ASource: string): string;
+    function Machines(const ASource: string): string;
   published
+    procedure TestCellsOfALoopLiveInMachineRegisters;
+    procedure TestVariablesOfARoutineWithATryStayInTheFrame;
     procedure TestRegistersDeadInTheirBlockShareCells;
     procedure TestRegisterReadInAnotherBlockKeepsItsCell;
     procedure TestRegisterAssignedTwiceKeepsItsCell;
@@ -549,6 +552,77 @@ begin
   Result := Result + '/ ' + IntToStr(H.Count);
   H.Free();
   M.Free();
+end;
+
+{ Where each register of the first function lives: the number of its
+  machine register, or 'f' for the frame. }
+function TMirIrTests.Machines(const ASource: string): string;
+var
+  M: TMirModule;
+  H: TMirHomes;
+  I: Int;
+begin
+  M := ParseMirModule(ASource);
+  H := TMirHomes.Create(M.Func(0));
+  Result := '';
+  for I := 0 to M.Func(0).RegCount - 1 do
+  begin
+    if H.Machine[H.Cell[I]] >= 0 then
+      Result := Result + IntToStr(H.Machine[H.Cell[I]])
+    else
+      Result := Result + 'f';
+    if I < M.Func(0).RegCount - 1 then
+      Result := Result + ' ';
+  end;
+  H.Free();
+  M.Free();
+end;
+
+procedure TMirIrTests.TestCellsOfALoopLiveInMachineRegisters;
+begin
+  { the counter and the total are used in the loop, eight times as heavy:
+    they take the first registers; the parameter, read once, the frame }
+  AssertEquals('f 0 1 2 2', Machines('''
+    func @Sum(%0: i64): i64 {
+    entry:
+      %1 = copy i64 0
+      %2 = copy i64 0
+      br loop
+    loop:
+      %2 = add i64 %2, %1
+      %1 = add i64 %1, 1
+      %3 = icmp slt i64 %1, 10
+      condbr %3, loop, done
+    done:
+      %4 = add i64 %2, %0
+      ret i64 %4
+    }
+    '''));
+end;
+
+procedure TMirIrTests.TestVariablesOfARoutineWithATryStayInTheFrame;
+begin
+  { %1 is written inside the try and read after it: in a machine register
+    it would be stale once an exception came back.  The values of one
+    block are safe there, and the one used often enough takes a register. }
+  AssertEquals('f f 0 f f', Machines('''
+    func @Guarded(%0: i64): i64 {
+      slot $exc 512 16
+    entry:
+      %1 = copy i64 0
+      try $exc, body, caught
+    body:
+      %2 = add i64 %0, 1
+      %3 = add i64 %2, %2
+      %4 = add i64 %3, %2
+      %1 = add i64 %4, %3
+      br done
+    caught:
+      br done
+    done:
+      ret i64 %1
+    }
+    '''));
 end;
 
 procedure TMirIrTests.TestRegistersDeadInTheirBlockShareCells;

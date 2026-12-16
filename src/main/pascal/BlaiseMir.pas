@@ -23,7 +23,7 @@ uses
   blaise.codegen.native.driver,
   uUnitLoader, uUnitInterface, uUnitInterfaceIO, uSemanticExport,
   uConfig, uToolchain, uDebugOPDF, uDebugFacts,
-  mir.splice, mir.unwind, mir.instr, mir.print, mir.verify, mir.lower.base, mir.lower, mir.emit.x86_64;
+  mir.splice, mir.unwind, mir.instr, mir.print, mir.verify, mir.lower.base, mir.lower, mir.homes, mir.emit.x86_64;
 
 procedure Fail(const AMsg: string);
 begin
@@ -419,6 +419,9 @@ begin
       MirEnabled := True;
       MirReport := True;
     end
+    else if Arg = '--mir-no-registers' then
+      { every value in the frame: for finding a fault in the promotion }
+      MirHomesPromote := False
     else if Arg = '--mir-symbols' then
     begin
       { the label of every routine the IR wrote, for tools that watch them }

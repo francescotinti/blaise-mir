@@ -53,6 +53,10 @@ No upstream file is edited, but code compiled through the IR has to behave exact
 
 The plan this follows, the state of each stage and the design notes (try regions, records, the heap and debugger checks) are in [docs/PIANO-IR-FRONTEND.md](docs/PIANO-IR-FRONTEND.md), in Italian.
 
+## Registers
+
+The cells a routine uses most live in the machine registers a call preserves (`rbx`, `r12` to `r15`); in a routine with a `try` only values that live in one block do. `--mir-no-registers` keeps everything in the frame, to isolate a fault. Compiling the compiler takes 21.65 s of CPU with the IR routines against 21.39 s for upstream (24.20 s with everything in the frame).
+
 ## How much of the IR's code the checks run
 
 `./tests/suite.sh` builds upstream's own test suite twice, with upstream and through the IR, and requires the two runs to report the same, test by test. It reaches code the self-rebuild never runs (the arm64 backend, the Mach-O and PE writers, error paths). `--coverage` also counts the IR routines the suite executes, with `tests/ircoverage.sh` (gdb with Python) over the labels `blaise-mir --mir-symbols` prints.

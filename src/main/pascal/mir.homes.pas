@@ -20,22 +20,157 @@ unit mir.homes;
 
   The cell an instruction writes is never one of those it reads: a cell is
   given back after the instruction that last reads it, and the instruction's
-  own result is placed before that. }
+  own result is placed before that.
+
+  The cells used most, counted with the loops they are in, are then kept in
+  machine registers instead of the frame: MIR_MACHINE_REGS of them, the
+  registers a call preserves, so that nothing has to be saved around a call.
+  The exception frame saves those registers too, and an exception coming
+  back to a routine finds in them what they held when its try began.  So in
+  a routine with a try only the cells of the pool are promoted: a value that
+  lives in one block is never read after an exception has left that block,
+  where a variable written inside the try and read in its handler would be
+  stale.  Upstream promotes nothing in such a routine, for the same reason. }
 
 interface
 
 uses
   mir.instr;
 
+const
+  MIR_MACHINE_REGS = 5;
+
+var
+  { False keeps every cell in the frame: for finding a fault. }
+  MirHomesPromote: Boolean;
+
 type
   TMirHomes = class
   public
     Cell: array of Int;     { the cell of each register; -1 for one never defined }
     Count: Int;             { cells in all }
+    Machine: array of Int;  { per cell: the machine register it lives in, 0 to
+                              MIR_MACHINE_REGS - 1, or -1 for the frame }
+    Frame: array of Int;    { per cell: its place in the frame, from 0; -1 for
+                              a cell in a machine register }
+    FrameCount: Int;        { cells in the frame }
+    MachineUsed: Int;       { machine registers in use: 0 to MachineUsed - 1 }
     constructor Create(AFunc: TMirFunction);
+  private
+    procedure Promote(AFunc: TMirFunction; AFirstPool: Int);
   end;
 
 implementation
+
+{ Chooses the cells that live in machine registers. }
+procedure TMirHomes.Promote(AFunc: TMirFunction; AFirstPool: Int);
+var
+  Weight: array of Int64;
+  Depth: array of Int;
+  I, J, K, T, C, Best: Int;
+  W: Int64;
+  Blk: TMirBlock;
+  Ins: TMirInstr;
+  HasTry: Boolean;
+
+  function BlockIndex(const AName: string): Int;
+  var
+    B: Int;
+  begin
+    Result := -1;
+    for B := 0 to AFunc.Blocks.Count - 1 do
+      if AFunc.Block(B).Name = AName then
+        Exit(B);
+  end;
+
+  procedure BackEdge(AFrom: Int; const ATarget: string);
+  var
+    B, To_: Int;
+  begin
+    if ATarget = '' then
+      Exit;
+    To_ := BlockIndex(ATarget);
+    { a jump to an earlier block closes a loop over the blocks between }
+    if (To_ >= 0) and (To_ <= AFrom) then
+      for B := To_ to AFrom do
+        if Depth[B] < 3 then
+          Inc(Depth[B]);
+  end;
+
+begin
+  SetLength(Machine, Count);
+  SetLength(Frame, Count);
+  SetLength(Weight, Count);
+  SetLength(Depth, AFunc.Blocks.Count);
+  for C := 0 to Count - 1 do
+  begin
+    Machine[C] := -1;
+    Weight[C] := 0;
+  end;
+  MachineUsed := 0;
+  HasTry := False;
+  for I := 0 to AFunc.Blocks.Count - 1 do
+    Depth[I] := 0;
+  for I := 0 to AFunc.Blocks.Count - 1 do
+  begin
+    Blk := AFunc.Block(I);
+    if Blk.Instrs.Count = 0 then
+      Continue;
+    Ins := Blk.Instr(Blk.Instrs.Count - 1);
+    if Ins.Op = moTry then
+      HasTry := True;
+    if Ins.Op in [moBr, moCondBr, moTry] then
+    begin
+      BackEdge(I, Ins.Target);
+      BackEdge(I, Ins.ElseTarget);
+    end;
+  end;
+  if MirHomesPromote then
+  begin
+    for I := 0 to AFunc.Blocks.Count - 1 do
+    begin
+      Blk := AFunc.Block(I);
+      W := 1;
+      for K := 1 to Depth[I] do
+        W := W * 8;
+      for J := 0 to Blk.Instrs.Count - 1 do
+      begin
+        Ins := Blk.Instr(J);
+        if (Ins.Dest >= 0) and (Cell[Ins.Dest] >= 0) then
+          Weight[Cell[Ins.Dest]] := Weight[Cell[Ins.Dest]] + W;
+        for K := 0 to Ins.Args.Count - 1 do
+          if Ins.Arg(K).IsReg and (Cell[Ins.Arg(K).Reg] >= 0) then
+            Weight[Cell[Ins.Arg(K).Reg]] := Weight[Cell[Ins.Arg(K).Reg]] + W;
+      end;
+    end;
+    for T := 0 to MIR_MACHINE_REGS - 1 do
+    begin
+      { saving and restoring a register costs two moves: a cell used less
+        than that is better left in the frame }
+      Best := -1;
+      W := 3;
+      for C := 0 to Count - 1 do
+        if (Machine[C] < 0) and (Weight[C] > W) and ((not HasTry) or (C >= AFirstPool)) then
+        begin
+          Best := C;
+          W := Weight[C];
+        end;
+      if Best < 0 then
+        Break;
+      Machine[Best] := MachineUsed;
+      Inc(MachineUsed);
+    end;
+  end;
+  FrameCount := 0;
+  for C := 0 to Count - 1 do
+    if Machine[C] >= 0 then
+      Frame[C] := -1
+    else
+    begin
+      Frame[C] := FrameCount;
+      Inc(FrameCount);
+    end;
+end;
 
 constructor TMirHomes.Create(AFunc: TMirFunction);
 var
@@ -155,6 +290,10 @@ begin
     if Next > Count then
       Count := Next;
   end;
+  Promote(AFunc, First);
 end;
+
+initialization
+  MirHomesPromote := True;
 
 end.

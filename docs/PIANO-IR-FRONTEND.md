@@ -492,3 +492,25 @@ Programmi di prova `dynarrays.pas` e `buffers.pas`: uscita e conteggi di memoria
 **Non ancora coperti:** array statici locali, array aperti, scrittura di elementi in array globali, `SetLength` di una stringa che è un campo, letterali di array, `Copy`/`Insert`/`Delete` sugli array.
 
 **Eseguite dalle verifiche:** l'auto-ricompilazione esegue 1364 delle 2828; con la suite dei test del compilatore sono almeno 2434 (86.1%), e 394 al più non sono mai eseguite. "Almeno" perché l'elenco delle routine presenti nel binario dei test usato per l'unione è quello della misura precedente: le routine passate dall'IR in questo incremento contano solo se le esegue l'auto-ricompilazione. `suite.sh --coverage` ora salva anche quell'elenco (`target/suite.syms`), così la prossima unione è esatta.
+
+## 23. Tappa 5, primo passo: i valori nei registri di macchina (16 dicembre 2026)
+
+**Ordine delle tappe.** Su decisione dell'utente la tappa 5 viene prima della 4 (arm64): questa macchina è Linux x86-64, un emettitore arm64 non si potrebbe far girare e sarebbe altro codice generato ma non verificato.
+
+**Il punto di partenza.** Ogni registro dell'IR viveva in una cella del frame: ogni istruzione caricava gli operandi dalla memoria e vi riscriveva il risultato. `mir.homes` assegnava già le celle senza sovrapposizioni (una propria per le variabili, un fondo comune per i valori di un solo blocco).
+
+**Il passo.** Le celle più usate, fino a cinque, vivono in un registro di macchina invece che nel frame: `rbx`, `r12`, `r13`, `r14`, `r15`, quelli che una chiamata preserva, così non c'è nulla da salvare intorno alle chiamate. L'uso è contato per istruzione e pesato otto volte per ogni livello di ciclo (un salto all'indietro chiude un ciclo sui blocchi che scavalca). Il prologo salva i registri usati nel frame, ogni `ret` li ripristina. Non è ancora un'allocazione linear-scan: una cella promossa tiene il suo registro per tutta la routine.
+
+**Eccezioni.** Il buffer delle eccezioni di upstream salva tutti quei registri, e upstream stesso tiene variabili in `r14`/`r15` con la regola "nessuna promozione nelle routine con un `try`": una variabile scritta dentro il `try` e letta nel gestore sarebbe vecchia dopo il ritorno dell'eccezione. Qui la regola è la stessa per le variabili; in una routine con un `try` si promuovono solo le celle del fondo comune, i cui valori non escono dal blocco.
+
+**Misura** (auto-compilazione del compilatore, tempo di CPU, minimo di tre):
+
+| Compilatore | Tempo | Dimensione |
+|---|---|---|
+| Upstream | 21,39 s | 7,0 MB |
+| IR, tutto nel frame (`--mir-no-registers`) | 24,20 s (+13%) | 11,0 MB |
+| IR con i registri | 21,65 s (+1,2%) | 9,2 MB |
+
+**Cosa non dice questa misura.** Il compilatore è un carico fatto di chiamate e di memoria, dove il codice generato pesa poco: il 13% di partenza era già piccolo. Su codice aritmetico stretto la distanza da upstream è certamente più grande e non è ancora misurata. Il criterio d'uscita della tappa ("meno chiamate a `_StringRelease`", "Fibonacci sotto FPC `-O2`") resta lontano: servono la selezione delle istruzioni con operandi diretti, poi SSA e la cancellazione delle coppie retain/release.
+
+`--mir-no-registers` resta come aiuto per isolare un errore della promozione.
