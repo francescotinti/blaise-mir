@@ -26,6 +26,7 @@ type
       ADest: TMirOperand = nil): TMirOperand;
     procedure AssignMethodPtr(ADest: TMirOperand; AExpr: TASTExpr);
     function LowerSupports(AExpr: TSupportsExpr): TMirOperand;
+    function ClosureArgument(AExpr: TASTExpr; const AName: string): TMirOperand;
     procedure OpenArrayArgument(AExpr: TASTExpr; const AName: string; AOps: TObjectList);
     function MethodPtrPlace(AExpr: TASTExpr): TMirOperand;
     function IntfVar(AExpr: TASTExpr; const AName, AWhat: string): TLocal;
@@ -360,6 +361,46 @@ begin
       B.R(B.Binary(moAdd, mtPtr, B.R(A, mtPtr), B.Imm(I * 8, mtPtr)), mtPtr));
   AOps.Add(B.R(A, mtPtr));
   AOps.Add(B.Imm(Lit.Elements.Count - 1, mtI64));
+end;
+
+{ A closure written where it is passed: the two words the semantic pass set
+  aside for it get the routine it was lifted to and the environment of the
+  routine it is written in, or nil when it shares nothing with it; what the
+  words held gives its reference back first, and the environment gets one,
+  as upstream has it.  The call gets the address of the two words. }
+function TLowerCalls.ClosureArgument(AExpr: TASTExpr; const AName: string): TMirOperand;
+var
+  AME: TAnonMethodExpr;
+  MD: TMethodDecl;
+  V: TLocal;
+  Env, Second: TMirOperand;
+  Sym: string;
+begin
+  if not (AExpr is TAnonMethodExpr) then
+    Unsupported('closure argument to ' + AName + ' that is not written there');
+  AME := TAnonMethodExpr(AExpr);
+  MD := TMethodDecl(AME.LiftedDecl);
+  if (MD = nil) or (AME.ValueSlotName = '') or (not MD.IsAnonThunk) or (MD.EnvSlotName <> '') or
+     (not EnvOnlySelf(MD)) or ((MD.EnvCaptured <> nil) and (FEnvSlot = '')) then
+    Unsupported('closure argument to ' + AName + ' of a kind not covered');
+  V := FindVar(AME.ValueSlotName);
+  if (V = nil) or (not IsRefProc(V.Desc)) or (not V.ByRef) or (V.Fields = '') then
+    Unsupported('closure argument to ' + AName + ' of a kind not covered');
+  Sym := MirRoutineSymbol(MD);
+  if (FEnv = nil) or not FEnv.HasSymbol(Sym) then
+    Unsupported('closure ' + Sym + ', which upstream did not emit');
+  Second := B.R(B.Binary(moAdd, mtPtr, B.R(V.Reg, mtPtr), B.Imm(8, mtPtr)), mtPtr);
+  B.Release(akClass, B.R(B.Load(mtPtr, Second), mtPtr));
+  B.Store(mtPtr, B.R(B.SymAddr(Sym), mtPtr), B.R(V.Reg, mtPtr));
+  if MD.EnvCaptured <> nil then
+  begin
+    Env := SlotValue(FEnvSlot);
+    B.Store(mtPtr, Env, Dup(Second));
+    B.Retain(akClass, Dup(Env));
+  end
+  else
+    B.Store(mtPtr, B.Imm(0, mtPtr), Dup(Second));
+  Result := B.R(V.Reg, mtPtr);
 end;
 
 { Supports(Obj, IIntf, Dest): whether the object's class implements the
@@ -726,6 +767,11 @@ begin
       begin
         Ops.Add(AddressArgument(TASTExpr(AArgs.Items[I]),
           TMethodParam(ADecl.Params.Items[I]), AName));
+        Continue;
+      end;
+      if IsRefProc(TMethodParam(ADecl.Params.Items[I]).ResolvedType) then
+      begin
+        Ops.Add(ClosureArgument(TASTExpr(AArgs.Items[I]), AName));
         Continue;
       end;
       if TMethodParam(ADecl.Params.Items[I]).IsOpenArray then
