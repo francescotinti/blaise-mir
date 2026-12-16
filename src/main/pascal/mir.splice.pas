@@ -82,6 +82,9 @@ type
     { The one symbol starting with APrefix whose address upstream's body of
       the routine AName takes; '' when there is none or more than one. }
     function OnlySymbolIn(const AName, APrefix: string): string;
+    { Whether upstream's body of the routine AName names the label ALabel:
+      the whole name, not part of a longer one. }
+    function RoutineNames(const AName, ALabel: string): Boolean;
     { What the routine __DynElems_<n> named ASym releases in each element:
       the element's size, then the kinds and offsets as TMirSlot.Fields has
       them ('80 string 8 class 64'); '' when its body is not understood. }
@@ -166,6 +169,45 @@ begin
   Result := False;
   if not FLabels.TryGetValue(AName, Result) then
     Result := False;
+end;
+
+function TAsmModule.RoutineNames(const AName, ALabel: string): Boolean;
+var
+  Rt: TAsmRoutine;
+  I, P, E: Int;
+  L, Ch: string;
+  Before, After: Boolean;
+begin
+  Result := False;
+  Rt := Self.Find(AName);
+  if Rt = nil then
+    Exit;
+  for I := Rt.LabelLine to Rt.LastLine do
+  begin
+    L := FLines.Strings[I];
+    P := Pos(ALabel, L);
+    while P >= 0 do
+    begin
+      Before := True;
+      if P > 0 then
+      begin
+        Ch := Copy(L, P - 1, 1);
+        Before := not (((Ch >= 'A') and (Ch <= 'Z')) or ((Ch >= 'a') and (Ch <= 'z')) or
+          ((Ch >= '0') and (Ch <= '9')) or (Ch = '_') or (Ch = '.') or (Ch = '$'));
+      end;
+      E := P + Length(ALabel);
+      After := True;
+      if E < Length(L) then
+      begin
+        Ch := Copy(L, E, 1);
+        After := not (((Ch >= 'A') and (Ch <= 'Z')) or ((Ch >= 'a') and (Ch <= 'z')) or
+          ((Ch >= '0') and (Ch <= '9')) or (Ch = '_') or (Ch = '.') or (Ch = '$'));
+      end;
+      if Before and After then
+        Exit(True);
+      P := PosEx(ALabel, L, P + 1);
+    end;
+  end;
 end;
 
 function TAsmModule.OnlySymbolIn(const AName, APrefix: string): string;

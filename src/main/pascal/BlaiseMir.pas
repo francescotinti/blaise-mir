@@ -155,13 +155,13 @@ type
     Module: TAsmModule;     { not owned }
     function StringLabel(const AValue: string): string; override;
     function HasSymbol(const AName: string): Boolean; override;
-    function GlobalLabel(const AName: string): string; override;
+    function GlobalLabel(const AName, ARoutine: string): string; override;
     function ElemHook(const ARoutine: string): string; override;
     function ElemHookFor(const ARoutine, AShape: string): string; override;
     function ItabHook(const ARoutine: string): string; override;
-    function ThreadLabel(const AName: string): string; override;
+    function ThreadLabel(const AName, ARoutine: string): string; override;
   private
-    function LabelOf(const AName: string; AThread: Boolean): string;
+    function LabelOf(const AName, ARoutine: string; AThread: Boolean): string;
   end;
 
 var
@@ -178,55 +178,64 @@ end;
   Which one is decided by rules private to its backend, so this does not
   decide: it answers when exactly one of those labels exists and no routine
   is called that. }
-function TAsmEnv.GlobalLabel(const AName: string): string;
+function TAsmEnv.GlobalLabel(const AName, ARoutine: string): string;
 begin
-  Result := Self.LabelOf(AName, False);
+  Result := Self.LabelOf(AName, ARoutine, False);
 end;
 
-function TAsmEnv.ThreadLabel(const AName: string): string;
+function TAsmEnv.ThreadLabel(const AName, ARoutine: string): string;
 begin
-  Result := Self.LabelOf(AName, True);
+  Result := Self.LabelOf(AName, ARoutine, True);
 end;
 
 { AThread: a thread variable's label is wanted, and no other will do; else
-  a thread variable's label is never the answer. }
-function TAsmEnv.LabelOf(const AName: string; AThread: Boolean): string;
+  a thread variable's label is never the answer.  Units may each have a
+  variable of the name: then the label is the one, of those, that upstream's
+  body of ARoutine names, when it names exactly one. }
+function TAsmEnv.LabelOf(const AName, ARoutine: string; AThread: Boolean): string;
 var
   I, J: Int;
   C, U: string;
+  Found: TStringList;
 
   procedure Candidate(const ALabel: string);
   begin
-    if Module.HasLabel(ALabel) and (ALabel <> Result) then
-    begin
-      if Result = '' then
-        Result := ALabel
-      else
-        Result := '?';
-    end;
+    if Module.HasLabel(ALabel) and (Found.IndexOf(ALabel) < 0) and
+       (Module.Find(ALabel) = nil) and (Module.IsThreadLabel(ALabel) = AThread) then
+      Found.Add(ALabel);
   end;
 
 begin
   Result := '';
-  Candidate(AName);
-  Candidate('__pv_' + AName);
-  if MirUnitNames <> nil then
-    for I := 0 to MirUnitNames.Count - 1 do
-    begin
-      U := MirUnitNames.Strings[I];
-      C := '';
-      for J := 0 to Length(U) - 1 do
-        if Copy(U, J, 1) = '.' then
-          C := C + '_'
-        else
-          C := C + Copy(U, J, 1);
-      if Result <> '?' then
+  Found := TStringList.Create();
+  try
+    Candidate(AName);
+    Candidate('__pv_' + AName);
+    if MirUnitNames <> nil then
+      for I := 0 to MirUnitNames.Count - 1 do
+      begin
+        U := MirUnitNames.Strings[I];
+        C := '';
+        for J := 0 to Length(U) - 1 do
+          if Copy(U, J, 1) = '.' then
+            C := C + '_'
+          else
+            C := C + Copy(U, J, 1);
         Candidate(C + '_' + AName);
-    end;
-  if (Result = '?') or ((Result <> '') and (Module.Find(Result) <> nil)) then
-    Result := '';
-  if (Result <> '') and (Module.IsThreadLabel(Result) <> AThread) then
-    Result := '';
+      end;
+    if Found.Count = 1 then
+      Result := Found.Strings[0]
+    else if Found.Count > 1 then
+      for I := 0 to Found.Count - 1 do
+        if Module.RoutineNames(ARoutine, Found.Strings[I]) then
+        begin
+          if Result <> '' then
+            Exit('');
+          Result := Found.Strings[I];
+        end;
+  finally
+    Found.Free();
+  end;
 end;
 
 { Upstream numbers these routines as its backend meets the types, which
