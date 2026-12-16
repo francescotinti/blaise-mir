@@ -892,3 +892,27 @@ I due criteri d'uscita sono soddisfatti: Fibonacci sotto FPC `-O2` (§32) e meno
 Restano come miglioramenti facoltativi, non come criteri: SSA, linear scan vero, cancellazione delle coppie retain/release (misurata al §38: non rende senza un'analisi fra blocchi) ed eliminazione dei controlli sui limiti. Di questi ultimi l'IR dell'intero compilatore ne contiene 834 (chiamate a `_Raise_RangeError`), ognuno fatto di due confronti e due salti; per toglierne uno bisogna dimostrare che l'indice sta sotto la lunghezza, cioè legare il limite del ciclo alla lunghezza letta: senza SSA è un'analisi delicata, e non è stata iniziata.
 
 Le tappe che restano hanno ciascuna un ostacolo esterno: la 4 (arm64) richiede un emulatore su questa macchina, la 6 (emissione binaria diretta) un'API dell'assembler che upstream non espone.
+
+## 41. Dove va il tempo: l'analisi che mancava alla tappa 5 (16 dicembre 2026)
+
+Prima di scrivere altre ottimizzazioni ho misurato dove il compilatore costruito dall'IR passa il tempo mentre compila se stesso. Qui non c'è `perf`: il campionamento è fatto con gdb, fermando il processo con un segnale ogni 12 ms e leggendo dove si trova (4328 campioni su otto esecuzioni; conta il thread che riceve il segnale, quindi le percentuali sono indicative, non esatte).
+
+| Dove | Campioni | Quota |
+|---|---|---|
+| `memcpy` | 846 | 19,5% |
+| `_StringEquals` | 485 | 11,2% |
+| `memset` | 454 | 10,5% |
+| Contatori di riferimenti (`_AtomicAddInt32`/`SubInt32`, `_StringRelease`, `_StringAddRef`, `_ClassAddRef`, `_ClassRelease`) | 559 | 12,9% |
+| `StrLen` | 172 | 4,0% |
+| `_OrdAt` | 166 | 3,8% |
+| Allocatore (`SmallGetMem`, `SmallFreeMem`, `StrAlloc`, `DrainRemoteFrees`) | 276 | 6,4% |
+
+**Copie e azzeramenti (30%).** Vengono quasi tutti dall'assembler interno di upstream (`DoAssemble`, `EncodeInstruction`, `ParseLine`): il record `TParsedLine` contiene tre `TOperand` e viene copiato e azzerato per ogni riga di assembly. Sono copie scritte nel sorgente, non un difetto del codice generato: l'IR non può toglierle senza cambiare il comportamento. È materia per una segnalazione a upstream, non per questo progetto.
+
+**Contatori di riferimenti (13%).** Dei 276 campioni dentro le operazioni atomiche, 128 (il 46%) sono il retain di `TList<T>.Get` su due sole liste, e altri 25 il release corrispondente in `TLinker.FindSymbol`: il ciclo che cerca un simbolo scorrendo una lista. `Get` restituisce l'oggetto con un riferimento in più, come vuole la convenzione di chiamata, e il chiamante lo rilascia subito dopo. Per cancellare quella coppia bisogna prima espandere `Get` nel chiamante (inlining) e poi dimostrare che fra retain e release nulla può liberare l'oggetto. Guadagno massimo: circa il 4% del tempo, cioè meno del rumore delle misure (±5% fra un'esecuzione e l'altra).
+
+**Parametri oggetto.** L'altra coppia eliminabile è il retain all'ingresso e il release all'uscita di un parametro passato per valore. È sicura solo nelle routine che non chiamano nulla: sono 67 su 1391 che hanno quel retain (75 coppie su 1857), e nei campioni non compaiono fra i chiamanti che pesano.
+
+**Controlli sui limiti: zero.** Una build di prova che non emette nessun controllo (non valida, serve solo da tetto) compila il compilatore negli stessi tempi: 16,7–18,6 s contro 16,7–18,4 s, uscita identica. Eliminarli con un'analisi non può dare più di così.
+
+**Conclusione.** Nessuna delle ottimizzazioni rimaste della tappa 5 (SSA, linear scan, coppie retain/release, controlli sui limiti) può spostare il tempo di questo carico in modo misurabile: il tempo sta nel codice del runtime e nelle copie di record dell'assembler, che l'IR riproduce ma non decide. La tappa 5 si chiude qui. Ciò che invece rende è portare all'IR le routine calde ancora di upstream: `DoAssemble`, la più pesante, è una delle otto ferme per le interfacce.
