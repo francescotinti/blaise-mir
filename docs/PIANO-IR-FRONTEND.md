@@ -1185,3 +1185,13 @@ Programmi di prova: `recmethods`, `genrecs`. Catena completa verde (72 programmi
 Nelle due suite: 500 routine rimaste a upstream (462 + 38).
 
 Programma di prova: `fixedarr`. Catena completa verde (73 programmi).
+
+## 58. Insiemi piccoli, costruzione per riferimento di classe, AfterConstruction (17 dicembre 2026)
+
+- **Insiemi fino a 64 membri.** Sono una maschera di 32 o 64 bit, senza segno: variabili, campi, parametri e risultati come ogni intero di quella larghezza. Unione, differenza e intersezione sono `or`, `and not`, `and`; l'uguaglianza confronta le maschere; `X in S` legge il bit, e non trova nulla per un membro oltre la larghezza dell'insieme; un letterale somma i membri noti alla compilazione e poi il bit di ciascuno calcolato in esecuzione; `Include`/`Exclude` cambiano il posto. L'inclusione (`<=`, `>=`) e gli insiemi più larghi (una mappa di byte gestita dal runtime) restano a upstream.
+- **`C.Create(...)` con `C` riferimento di classe**: `_ClassCreate` fa l'istanza dalle informazioni di tipo, col primo riferimento già preso; costruttore e `AfterConstruction` passano dalla tabella dei metodi dell'istanza.
+- **`AfterConstruction` dopo un costruttore chiamato per nome**: l'implementazione che la classe ha in tabella, chiamata per nome; quella di `TObject` è vuota e non si chiama.
+
+Nelle due suite: 417 routine rimaste a upstream (394 + 23).
+
+Programmi di prova: `smallsets`, `metacreate`. Catena completa verde (75 programmi).

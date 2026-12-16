@@ -30,6 +30,7 @@ type
     function LowerCondition(AExpr: TASTExpr): TMirOperand;
     function IsFieldPlace(AExpr: TASTExpr): Boolean; override;
     function ArrayStorage(AExpr: TASTExpr; out AArr: TTypeDesc): TMirOperand; override;
+    function LowerSetLiteral(ALit: TArrayLiteralExpr): TMirOperand;
     function ElemAddr(AStorage: TMirOperand; AArr: TTypeDesc; AIdx: TMirOperand): TMirOperand; override;
     function CharAt(AStr, AIdx: TMirOperand): TMirOperand;
     function OpenArrayVar(AExpr: TASTExpr): TLocal; override;
@@ -422,6 +423,26 @@ begin
   if (AExpr.ResolvedType <> nil) and (AExpr.ResolvedType.Kind = tyDouble) and
      (AExpr.Op in [boAdd, boSub, boMul, boSlash, boMod]) then
     Exit(LowerFloatBinary(AExpr));
+  if (AExpr.Left.ResolvedType <> nil) and (AExpr.Left.ResolvedType.Kind = tySet) then
+  begin
+    { sets of up to 64 members are masks: union, difference and
+      intersection are the bit operations, equality the comparison of the
+      two masks.  Inclusion is left to upstream. }
+    if (KindOf(AExpr.Left.ResolvedType) <> vkInt) or (AExpr.Right.ResolvedType = nil) or
+       (KindOf(AExpr.Right.ResolvedType) <> vkInt) or
+       not (AExpr.Op in [boAdd, boSub, boMul, boEQ, boNE]) then
+      Unsupported('operator on sets of a kind not covered');
+    if AExpr.Op in [boEQ, boNE] then
+      Exit(LowerCompare(AExpr));
+    L := LowerInt(AExpr.Left, 'set');
+    R := LowerInt(AExpr.Right, 'set');
+    if AExpr.Op = boAdd then
+      Exit(B.R(B.Binary(moOr, mtI64, L, R), mtI64));
+    if AExpr.Op = boMul then
+      Exit(B.R(B.Binary(moAnd, mtI64, L, R), mtI64));
+    Exit(B.R(B.Binary(moAnd, mtI64, L,
+      B.R(B.Binary(moXor, mtI64, R, B.Imm(-1, mtI64)), mtI64)), mtI64));
+  end;
   if AExpr.Op in [boEQ, boNE, boLT, boGT, boLE, boGE] then
     Exit(LowerCompare(AExpr));
   if ((AExpr.Op = boAnd) or (AExpr.Op = boOr)) and
@@ -763,6 +784,46 @@ end;
 { X in [A, B, C] with members known when compiling: the set is a mask and
   the test one of its bits.  An ordinal past the set's width, or negative,
   is not a member. }
+{ [A, B, X]: the mask of the members known when compiling, and then the
+  bit of each one computed when running, in the order written. }
+function TLowerExpr.LowerSetLiteral(ALit: TArrayLiteralExpr): TMirOperand;
+var
+  Mask: Int64;
+  I, Acc: Int;
+  E: TASTExpr;
+  Runtime: Boolean;
+  O: TMirOperand;
+begin
+  Mask := 0;
+  Runtime := False;
+  for I := 0 to ALit.Elements.Count - 1 do
+  begin
+    E := TASTExpr(ALit.Elements.Items[I]);
+    if E is TIntLiteral then
+      Mask := Mask or (Int64(1) shl TIntLiteral(E).Value)
+    else if (E is TIdentExpr) and TIdentExpr(E).IsConstant then
+      Mask := Mask or (Int64(1) shl TIdentExpr(E).ConstValue)
+    else
+      Runtime := True;
+  end;
+  FOwned := False;
+  if not Runtime then
+    Exit(B.Imm(Mask, mtI64));
+  Acc := B.Copy(mtI64, B.Imm(Mask, mtI64));
+  for I := 0 to ALit.Elements.Count - 1 do
+  begin
+    E := TASTExpr(ALit.Elements.Items[I]);
+    if (E is TIntLiteral) or ((E is TIdentExpr) and TIdentExpr(E).IsConstant) then
+      Continue;
+    O := LowerInt(E, 'set member');
+    B.CopyTo(Acc, mtI64, B.R(B.Binary(moOr, mtI64, B.R(Acc, mtI64),
+      B.R(B.Binary(moShl, mtI64, B.Imm(1, mtI64),
+        B.R(B.Binary(moAnd, mtI64, O, B.Imm(63, mtI64)), mtI64)), mtI64)), mtI64));
+  end;
+  FOwned := False;
+  Result := B.R(Acc, mtI64);
+end;
+
 function TLowerExpr.LowerIn(AExpr: TBinaryExpr): TMirOperand;
 var
   Lit: TArrayLiteralExpr;
@@ -777,7 +838,26 @@ begin
     Unsupported('in over something that is not a set');
   SetType := TSetTypeDesc(AExpr.Right.ResolvedType);
   if not (AExpr.Right is TArrayLiteralExpr) then
-    Unsupported('in over a set that is not a literal');
+  begin
+    { a set held somewhere: the member first, then the mask; the bit the
+      member names, and nothing for a member past the set's width }
+    if SetType.IsJumbo() then
+      Unsupported('in over a set of more than 64 members that is not a literal');
+    L := LowerInt(AExpr.Left, 'in');
+    M := LowerInt(AExpr.Right, 'set');
+    Inside := NewLabel('inset');
+    Done := NewLabel('insetdone');
+    Res := B.Copy(mtI8, B.Imm(0, mtI8));
+    Branch(B.R(B.Compare(moICmp, mcULt, Dup(L), B.Imm(SetType.BitCount, mtI64)), mtI8),
+      Inside, Done);
+    StartBlock(Inside);
+    Bit := B.Binary(moAnd, mtI64,
+      B.R(B.Binary(moLShr, mtI64, M, Dup(L)), mtI64), B.Imm(1, mtI64));
+    B.CopyTo(Res, mtI8, B.R(B.Compare(moICmp, mcNe, B.R(Bit, mtI64), B.Imm(0, mtI64)), mtI8));
+    Jump(Done);
+    StartBlock(Done);
+    Exit(B.R(Res, mtI8));
+  end;
   Lit := TArrayLiteralExpr(AExpr.Right);
   if SetType.IsJumbo() then
   begin
@@ -983,7 +1063,29 @@ begin
   else if AExpr is TMethodCallExpr then
   begin
     MC := TMethodCallExpr(AExpr);
-    if MC.IsMetaclassDispatch then Unsupported('call through a metaclass');
+    if MC.IsMetaclassDispatch then
+    begin
+      { C.Create(...) where C holds a class: the instance is made from the
+        class it holds when running }
+      if (not MC.IsConstructorCall) or MC.IsGlobal or MC.IsVarParam or
+         (MC.ResolvedClassType = nil) then
+        Unsupported('call through a metaclass');
+      if MC.ObjExpr <> nil then
+        Inner := LowerExpr(MC.ObjExpr)
+      else
+      begin
+        V := FindVar(MC.ObjectName);
+        if (V = nil) or (V.Desc = nil) or (V.Desc.Kind <> tyMetaClass) then
+          Unsupported('call through a metaclass that is not a variable of this routine');
+        Inner := ReadVar(V);
+      end;
+      if FOwned or (Inner.Typ <> mtPtr) then
+        Unsupported('call through a metaclass');
+      Result := LowerConstruct(MC.ResolvedClassType, TMethodDecl(MC.ResolvedMethod), MC.Args,
+        MC.Name, Inner);
+    end
+    else
+    begin
     if MC.IsGlobal and (MC.IsStaticCall or MC.IsConstructorCall) then
       Unsupported('member of a global variable');
     if (MC.LoweredCall <> nil) or MC.IsBuiltinToString or
@@ -1006,6 +1108,7 @@ begin
     else
       Result := LowerMemberCall(MC.ObjectName, MC.ObjExpr, nil, TMethodDecl(MC.ResolvedMethod),
         MC.Args, MC.Name, MC.ResolvedClassType, MC.IsGlobal);
+    end;
     if Result = nil then
       Unsupported('procedure ' + MC.Name + ' used as a value');
     Owned := FCallOwned;
@@ -1031,6 +1134,9 @@ begin
     Result := LowerIn(TBinaryExpr(AExpr))
   else if AExpr is TStringSubscriptExpr then
     Result := LowerSubscript(TStringSubscriptExpr(AExpr))
+  else if (AExpr is TArrayLiteralExpr) and (AExpr.ResolvedType <> nil) and
+          (AExpr.ResolvedType.Kind = tySet) and (KindOf(AExpr.ResolvedType) = vkInt) then
+    Result := LowerSetLiteral(TArrayLiteralExpr(AExpr))
   else if AExpr is TDerefExpr then
   begin
     { P^: what a typed pointer points at, read at its type's width.  A

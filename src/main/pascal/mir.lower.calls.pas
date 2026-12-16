@@ -42,7 +42,7 @@ type
     function ClassStem(AType: TTypeDesc): string;
     function TypeInfoOf(AType: TTypeDesc): TMirOperand;
     function LowerConstruct(AType: TTypeDesc; ADecl: TMethodDecl; AArgs: TObjectList;
-      const AName: string): TMirOperand;
+      const AName: string; AMeta: TMirOperand = nil): TMirOperand;
     function LowerFuncCall(ACall: TFuncCallExpr): TMirOperand;
     function LowerFormat(ACall: TFuncCallExpr): TMirOperand;
     function LowerBuiltin(ACall: TFuncCallExpr; out AFresh: Boolean): TMirOperand;
@@ -1070,39 +1070,77 @@ end;
   a constructor that raises has it released; afterwards the reference is
   the result's. }
 function TLowerCalls.LowerConstruct(AType: TTypeDesc; ADecl: TMethodDecl; AArgs: TObjectList;
-  const AName: string): TMirOperand;
+  const AName: string; AMeta: TMirOperand = nil): TMirOperand;
 var
   RT: TRecordTypeDesc;
   Stem, Impl: string;
-  Obj, Mark, Slot: Int;
+  Obj, Mark, Slot, VT, Fn: Int;
+  Ops: TObjectList;
 begin
   if not (AType is TRecordTypeDesc) then
     Unsupported('constructor call on something that is not a class');
   RT := TRecordTypeDesc(AType);
-  Stem := ClassStem(AType);
-  if (not FEnv.HasSymbol('_FieldCleanup_' + Stem)) or
-     (RT.HasVTable() and not FEnv.HasSymbol('vtable_' + Stem)) then
-    Unsupported('constructor call of ' + AType.Name + ', whose symbols upstream did not emit');
-  Slot := RT.FindVTableSlot('AfterConstruction');
-  if Slot >= 0 then
+  Impl := '';
+  if AMeta = nil then
   begin
-    Impl := RT.VTableEntryAt(Slot).ImplName;
-    if (Impl <> '') and (Impl <> 'TObject_AfterConstruction') and
-       (Impl <> '$TObject_AfterConstruction') then
-      Unsupported('constructor call of a class with AfterConstruction');
+    Stem := ClassStem(AType);
+    if (not FEnv.HasSymbol('_FieldCleanup_' + Stem)) or
+       (RT.HasVTable() and not FEnv.HasSymbol('vtable_' + Stem)) then
+      Unsupported('constructor call of ' + AType.Name + ', whose symbols upstream did not emit');
+    { what the class has for AfterConstruction is called by name once the
+      constructor is back; TObject's does nothing and is not called }
+    Slot := RT.FindVTableSlot('AfterConstruction');
+    if Slot >= 0 then
+    begin
+      Impl := RT.VTableEntryAt(Slot).ImplName;
+      if Copy(Impl, 0, 1) = '$' then
+        Impl := Copy(Impl, 1, Length(Impl));
+      if SameText(Impl, 'TObject_AfterConstruction') then
+        Impl := '';
+      if Impl <> '' then
+      begin
+        Impl := CodegenMangle(Impl);
+        if not FEnv.HasSymbol(Impl) then
+          Unsupported('constructor call of a class whose AfterConstruction upstream names otherwise');
+      end;
+    end;
   end;
   if (ADecl <> nil) and (ADecl.ResolvedEmitName = '') then
     Unsupported('constructor ' + AName + ' with no resolved symbol');
-  Obj := B.Call('_ClassAlloc', mtPtr,
-    [B.Imm(RT.TotalSize(), mtI64), B.R(B.SymAddr('_FieldCleanup_' + Stem), mtPtr)]);
-  if RT.HasVTable() then
-    B.Store(mtPtr, B.R(B.SymAddr('vtable_' + Stem), mtPtr), B.R(Obj, mtPtr));
-  B.Retain(ArcKindOf(AType), B.R(Obj, mtPtr));
-  if ADecl <> nil then
+  if AMeta <> nil then
+    { the class is known only when running: the runtime makes the instance
+      from its type information, with the first reference taken }
+    Obj := B.Call('_ClassCreate', mtPtr, [AMeta])
+  else
+  begin
+    Obj := B.Call('_ClassAlloc', mtPtr,
+      [B.Imm(RT.TotalSize(), mtI64), B.R(B.SymAddr('_FieldCleanup_' + Stem), mtPtr)]);
+    if RT.HasVTable() then
+      B.Store(mtPtr, B.R(B.SymAddr('vtable_' + Stem), mtPtr), B.R(Obj, mtPtr));
+    B.Retain(ArcKindOf(AType), B.R(Obj, mtPtr));
+  end;
+  if (ADecl <> nil) or (Impl <> '') or (AMeta <> nil) then
   begin
     Mark := FHeld.Count;
     HoldTemp(B.R(Obj, mtPtr), AType);
-    LowerCall(ADecl, AArgs, AName, B.R(Obj, mtPtr), False);
+    if ADecl <> nil then
+      LowerCall(ADecl, AArgs, AName, B.R(Obj, mtPtr), (AMeta <> nil) and (ADecl.VTableSlot >= 0));
+    if AMeta <> nil then
+    begin
+      { through the instance's table of methods }
+      VT := B.Load(mtPtr, B.R(Obj, mtPtr));
+      Fn := B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(VT, mtPtr),
+        B.Imm((AFTER_CONSTRUCTION_SLOT + 1) * 8, mtPtr)), mtPtr));
+      Ops := TObjectList.Create(False);
+      try
+        Ops.Add(B.R(Obj, mtPtr));
+        B.CallIndList(B.R(Fn, mtPtr), mtVoid, Ops);
+      finally
+        Ops.Free();
+      end;
+    end
+    else if Impl <> '' then
+      B.Call(Impl, mtVoid, [B.R(Obj, mtPtr)]);
     B.Store(mtPtr, B.Imm(0, mtPtr), B.R(B.SlotAddr(FHeld.Strings[Mark]), mtPtr));
     FHeld.Delete(Mark);
   end;
@@ -1205,6 +1243,8 @@ var
   ArgType: TTypeDesc;
   Mark: Int;
   Rtl: string;
+  SetVar: TLocal;
+  SetField: TFieldInfo;
 begin
   Result := False;
   if ACall.Args.Count < 1 then
@@ -1251,6 +1291,58 @@ begin
       B.Call('_BlaiseFillByte', mtVoid, [Arg, Arg2,
         LowerInt(TASTExpr(ACall.Args.Items[2]), 'FillByte')]);
     end;
+    Exit(True);
+  end;
+  if (IsBuiltinCall(ACall, 'Include') or IsBuiltinCall(ACall, 'Exclude')) and
+     (ACall.ResolvedDecl = nil) and (ACall.Args.Count = 2) and (ArgType <> nil) and
+     (ArgType.Kind = tySet) and (KindOf(ArgType) = vkInt) then
+  begin
+    { the member's bit, at the set's width, then the place, changed there }
+    Arg := LowerInt(TASTExpr(ACall.Args.Items[1]), ACall.Name);
+    if TSetTypeDesc(ArgType).BitCount > 32 then
+      Arg := B.R(B.Binary(moAnd, mtI64, Arg, B.Imm(63, mtI64)), mtI64)
+    else
+      Arg := B.R(B.Binary(moAnd, mtI64, Arg, B.Imm(31, mtI64)), mtI64);
+    Arg := B.R(B.Binary(moShl, mtI64, B.Imm(1, mtI64), Arg), mtI64);
+    if IsBuiltinCall(ACall, 'Exclude') then
+      Arg := B.R(B.Binary(moXor, mtI64, Arg, B.Imm(-1, mtI64)), mtI64);
+    SetVar := nil;
+    if IsFieldPlace(TASTExpr(ACall.Args.Items[0])) then
+    begin
+      Arg2 := FieldPlace(TASTExpr(ACall.Args.Items[0]), ACall.Name, SetField);
+      if SetField.TypeDesc <> ArgType then
+        Unsupported(ACall.Name + ' on a field of another type');
+    end
+    else if IsGlobalPlace(TASTExpr(ACall.Args.Items[0])) then
+      Arg2 := GlobalAddr(TIdentExpr(ACall.Args.Items[0]).Name)
+    else
+    begin
+      if not (TASTExpr(ACall.Args.Items[0]) is TIdentExpr) then
+        Unsupported(ACall.Name + ' on something that is not a variable');
+      SetVar := FindVar(TIdentExpr(ACall.Args.Items[0]).Name);
+      if (SetVar = nil) or SetVar.IsConst or (SetVar.Desc <> ArgType) then
+        Unsupported(ACall.Name + ' on something that is not a variable');
+      Arg2 := nil;
+      if SetVar.ByRef or (SetVar.Slot <> '') then
+        Arg2 := AddrOf(SetVar);
+    end;
+    if Arg2 = nil then
+    begin
+      { a variable kept in a register }
+      if IsBuiltinCall(ACall, 'Exclude') then
+        WriteVar(SetVar, B.R(B.Binary(moAnd, mtI64, ReadVar(SetVar), Arg), mtI64), False, ACall.Name)
+      else
+        WriteVar(SetVar, B.R(B.Binary(moOr, mtI64, ReadVar(SetVar), Arg), mtI64), False, ACall.Name);
+      Exit(True);
+    end;
+    if Arg2.IsReg then
+      Arg2 := B.R(B.Copy(mtPtr, Arg2), mtPtr);
+    if IsBuiltinCall(ACall, 'Exclude') then
+      StoreAt(Dup(Arg2), ArgType, B.R(B.Binary(moAnd, mtI64,
+        LoadAt(Dup(Arg2), ArgType, 'set'), Arg), mtI64), False, False, ACall.Name)
+    else
+      StoreAt(Dup(Arg2), ArgType, B.R(B.Binary(moOr, mtI64,
+        LoadAt(Dup(Arg2), ArgType, 'set'), Arg), mtI64), False, False, ACall.Name);
     Exit(True);
   end;
   if IsBuiltinCall(ACall, 'Sleep') and (ACall.Args.Count = 1) and (KindOf(ArgType) = vkInt) then
