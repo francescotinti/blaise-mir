@@ -941,3 +941,24 @@ Programma di prova: `intfs.pas` (stessa uscita; 1006 blocchi allocati e 1004 lib
 | Dopo questa sezione | 3150 | 98,6% |
 
 Verifiche: `unit.sh` 90 test; `check.sh --self` (46 programmi, auto-ricompilazione identica, stessi blocchi allocati e liberati); `suite.sh` (stesso resoconto nelle due build); `workloads.sh` (33 esecuzioni identiche).
+
+## 43. Record annidati, array di record di più tipi, `DoAssemble`: da 3150 a 3154 routine (16 dicembre 2026)
+
+- **Record con record dentro.** I campi contati di un record annidato sono elencati dove stanno, sommando gli scostamenti, nell'ordine in cui li percorre upstream (`EmitRecordFieldReleases` scende nei campi di tipo record). Copie, parametri per valore, risultati e svolgimento di un'eccezione usano già quell'elenco, quindi non è servito altro.
+- **`SetLength` su array di record di tipi diversi nella stessa routine.** La routine di supporto `__DynElems_<n>` è numerata da upstream e prima era letta dal corpo solo se ce n'era una. Ora, quando ce n'è più d'una, è riconosciuta da quello che fa: dimensione dell'elemento e posti che rilascia (letti dalla metà della routine che rilascia). Due routine con la stessa forma fanno la stessa cosa, quindi la scelta è sicura; un corpo che non si legge per intero non viene riconosciuto e la routine resta a upstream.
+- **Chiamata tramite interfaccia con più di sei argomenti**: tolto il limite, l'emettitore li mette già sullo stack.
+
+Routine recuperate: `ParseLine`, `ResolveToolchain`, `TArm64Assembler.Assemble`, `DoAssemble`.
+
+Programmi di prova: `nestedrec.pas` (1418 blocchi allocati, 1416 liberati in entrambe le build, compreso il caso con eccezione), `recarrays.pas` (5226 e 5224), `intfs.pas` esteso con il metodo a sette argomenti (1008 e 1006).
+
+| | Routine dall'IR | Su 3194 |
+|---|---|---|
+| Dopo la sezione 42 | 3150 | 98,6% |
+| Dopo questa sezione | 3154 | 98,7% |
+
+**Tempo.** `DoAssemble` e `ParseLine` sono sul percorso caldo, ma portarle all'IR non sposta il tempo di auto-compilazione: cinque esecuzioni alternate, mediana 17,56 s con il compilatore della sezione 41 e 17,28 s con questo (differenza dentro il rumore). È quanto previsto dalla sezione 41: lì il tempo è speso in copie e azzeramenti di `TParsedLine` scritti nel sorgente, che l'IR rifà uguali. Nella stessa misura il compilatore di upstream costruito da sé impiega 22,0 s.
+
+Verifiche: `unit.sh` 90 test; `check.sh --self` (48 programmi, auto-ricompilazione identica, stessi blocchi allocati e liberati); `suite.sh` (stesso resoconto nelle due build); `workloads.sh` (33 esecuzioni identiche).
+
+**Restano 40 routine**: array aperti (5), indice di array che chiama (4), indirizzo di qualcosa che non è una variabile semplice (4), `Format` con float (2), `for … in` (2), `Float32` (3), closure (3), `UpCase` del risultato di una chiamata (2, lasciate apposta), esterne con risultato contato (2, lasciate apposta), `Supports` (1) e casi singoli.

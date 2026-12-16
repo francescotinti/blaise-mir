@@ -553,6 +553,10 @@ begin
   begin
     { records with counted fields: the routine upstream made for them }
     Hook := FEnv.ElemHook(FFunc.Name);
+    if (Hook = '') and (Elem.Kind = tyRecord) then
+      { more than one in this routine: the one made for this shape }
+      Hook := FEnv.ElemHookFor(FFunc.Name,
+        IntToStr(Elem.RawSize()) + ' ' + RecordFields(Elem));
     if Hook = '' then
       Hook := '?';
   end;

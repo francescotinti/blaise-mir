@@ -256,8 +256,6 @@ begin
     N := AArgs.Count;
   if ((Params = nil) and (N > 0)) or ((Params <> nil) and (Params.Count <> N)) then
     Unsupported('interface call ' + AMethod + ' whose parameters are not known');
-  if N > 5 then
-    Unsupported('interface call ' + AMethod + ' with arguments on the stack');
   Ret := mtVoid;
   if ARet <> nil then
   begin

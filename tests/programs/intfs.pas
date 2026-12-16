@@ -9,6 +9,7 @@ type
     procedure Grow(N: Int64);
     function Name(): string;
     function Tag(const T: string; Wide: Boolean): string;
+    function Many(const A: string; B, C, D, E, F, G: Int64): Int64;
   end;
 
   TSquare = class(TObject, IShape)
@@ -17,7 +18,14 @@ type
     procedure Grow(N: Int64);
     function Name(): string;
     function Tag(const T: string; Wide: Boolean): string;
+    function Many(const A: string; B, C, D, E, F, G: Int64): Int64;
   end;
+
+{ more arguments than there are registers for }
+function TSquare.Many(const A: string; B, C, D, E, F, G: Int64): Int64;
+begin
+  Result := Length(A) + B + C * 10 + D * 100 + E * 1000 + F * 10000 + G * 100000 + Side;
+end;
 
 function TSquare.Area(): Int64;
 begin
@@ -114,6 +122,8 @@ begin
     Result := Result + 10;
   L := Make(N + 1);
   Result := Result + L.Area();
+  L.Many('x' + IntToStr(N), 1, 2, 3, 4, 5, 6);
+  Result := Result + L.Many('abc', N, 2, 3, 4, 5, 6);
   L := nil;
   if L = nil then
     Result := Result + 100;
