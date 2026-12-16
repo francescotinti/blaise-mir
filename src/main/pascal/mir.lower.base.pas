@@ -36,6 +36,9 @@ type
       one array of records the routine ARoutine resizes; '' when it cannot
       be told. }
     function ElemHook(const ARoutine: string): string; virtual;
+    { The table of methods upstream's body of ARoutine gives the objects it
+      turns into interface values; '' unless it names exactly one. }
+    function ItabHook(const ARoutine: string): string; virtual;
     { The label of the thread variable AName, '' unless exactly one label
       can be it. }
     function ThreadLabel(const AName: string): string; virtual;
@@ -59,6 +62,8 @@ type
     IsConst: Boolean;    { a const parameter kept in the frame: never written }
     Fields: string;      { for a record of the frame's with counted fields:
                            their kinds and offsets, as TMirSlot.Fields }
+    Itab: Int;           { for an interface parameter: the register its
+                           second word arrives in }
   end;
 
   TLowerBase = class
@@ -94,6 +99,8 @@ type
     FSelfReg: Int;                { -1 outside a method }
     FSelfSlot: string;            { the frame slot that holds Self, when a
                                     nested routine is handed its address }
+    FIntfDestReg: Int;            { the same for the next call that returns
+                                    an interface: -1 when there is none }
     FRecDestReg: Int;             { the register with the address the next
                                     record-returning call writes its result
                                     to; -1 for a place of the frame's own }
@@ -192,6 +199,7 @@ function MirRoutineSymbol(ADecl: TMethodDecl): string;
 function KindOf(AType: TTypeDesc): TValKind;
 function IsPlainRecord(AType: TTypeDesc): Boolean;
 function IsMethodPtr(AType: TTypeDesc): Boolean;
+function IsIntf(AType: TTypeDesc): Boolean;
 function IsPlainStaticArray(AType: TTypeDesc): Boolean;
 function QuietIndex(AExpr: TASTExpr): Boolean;
 function IsManaged(AType: TTypeDesc): Boolean;
@@ -256,6 +264,14 @@ function IsMethodPtr(AType: TTypeDesc): Boolean;
 begin
   Result := (AType <> nil) and (AType.Kind = tyProcedural) and
     TProceduralTypeDesc(AType).IsMethodPtr and not TProceduralTypeDesc(AType).IsReference;
+end;
+
+{ An interface value: two words, the object and then the table of the
+  methods it answers the interface with.  A variable that holds one holds a
+  reference to the object. }
+function IsIntf(AType: TTypeDesc): Boolean;
+begin
+  Result := (AType <> nil) and (AType.Kind = tyInterface);
 end;
 
 { A fixed array of integers, Booleans or raw pointers: a block of bytes. }
@@ -440,6 +456,7 @@ begin
   FFreeExc := TStringList.Create();
   FSelfReg := -1;
   FRecDestReg := -1;
+  FIntfDestReg := -1;
   FLabels := 0;
   FOpen := False;
 end;
@@ -500,7 +517,7 @@ end;
 
 procedure TLowerBase.CheckSignature(ADecl: TMethodDecl; AIsCallee: Boolean);
 var
-  I: Int;
+  I, J: Int;
   P: TMethodParam;
 begin
   if (ADecl.OwnerTypeName <> '') and
@@ -548,6 +565,23 @@ begin
         Unsupported('method pointer parameter ' + P.ParamName + ' of a nested routine');
       Continue;
     end;
+    if IsIntf(P.ResolvedType) then
+    begin
+      { its two words go in two registers, as upstream passes them; by
+        value only, which is the form that keeps its own reference }
+      if P.IsVarParam or P.IsOutParam or P.IsOpenArray or P.IsConstParam then
+        Unsupported('interface parameter ' + P.ParamName + ' that is not by value');
+      if (ADecl.CapturedVars <> nil) and (ADecl.CapturedVars.Count > 0) then
+        Unsupported('interface parameter ' + P.ParamName + ' of a nested routine');
+      { a result buffer and a receiver may come first }
+      if I + 2 > 4 then
+        Unsupported('interface parameter ' + P.ParamName + ' that may be passed on the stack');
+      for J := 0 to I - 1 do
+        if IsIntf(TMethodParam(ADecl.Params.Items[J]).ResolvedType) or
+           (KindOf(TMethodParam(ADecl.Params.Items[J]).ResolvedType) = vkFloat) then
+          Unsupported('interface parameter ' + P.ParamName + ' after one that is not one word');
+      Continue;
+    end;
     if P.IsOpenArray then
       Unsupported('open-array parameter ' + P.ParamName);
     if P.IsVarParam or P.IsOutParam then
@@ -559,7 +593,13 @@ begin
     else
       OwnedType(P.ResolvedType, 'parameter ' + P.ParamName);
   end;
-  if ADecl.ResolvedReturnType <> nil then
+  if IsIntf(ADecl.ResolvedReturnType) then
+  begin
+    { its two words are written through a pointer the caller passes first }
+    if ADecl.IsExternal then
+      Unsupported('result of interface type from external routine ' + ADecl.Name);
+  end
+  else if ADecl.ResolvedReturnType <> nil then
   begin
     if ADecl.ResolvedReturnType.Kind = tyRecord then
     begin
@@ -1113,6 +1153,11 @@ begin
 end;
 
 function TMirEnv.GlobalLabel(const AName: string): string;
+begin
+  Result := '';
+end;
+
+function TMirEnv.ItabHook(const ARoutine: string): string;
 begin
   Result := '';
 end;

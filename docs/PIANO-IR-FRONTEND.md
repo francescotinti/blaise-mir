@@ -916,3 +916,28 @@ Prima di scrivere altre ottimizzazioni ho misurato dove il compilatore costruito
 **Controlli sui limiti: zero.** Una build di prova che non emette nessun controllo (non valida, serve solo da tetto) compila il compilatore negli stessi tempi: 16,7–18,6 s contro 16,7–18,4 s, uscita identica. Eliminarli con un'analisi non può dare più di così.
 
 **Conclusione.** Nessuna delle ottimizzazioni rimaste della tappa 5 (SSA, linear scan, coppie retain/release, controlli sui limiti) può spostare il tempo di questo carico in modo misurabile: il tempo sta nel codice del runtime e nelle copie di record dell'assembler, che l'IR riproduce ma non decide. La tappa 5 si chiude qui. Ciò che invece rende è portare all'IR le routine calde ancora di upstream: `DoAssemble`, la più pesante, è una delle otto ferme per le interfacce.
+
+## 42. Interfacce: da 3145 a 3150 routine (16 dicembre 2026)
+
+Un valore di tipo interfaccia è fatto di due parole: l'oggetto e la tabella dei metodi con cui la sua classe risponde all'interfaccia (`itab_<Classe>_<Interfaccia>`). Il lowering ora copre le forme che servono al compilatore:
+
+- **Parametro per valore**: le due parole arrivano in due registri consecutivi; la routine le tiene in un blocco di 16 byte del frame, prende un riferimento all'oggetto all'ingresso e lo rilascia all'uscita, come upstream. Il blocco è dichiarato come un record con un campo contato, così l'uscita e lo svolgimento di un'eccezione lo rilasciano senza codice apposito.
+- **Variabile locale**: stesso blocco, azzerato all'ingresso.
+- **Chiamata di un metodo**: gli argomenti prima, poi le due parole; l'indirizzo è letto dalla tabella alla posizione del metodo nell'interfaccia e l'oggetto va come `Self`. Una locale o un parametro per valore tiene vivo l'oggetto da sé, quindi non serve un riferimento in più (è la regola `RecvNameIsHeld` di upstream).
+- **Assegnazione di un oggetto**: la prima parola come una variabile di classe (retain del nuovo, release del vecchio), la seconda con l'indirizzo della tabella. Il nome della tabella non è ricostruito: è letto dal corpo che upstream ha generato per la stessa routine, e se lì ce n'è più d'una la routine resta a upstream.
+- **`nil`**: assegnazione (release, due zeri) e confronto (sulla prima parola).
+- **Argomento**: le due parole di una variabile della routine, prestate; il chiamato prende il suo riferimento.
+- **Risultato**: il chiamante passa per primo il puntatore a due parole azzerate, il chiamato ci scrive. `V := F()` usa due parole del frame che il frame non possiede (se la chiamata solleva restano come le lascia upstream), poi la variabile rilascia ciò che aveva e le prende.
+
+Restano a upstream: parametri `const`/`var` di tipo interfaccia, ricevitori che sono campi o globali, risultati di tipo interfaccia usati fuori da un'assegnazione, conversione di un oggetto in interfaccia nel passare un argomento, copia fra due variabili interfaccia, `Supports`.
+
+Routine recuperate: `RegisterDepInits`, `TCompileWorker.CompileUnit`, `TBackendDriver.CreateUnitCodeGen`, `TNativeBackendDriver.CreateCodeGen` e `CreateUnitCodeGen`. `DoAssemble` e `HandleDirective` non sono più fermate dalle interfacce ma da altro (il record `TParsedLine` con record annidati, una locale `Float32`).
+
+Programma di prova: `intfs.pas` (stessa uscita; 1006 blocchi allocati e 1004 liberati in entrambe le build, compreso il caso in cui un'eccezione attraversa una routine con una locale interfaccia).
+
+| | Routine dall'IR | Su 3194 |
+|---|---|---|
+| Dopo la sezione 39 | 3145 | 98,5% |
+| Dopo questa sezione | 3150 | 98,6% |
+
+Verifiche: `unit.sh` 90 test; `check.sh --self` (46 programmi, auto-ricompilazione identica, stessi blocchi allocati e liberati); `suite.sh` (stesso resoconto nelle due build); `workloads.sh` (33 esecuzioni identiche).
