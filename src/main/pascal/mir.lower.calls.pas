@@ -21,15 +21,19 @@ type
       AGlobalClass: TTypeDesc = nil; AIsGlobal: Boolean = False): TMirOperand;
     procedure DiscardResult(AValue: TMirOperand; ADecl: TMethodDecl);
     function LowerIndirectCall(AProc: TObject; const AName: string; AGlobal: Boolean;
-      AArgs: TObjectList): TMirOperand;
-    function MethodPtrArgument(AExpr: TASTExpr; const AName: string): TMirOperand;
+      AArgs: TObjectList; AField: TFieldInfo = nil): TMirOperand;
+    function MethodPtrArgument(AExpr: TASTExpr; const AName: string;
+      ADest: TMirOperand = nil): TMirOperand;
+    procedure AssignMethodPtr(ADest: TMirOperand; AExpr: TASTExpr);
+    function MethodPtrPlace(AExpr: TASTExpr): TMirOperand;
     function IntfVar(AExpr: TASTExpr; const AName, AWhat: string): TLocal;
     function LowerIntfCall(const AObjName: string; AObjExpr: TASTExpr; AIsGlobal: Boolean;
       AIntf: TTypeDesc; const AMethod: string; AArgs: TObjectList;
       ARet: TTypeDesc): TMirOperand;
     function AddressArgument(AExpr: TASTExpr; AParam: TMethodParam; const AName: string): TMirOperand;
     function LowerCall(ADecl: TMethodDecl; AArgs: TObjectList; const AName: string;
-      ASelf: TMirOperand = nil; AVirtual: Boolean = False): TMirOperand;
+      ASelf: TMirOperand = nil; AVirtual: Boolean = False;
+      const AGlobalSelf: string = ''): TMirOperand;
     function ClassStem(AType: TTypeDesc): string;
     function TypeInfoOf(AType: TTypeDesc): TMirOperand;
     function LowerConstruct(AType: TTypeDesc; ADecl: TMethodDecl; AArgs: TObjectList;
@@ -105,7 +109,9 @@ begin
     if (AExpr <> nil) or (AImplicitBase <> nil) or (AGlobalClass = nil) or
        (AGlobalClass.Kind <> tyClass) then
       Unsupported('member of a global variable');
-    Recv := LowerReceiver(AName, nil, nil, RecvType, 1);
+    { read after the arguments and kept alive for the call, as upstream
+      has it: the call may give the variable another object }
+    Exit(LowerCall(ADecl, AArgs, AMember, nil, ADecl.VTableSlot >= 0, AName));
   end
   else
     Recv := LowerReceiver(AName, AExpr, AImplicitBase, RecvType);
@@ -127,12 +133,12 @@ end;
   go as in a direct call; the address is read after them, as upstream has
   it.  nil for a procedure. }
 function TLowerCalls.LowerIndirectCall(AProc: TObject; const AName: string;
-  AGlobal: Boolean; AArgs: TObjectList): TMirOperand;
+  AGlobal: Boolean; AArgs: TObjectList; AField: TFieldInfo = nil): TMirOperand;
 var
   PT: TProceduralTypeDesc;
   P: TProcParamInfo;
   Ops: TObjectList;
-  I, Mark, Reg: Int;
+  I, Mark, Reg, Fld: Int;
   Op, Callee: TMirOperand;
   Want, Ret: TMirType;
   V: TLocal;
@@ -143,7 +149,8 @@ begin
   if not (AProc is TProceduralTypeDesc) then
     Unsupported('indirect call ' + AName);
   PT := TProceduralTypeDesc(AProc);
-  if PT.IsReference or (PT.CallingConv <> '') or (PT.IsMethodPtr and AGlobal) then
+  if PT.IsReference or (PT.CallingConv <> '') or (PT.IsMethodPtr and AGlobal) or
+     ((AField <> nil) and not PT.IsMethodPtr) then
     Unsupported('call through ' + AName + ', which is not a plain routine address');
   if AArgs.Count <> PT.Params.Count then
     Unsupported('call through ' + AName + ' relying on default arguments');
@@ -170,14 +177,30 @@ begin
       { the object goes first, and is kept alive for the call: upstream
         takes a reference to it after the arguments and gives it back when
         the call returns }
-      V := FindVar(AName);
-      if (V = nil) or (not IsMethodPtr(V.Desc)) or V.ByRef or (V.Slot <> '') then
-        Unsupported('indirect call ' + AName);
-      Reg := B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(V.Reg, mtPtr), B.Imm(8, mtPtr)), mtPtr));
-      B.Retain(akClass, B.R(Reg, mtPtr));
-      HoldKind(B.R(Reg, mtPtr), akClass);
-      Ops.Insert(0, B.R(Reg, mtPtr));
-      Callee := B.R(B.Load(mtPtr, B.R(V.Reg, mtPtr)), mtPtr);
+      if AField <> nil then
+      begin
+        { the two words are a field of Self.  The object they name is kept
+          to the end of the statement, as upstream keeps it. }
+        Fld := B.Copy(mtPtr, FieldAddr(SelfValue(), AField));
+        Reg := B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(Fld, mtPtr), B.Imm(8, mtPtr)), mtPtr));
+        B.Retain(akClass, B.R(Reg, mtPtr));
+        FStmtHeld.Add(NewTempKind(B.R(Reg, mtPtr), akClass));
+        SetLength(FStmtKinds, FStmtHeld.Count);
+        FStmtKinds[FStmtHeld.Count - 1] := akClass;
+        Ops.Insert(0, B.R(Reg, mtPtr));
+        Callee := B.R(B.Load(mtPtr, B.R(Fld, mtPtr)), mtPtr);
+      end
+      else
+      begin
+        V := FindVar(AName);
+        if (V = nil) or (not IsMethodPtr(V.Desc)) or V.ByRef or (V.Slot <> '') then
+          Unsupported('indirect call ' + AName);
+        Reg := B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(V.Reg, mtPtr), B.Imm(8, mtPtr)), mtPtr));
+        B.Retain(akClass, B.R(Reg, mtPtr));
+        HoldKind(B.R(Reg, mtPtr), akClass);
+        Ops.Insert(0, B.R(Reg, mtPtr));
+        Callee := B.R(B.Load(mtPtr, B.R(V.Reg, mtPtr)), mtPtr);
+      end;
     end
     else if AGlobal then
       Callee := B.R(B.Load(mtPtr, GlobalAddr(AName)), mtPtr)
@@ -301,7 +324,45 @@ end;
   words, the routine's address and the object.  @Obj.Method builds them in
   a block of the frame, the object borrowed; a variable of this routine
   that holds such a value gives its own. }
-function TLowerCalls.MethodPtrArgument(AExpr: TASTExpr; const AName: string): TMirOperand;
+{ Where a variable of this routine or a field of Self keeps the two words
+  of a 'procedure of object' value. }
+function TLowerCalls.MethodPtrPlace(AExpr: TASTExpr): TMirOperand;
+var
+  V: TLocal;
+  Id: TIdentExpr;
+begin
+  if not (AExpr is TIdentExpr) then
+    Unsupported('method pointer that is not a variable or a field of Self');
+  Id := TIdentExpr(AExpr);
+  if Id.IsImplicitSelf and (Id.ImplicitFieldInfo <> nil) and
+     IsMethodPtr(TFieldInfo(Id.ImplicitFieldInfo).TypeDesc) then
+    Exit(FieldAddr(SelfValue(), TFieldInfo(Id.ImplicitFieldInfo)));
+  V := FindVar(Id.Name);
+  if Id.IsGlobal or Id.IsImplicitSelf or (V = nil) or (not IsMethodPtr(V.Desc)) or V.ByRef or
+     (V.Slot <> '') then
+    Unsupported('method pointer that is not a variable or a field of Self');
+  Result := B.R(V.Reg, mtPtr);
+end;
+
+{ ADest := AExpr for a 'procedure of object' place: nil clears the two
+  words; @Obj.Method writes the object, borrowed, and the routine. }
+procedure TLowerCalls.AssignMethodPtr(ADest: TMirOperand; AExpr: TASTExpr);
+var
+  A: Int;
+begin
+  if AExpr is TNilLiteral then
+  begin
+    A := B.Copy(mtPtr, ADest);
+    B.Store(mtPtr, B.Imm(0, mtPtr), B.R(A, mtPtr));
+    B.Store(mtPtr, B.Imm(0, mtPtr),
+      B.R(B.Binary(moAdd, mtPtr, B.R(A, mtPtr), B.Imm(8, mtPtr)), mtPtr));
+    Exit;
+  end;
+  MethodPtrArgument(AExpr, 'an assignment', ADest);
+end;
+
+function TLowerCalls.MethodPtrArgument(AExpr: TASTExpr; const AName: string;
+  ADest: TMirOperand = nil): TMirOperand;
 var
   FA: TFieldAccessExpr;
   MD: TMethodDecl;
@@ -316,6 +377,16 @@ begin
     V := FindVar(TIdentExpr(AExpr).Name);
     if (V = nil) or (not IsMethodPtr(V.Desc)) or V.ByRef or (V.Slot <> '') then
       Unsupported('method pointer argument to ' + AName + ' that is not a variable of this routine');
+    if ADest <> nil then
+    begin
+      { a copy of the variable's two words }
+      A := B.Copy(mtPtr, ADest);
+      B.Store(mtPtr, B.R(B.Load(mtPtr, B.R(V.Reg, mtPtr)), mtPtr), B.R(A, mtPtr));
+      B.Store(mtPtr, B.R(B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(V.Reg, mtPtr),
+        B.Imm(8, mtPtr)), mtPtr)), mtPtr),
+        B.R(B.Binary(moAdd, mtPtr, B.R(A, mtPtr), B.Imm(8, mtPtr)), mtPtr));
+      Exit(B.R(A, mtPtr));
+    end;
     Exit(B.R(V.Reg, mtPtr));
   end;
   if not ((AExpr is TAddrOfExpr) and (TAddrOfExpr(AExpr).Expr is TFieldAccessExpr)) then
@@ -345,10 +416,15 @@ begin
       Unsupported('address of a method of something that is not a local object');
     Recv := ReadVar(V);
   end;
-  Inc(FRecTemps);
-  Slot := 'mp' + IntToStr(FRecTemps);
-  B.AddSlot(Slot, 16, 8);
-  A := B.SlotAddr(Slot);
+  if ADest <> nil then
+    A := B.Copy(mtPtr, ADest)
+  else
+  begin
+    Inc(FRecTemps);
+    Slot := 'mp' + IntToStr(FRecTemps);
+    B.AddSlot(Slot, 16, 8);
+    A := B.SlotAddr(Slot);
+  end;
   B.Store(mtPtr, Dup(Recv), B.R(B.Binary(moAdd, mtPtr, B.R(A, mtPtr), B.Imm(8, mtPtr)), mtPtr));
   if MD.VTableSlot >= 0 then
   begin
@@ -372,6 +448,7 @@ var
   Id: TIdentExpr;
   V: TLocal;
   Field: TFieldInfo;
+  ElT, ArrT: TTypeDesc;
 begin
   if IsFieldPlace(AExpr) then
   begin
@@ -398,6 +475,24 @@ begin
        (ByteSizeOf(AExpr.ResolvedType) <> ByteSizeOf(AParam.ResolvedType)) then
       Unsupported('argument passed by reference to ' + AName + ' as another type');
     Exit(GlobalAddr(TIdentExpr(AExpr).Name));
+  end;
+  if (AExpr is TStringSubscriptExpr) and (TStringSubscriptExpr(AExpr).IndexExpr <> nil) and
+     (TStringSubscriptExpr(AExpr).StrExpr.ResolvedType <> nil) and
+     ((TStringSubscriptExpr(AExpr).StrExpr.ResolvedType.Kind = tyDynArray) or
+      IsPlainStaticArray(TStringSubscriptExpr(AExpr).StrExpr.ResolvedType)) then
+  begin
+    { an element of an array of plain values: its address, the index
+      checked as for a read }
+    ElT := ElemTypeOf(TStringSubscriptExpr(AExpr).StrExpr.ResolvedType);
+    if (ElT = nil) or (AParam.ResolvedType = nil) or IsManaged(ElT) or
+       (KindOf(ElT) = vkNone) or (ElT.Kind <> AParam.ResolvedType.Kind) or
+       (ByteSizeOf(ElT) <> ByteSizeOf(AParam.ResolvedType)) then
+      Unsupported('argument passed by reference to ' + AName + ' as another type');
+    if not QuietIndex(TStringSubscriptExpr(AExpr).IndexExpr) then
+      Unsupported('array index that may call');
+    Result := ArrayStorage(TStringSubscriptExpr(AExpr).StrExpr, ArrT);
+    Exit(ElemAddr(Result, ArrT,
+      LowerInt(TStringSubscriptExpr(AExpr).IndexExpr, 'array index')));
   end;
   if not (AExpr is TIdentExpr) then
     Unsupported('argument passed by reference to ' + AName + ' that is not a variable');
@@ -468,10 +563,10 @@ end;
   AVirtual dispatches through the receiver's vtable, whose slot k is at
   offset (k + 1) * 8. }
 function TLowerCalls.LowerCall(ADecl: TMethodDecl; AArgs: TObjectList; const AName: string;
-  ASelf: TMirOperand; AVirtual: Boolean): TMirOperand;
+  ASelf: TMirOperand; AVirtual: Boolean; const AGlobalSelf: string = ''): TMirOperand;
 var
   Ops: TObjectList;
-  I, Reg, Mark, VT, Fn: Int;
+  I, Reg, Mark, VT, Fn, SelfAt: Int;
   Op: TMirOperand;
   Want, Ret: TMirType;
   RecRet, RecSret, IntfRet: Boolean;
@@ -489,7 +584,8 @@ begin
   if ADecl = nil then
     Unsupported('call to built-in or unresolved routine ' + AName);
   CheckSignature(ADecl, True);
-  if ((ADecl.OwnerTypeName <> '') and (not ADecl.IsStatic)) <> (ASelf <> nil) then
+  if ((ADecl.OwnerTypeName <> '') and (not ADecl.IsStatic)) <>
+     ((ASelf <> nil) or (AGlobalSelf <> '')) then
     Unsupported('call to ' + AName + ' with or without a receiver, against its declaration');
   if AArgs.Count <> ADecl.Params.Count then
     Unsupported('call to ' + AName + ' relying on default arguments');
@@ -541,6 +637,7 @@ begin
       Ops.Add(B.R(Dest, mtPtr));
     if IntfRet then
       Ops.Add(B.R(IDest, mtPtr));
+    SelfAt := Ops.Count;
     if ASelf <> nil then
       Ops.Add(ASelf);
     for I := 0 to AArgs.Count - 1 do
@@ -563,7 +660,7 @@ begin
           the callee takes its own reference }
         if not IsIntf(TASTExpr(AArgs.Items[I]).ResolvedType) then
           Unsupported('argument to ' + AName + ' converted to an interface');
-        if Ops.Count > 4 then
+        if (Ops.Count > 4) or ((AGlobalSelf <> '') and (Ops.Count > 3)) then
           Unsupported('interface argument to ' + AName + ' that may be passed on the stack');
         IV := IntfVar(TASTExpr(AArgs.Items[I]), '', 'interface argument to ' + AName);
         Ops.Add(B.R(B.Load(mtPtr, B.R(IV.Reg, mtPtr)), mtPtr));
@@ -578,6 +675,15 @@ begin
       if FOwned then
         HoldTemp(Op, TASTExpr(AArgs.Items[I]).ResolvedType);
       Ops.Add(Op);
+    end;
+    if AGlobalSelf <> '' then
+    begin
+      { the object a module-level variable holds, read once the arguments
+        are ready and kept until the call returns }
+      ASelf := B.R(B.Load(mtPtr, GlobalAddr(AGlobalSelf)), mtPtr);
+      B.Retain(akClass, Dup(ASelf));
+      HoldKind(Dup(ASelf), akClass);
+      Ops.Insert(SelfAt, ASelf);
     end;
     Ret := mtVoid;
     if RecRet and not RecSret then
@@ -695,6 +801,17 @@ begin
   FCallFresh := False;
   Result := nil;
   FCallOwned := False;
+  if ACall.IsProcFieldCall and (ACall.LoweredCall = nil) and (ACall.ProcFieldInfo <> nil) and
+     IsMethodPtr(ACall.ProcFieldInfo.TypeDesc) and (FSelfReg >= 0) then
+  begin
+    { a field of Self that holds a 'function of object' }
+    Result := LowerIndirectCall(ACall.ProcFieldInfo.TypeDesc, ACall.Name, False, ACall.Args,
+      ACall.ProcFieldInfo);
+    FCallFresh := False;
+    if Result = nil then
+      Unsupported('procedure ' + ACall.Name + ' used as a value');
+    Exit;
+  end;
   if (ACall.LoweredCall <> nil) or
      ACall.IsProcFieldCall or ACall.IsIntfConversion or ACall.IsBuiltinHasClassAttr or
      (ACall.AttrRTTIBuiltin <> '') then
@@ -1173,6 +1290,22 @@ begin
     StartBlock(Name);
     Exit(B.R(Tmp, mtI64));
   end;
+  if IsBuiltinCall(ACall, 'Assigned') and (ACall.Args.Count = 1) then
+  begin
+    { whether the value is not nil: of a 'procedure of object', its first
+      word, the routine }
+    if IsMethodPtr(ArgType) then
+      Arg := B.R(B.Load(mtPtr, MethodPtrPlace(TASTExpr(ACall.Args.Items[0]))), mtPtr)
+    else
+    begin
+      if (ArgType = nil) or (KindOf(ArgType) <> vkPtr) then
+        Unsupported('Assigned of something that is not a pointer');
+      Arg := LowerExpr(TASTExpr(ACall.Args.Items[0]));
+      if FOwned or (Arg.Typ <> mtPtr) then
+        Unsupported('Assigned of a call''s result');
+    end;
+    Exit(B.R(B.Compare(moICmp, mcNe, Arg, B.Imm(0, mtPtr)), mtI8));
+  end;
   if IsBuiltinCall(ACall, 'UpCase') and (ACall.Args.Count = 1) then
   begin
     { of a string, its first byte.  Upstream does not release a string made
@@ -1430,9 +1563,11 @@ begin
           (ArgType.Kind in [tyPointer, tyPChar, tyNil, tyString]) then
   begin
     { the same address: of a string, where its bytes start.  No reference
-      is taken, so a string made on the way is not accepted. }
+      is taken or given back: upstream never releases a string a call made
+      on the way, and the same is done here so that both builds free the
+      same blocks. }
     Result := LowerExpr(TASTExpr(ACall.Args.Items[0]));
-    if FOwned then
+    if FOwned and (ArgType.Kind <> tyString) then
       Unsupported('PChar of a call''s result');
   end
   else if SameText(ACall.Name, 'Pointer') and (ArgType <> nil) and
@@ -1445,8 +1580,10 @@ begin
     else
       Result := B.Imm(Result.Value, mtPtr);
   end
-  else if SameText(ACall.Name, 'Pointer') and (ArgType <> nil) and
-          (ArgType.Kind in [tyClass, tyPointer, tyPChar, tyNil, tyString]) then
+  else if SameText(ACall.Name, 'Pointer') and
+          (((ArgType <> nil) and (ArgType.Kind in [tyClass, tyPointer, tyPChar, tyNil, tyString])) or
+           ((ACall.Args.Items[0] is TAddrOfExpr) and
+            (TAddrOfExpr(ACall.Args.Items[0]).ResolvedFreeRoutine <> nil))) then
   begin
     Result := LowerExpr(TASTExpr(ACall.Args.Items[0]));
     if FOwned then

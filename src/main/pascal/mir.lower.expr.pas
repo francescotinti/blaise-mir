@@ -30,7 +30,8 @@ type
     function LowerCondition(AExpr: TASTExpr): TMirOperand;
     function IsFieldPlace(AExpr: TASTExpr): Boolean; override;
     function ArrayStorage(AExpr: TASTExpr; out AArr: TTypeDesc): TMirOperand; override;
-    function ElemAddr(AStorage: TMirOperand; AArr: TTypeDesc; AIdx: TMirOperand): TMirOperand;
+    function ElemAddr(AStorage: TMirOperand; AArr: TTypeDesc; AIdx: TMirOperand): TMirOperand; override;
+    function CharAt(AStr, AIdx: TMirOperand): TMirOperand;
     function IsGlobalPlace(AExpr: TASTExpr): Boolean; override;
     function FieldPlace(AExpr: TASTExpr; const AWhat: string; out AField: TFieldInfo; AIndexed: Boolean = False): TMirOperand; override;
   end;
@@ -76,6 +77,43 @@ begin
     Exit(LoadAt(ElemAddr(Recv, ArrField.TypeDesc,
       LowerInt(AExpr.PropIndexExpr, 'array index')), ElemTypeOf(ArrField.TypeDesc),
       'array element'));
+  end;
+  if AExpr.IsCharAccess and (AExpr.PropIndexExpr <> nil) and (AExpr.FieldInfo <> nil) and
+     (AExpr.PropRead = nil) and (AExpr.LoweredSubscript = nil) and (not AExpr.IsGlobal) and
+     (AExpr.FieldInfo.TypeDesc <> nil) and (AExpr.FieldInfo.TypeDesc.Kind = tyString) and
+     QuietIndex(AExpr.PropIndexExpr) then
+  begin
+    { Obj.Text[I]: the field's string, borrowed, then the index }
+    Base := nil;
+    if AExpr.IsImplicitSelf then
+      Base := AExpr.ImplicitBaseInfo;
+    Recv := LowerReceiver(AExpr.RecordName, AExpr.Base, Base, RecvType);
+    if (not FRecvRecord) and not PlaceHolds(RecvType, AExpr.IsClassAccess) then
+      Unsupported('field ' + AExpr.FieldName + ' of a value that is not a class instance or a plain record');
+    if FOwned then
+      HoldForStatement(Recv, RecvType);
+    Recv := LoadAt(FieldAddr(Recv, AExpr.FieldInfo), AExpr.FieldInfo.TypeDesc, 'field');
+    Result := CharAt(Recv, LowerInt(AExpr.PropIndexExpr, 'string index'));
+    FCallOwned := False;
+    Exit;
+  end;
+  if AExpr.IsGlobal and (AExpr.PropRead <> nil) and (AExpr.PropReadDecl <> nil) and
+     (not AExpr.IsImplicitSelf) and (AExpr.Base = nil) and (not AExpr.IsCharAccess) and
+     (not AExpr.IsArrayAccess) and (AExpr.LoweredSubscript = nil) and
+     (not AExpr.IsMethodCall) and (AExpr.PropOwnerDesc <> nil) then
+  begin
+    { a property of the object a module-level variable holds: its getter,
+      with the index when it takes one }
+    Index := TObjectList.Create(False);
+    try
+      if AExpr.PropIndexExpr <> nil then
+        Index.Add(AExpr.PropIndexExpr);
+      Result := LowerMemberCall(AExpr.RecordName, nil, nil, TMethodDecl(AExpr.PropReadDecl),
+        Index, AExpr.FieldName, AExpr.PropOwnerDesc, True);
+    finally
+      Index.Free();
+    end;
+    Exit;
   end;
   if AExpr.IsGlobal and (AExpr.IsMethodCall or (AExpr.PropRead <> nil) or
      (AExpr.FieldInfo = nil) or AExpr.IsImplicitSelf or (AExpr.Base <> nil)) then
@@ -510,6 +548,9 @@ begin
     Idx := LowerInt(Sub.IndexExpr, 'array index');
     Exit(ElemAddr(S, Arr, Idx));
   end;
+  if (Inner is TIdentExpr) and IsMethodPtr(Inner.ResolvedType) then
+    { where the two words of a 'procedure of object' are kept }
+    Exit(MethodPtrPlace(Inner));
   if (Inner is TIdentExpr) and (Inner.ResolvedType <> nil) and
      (Inner.ResolvedType.Kind = tyRecord) and IsPlainRecord(Inner.ResolvedType) then
   begin
@@ -627,19 +668,29 @@ begin
     end;
     Idx := LowerInt(AExpr.IndexExpr, 'string index');
   end;
+  Result := CharAt(S, Idx);
+end;
+
+{ The byte of string AStr at AIdx, the index checked against the length the
+  string keeps before its bytes; an empty string has none. }
+function TLowerExpr.CharAt(AStr, AIdx: TMirOperand): TMirOperand;
+var
+  Fail, Check, Ok: string;
+  Len, Ch: Int;
+begin
   Fail := NewLabel('rngfail');
   Check := NewLabel('rngcheck');
   Ok := NewLabel('rngok');
-  Branch(B.R(B.Compare(moICmp, mcNe, Dup(S), B.Imm(0, mtPtr)), mtI8), Check, Fail);
+  Branch(B.R(B.Compare(moICmp, mcNe, Dup(AStr), B.Imm(0, mtPtr)), mtI8), Check, Fail);
   StartBlock(Check);
-  Len := B.Load(mtI64, B.R(B.Binary(moSub, mtPtr, Dup(S), B.Imm(8, mtPtr)), mtPtr));
-  Branch(B.R(B.Compare(moICmp, mcULt, Dup(Idx), B.R(Len, mtI64)), mtI8), Ok, Fail);
+  Len := B.Load(mtI64, B.R(B.Binary(moSub, mtPtr, Dup(AStr), B.Imm(8, mtPtr)), mtPtr));
+  Branch(B.R(B.Compare(moICmp, mcULt, Dup(AIdx), B.R(Len, mtI64)), mtI8), Ok, Fail);
   StartBlock(Fail);
   B.CallList('_Raise_RangeError', mtVoid, FNoArgs);
   Jump(Ok);
   StartBlock(Ok);
-  Ch := B.Load(mtI8, B.R(B.Binary(moAdd, mtPtr, Dup(S),
-    B.R(B.Convert(moBitcast, mtPtr, Dup(Idx)), mtPtr)), mtPtr));
+  Ch := B.Load(mtI8, B.R(B.Binary(moAdd, mtPtr, Dup(AStr),
+    B.R(B.Convert(moBitcast, mtPtr, Dup(AIdx)), mtPtr)), mtPtr));
   Result := B.R(B.Convert(moZExt, mtI64, B.R(Ch, mtI8)), mtI64);
 end;
 

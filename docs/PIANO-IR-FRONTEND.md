@@ -990,3 +990,19 @@ Programmi di prova: `tail1.pas` (299 blocchi allocati e 276 liberati in entrambe
 Verifiche: `unit.sh` 90 test; `check.sh --self` (51 programmi, auto-ricompilazione identica, stessi blocchi allocati e liberati); `suite.sh` (stesso resoconto nelle due build); `workloads.sh` (33 esecuzioni identiche).
 
 **Restano 26 routine** (99,2% dall'IR).
+
+## 46. Casi singoli, secondo gruppo: da 3168 a 3178 routine (16 dicembre 2026)
+
+- **Puntatori a metodo (`procedure of object`) in un campo o in una locale.** Sono due parole, routine e oggetto, e l'oggetto è in prestito. Assegnazione di `nil` (due zeri), di `@Obj.Metodo` (oggetto e routine, quest'ultima letta dalla tabella virtuale se il metodo è virtuale), di un'altra variabile (copia delle due parole); `Assigned` guarda la prima parola; la chiamata attraverso un campo di `Self` prende un riferimento all'oggetto dopo gli argomenti e lo rende a fine istruzione, come upstream; `@Variabile` ne dà l'indirizzo (`TPeLinker.Create`, `DllOf`, `LinkViaPeLinker`, `TThread.Start`).
+- **Argomento `var` che è un elemento di un array** di valori semplici: l'indirizzo dell'elemento, con il controllo dei limiti di una lettura (i due `EmitFormatCall`).
+- **`for` su una variabile che altro codice raggiunge per indirizzo:** letta e scritta nel suo posto a ogni passo (`TX86_64Backend.VarOperand`).
+- **Oggetto tenuto da una variabile globale.** Upstream lo legge dopo aver valutato gli argomenti e lo trattiene per la durata della chiamata. L'IR lo leggeva prima degli argomenti e senza trattenerlo: **era una differenza da upstream**, visibile se un argomento o il metodo stesso sostituiscono l'oggetto nella variabile (`globalrecv.pas` lo prova: stampa `late(arg)`). Ora l'ordine e il riferimento sono quelli di upstream, per tutte le chiamate di questo tipo già generate dall'IR. In più sono accettate le proprietà con getter di un oggetto globale, anche indicizzate (`FillGenericDepHashes`).
+- **Byte di una stringa che è un campo** (`Sec.Data[I]`), con il controllo dei limiti (`ParseElfObject`).
+- **`PChar` del risultato di una chiamata.** Come per `UpCase`, upstream non rilascia mai quella stringa; l'IR riproduce la perdita, per la stessa ragione. Il caso si aggiunge all'elenco delle cose da segnalare a upstream.
+- **`Pointer(@Routine)`** (`_LeakTrackerEnable`).
+
+Programmi di prova: `methodptr2.pas` (188 blocchi allocati, 186 liberati in entrambe le build) e `globalrecv.pas` (124 e 121: i tre in meno sono le stringhe perse da `PChar`, uguali nelle due build).
+
+Verifiche: `unit.sh` 90 test; `check.sh --self` (53 programmi, auto-ricompilazione identica, stessi blocchi allocati e liberati); `suite.sh` (stesso resoconto nelle due build); `workloads.sh` (33 esecuzioni identiche).
+
+**Restano 16 routine** (99,5% dall'IR): 2 con `Format` di un float, 5 con array aperti, 4 con `Float32`, 3 legate alle closure, `CopyStream` (`Supports`) e `TElfObjectWriter.Finish` (array fisso locale di oggetti).
