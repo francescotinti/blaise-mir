@@ -517,7 +517,7 @@ Programmi di prova `dynarrays.pas` e `buffers.pas`: uscita e conteggi di memoria
 
 ## 24. Front-end: `uSemantic.pas` diviso da un programma (16 dicembre 2026)
 
-È la mappa del §4.2, scritta come strumento rilanciabile: `tools/split-semantic.py` legge `uSemantic.pas` di upstream al pin corrente e una tabella di regole (`tools/split-semantic.rules`: "strato, espressione regolare sul nome del metodo"), e scrive in `target/split` le stesse righe di codice come sedici unità. Upstream non è toccato e nessun corpo di metodo è riscritto.
+È la mappa del §4.2, scritta come strumento rilanciabile: `tools/split-class.py` legge `uSemantic.pas` di upstream al pin corrente e una tabella di regole (`tools/split-semantic.rules`: "strato, espressione regolare sul nome del metodo"), e scrive in `target/split` le stesse righe di codice come sedici unità. Upstream non è toccato e nessun corpo di metodo è riscritto.
 
 **Forma scelta.** Non le "classi collaboratrici con un contesto condiviso" ipotizzate nel §4.2, ma la tecnica provata lo stesso giorno su `mir.lower`: una **catena di classi**, una per unità. Il nucleo (`uSemantic.core`) tiene i 212 campi, le routine che non sono metodi e i metodi che nessuna regola nomina; ogni strato eredita dal precedente; in cima `uSemantic.pas` dichiara `TSemanticAnalyser` come ultimo anello, così il resto del compilatore non cambia. Un metodo che uno strato basso chiama in uno alto è dichiarato nel nucleo `virtual; abstract` e ridefinito dove sta. È la forma che non richiede di riscrivere i corpi; i collaboratori veri richiederebbero di cambiare ogni accesso a un campo.
 
@@ -542,7 +542,7 @@ Programmi di prova `dynarrays.pas` e `buffers.pas`: uscita e conteggi di memoria
 | `uSemantic.decls` | 3.511 | 29 |
 | `uSemantic` | 49 | 0 |
 
-**La prova che il comportamento non cambia** (`tools/split-semantic.sh`), che è quella di upstream stesso:
+**La prova che il comportamento non cambia** (`tools/split-frontend.sh`), che è quella di upstream stesso:
 
 1. il compilatore costruito dalle unità divise compila i sorgenti non divisi negli **stessi byte** del compilatore di upstream;
 2. con `--suite`, i test di upstream costruiti sulle unità divise ed eseguiti accanto al compilatore diviso danno lo **stesso resoconto**: 6369 test, lo stesso unico fallimento dovuto all'ambiente.
@@ -628,3 +628,20 @@ Provato e scartato: il test su nil prima di ogni release toglie chiamate ma non 
 **Non fatto della tappa 5:** SSA, eliminazione dei controlli sui limiti, linear scan vero. La promozione attuale sceglie fino a cinque posti per peso; i posti sono già condivisi tra registri che non vivono insieme, quindi il guadagno atteso da un linear scan è nei casi con più di cinque posti caldi.
 
 Verifiche: `unit.sh` 78 test; `check.sh --self`; `suite.sh` (1210 e 6369 test, stesso resoconto); `workloads.sh` (33 esecuzioni identiche).
+
+## 28. Front-end: anche il parser, e l'ordine degli strati (16 dicembre 2026)
+
+Lo strumento della sezione 24 non è più legato a `uSemantic.pas`: `tools/split-class.py UNITÀ CLASSE PREFISSO REGOLE USCITA` divide qualunque unità fatta di una classe sola. `tools/split-frontend.sh` (prima `split-semantic.sh`) lo applica alle due unità monolitiche del front-end e prova il risultato insieme.
+
+| Unità | Righe | Metodi | Unità generate | Metodi chiamati da uno strato più basso |
+|---|---|---|---|---|
+| `uSemantic.pas` | 30.192 | 449 | 16 | 93 (erano 123) |
+| `uParser.pas` | 7.883 | 127 | 10 | 13 (erano 17) |
+
+**Il parser è molto meno intrecciato della semantica**: il 10% dei metodi è chiamato dal basso, contro il 21%. Gli strati sono token, nomi, rifiuti, costanti, tipi, espressioni, istruzioni, dichiarazioni; la più grande delle unità ha 2.450 righe.
+
+**L'ordine degli strati ora è calcolato.** `--suggest-order` cerca, spostando uno strato alla volta finché migliora, l'ordine della catena con meno metodi chiamati dal basso. Le regole lo fissano con una riga `@order`, separata dall'ordine delle righe (che decide solo quale regola incontra per prima un nome). È una ricerca locale: trova un ordine migliore, non dimostra che sia il migliore.
+
+Prova, con entrambe le unità divise: stessi byte nell'auto-compilazione, e i 6369 test di upstream danno lo stesso resoconto (1 fallimento, lo stesso).
+
+Restano i limiti della sezione 24: è una divisione in file, tutti gli strati vedono tutti i campi, i corpi non sono toccati. I 93 metodi della semantica sono l'elenco da cui partirebbe una divisione vera in componenti.

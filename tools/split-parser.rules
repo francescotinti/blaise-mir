@@ -1,0 +1,16 @@
+# Which unit each method of TParser goes to; see split-semantic.rules for how a
+# line is read.  The layers, lowest first: the token stream, the names the
+# parser keeps to tell a call from a cast, what it refuses, then the grammar
+# from expressions up to declarations.
+tokens    ^(Advance|Peek|EnsureAhead|Expect|Check|Paren|GenericArgsAhead|FoldGenericArgs|SubrangeAhead|ArrowLambdaAhead)
+names     ^(Declare|PopScope|IsUsedUnit|IsUnitPrefix|TryCollapse|AddLinkLib)
+rejects   ^Reject|^IsRemoved
+exprs     (Expr$|AddSub|Term$|Factor|Postfix|Lambda|AnonMethod|QualifiedIdent|SetOrArray|CallArg|ArgList)
+consts    Const|Aggregate|IntLiteral
+types     (TypeName|Subrange|Enum|SetDef|ProcType|ProceduralType|RecordDef|ClassDef|InterfaceDef|GenericName|TypeSection|TypeDecl|Member|SectionOpens|Field|Property|Attribute|ClassOperator|ClassKeyword|MethodDecl|ParamList)
+stmts     Stmt|BodyInto|Case|ExceptHandler|IndexTail|FieldSubscript
+decls     ^Parse
+# The chain, lowest first, when it is not the order of the lines above (which
+# decides only which rule a name meets first).  Found by --suggest-order:
+# 13 methods called from below, against 17 in the order of the lines.
+@order tokens names rejects consts types exprs stmts decls

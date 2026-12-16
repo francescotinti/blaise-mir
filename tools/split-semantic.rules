@@ -18,3 +18,7 @@ rewrite   ^Lower
 stmts     ^Analyse.*(Stmt|Assign|ProcCall|MethodCall$|Raise|Try|For|While|Repeat|Case|With|Exit|Write)
 exprs     ^Analyse.*(Expr|Access|Subscript|Literal|Lambda|Anon|Call|Cast|Arg)
 decls     ^Analyse
+# The chain, lowest first, when it is not the order of the lines above (which
+# decides only which rule a name meets first).  Found by --suggest-order:
+# 93 methods called from below, against 123 in the order of the lines.
+@order overloads access facts checks xref consts generics scope closures types decls rewrite exprs stmts
