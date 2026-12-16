@@ -794,3 +794,22 @@ Programmi di prova: `builtins3.pas`, `localarrays.pas`.
 | Dopo questa sezione | 3117 | 97,6% |
 
 Verifiche: `unit.sh` 83 test; `check.sh --self` (40 programmi, auto-ricompilazione identica, stessi blocchi allocati e liberati); `suite.sh` (1210 e 6369 test, stesso resoconto); `workloads.sh` (33 esecuzioni identiche).
+
+## 36. Campi weak, array di record, variabili per thread, indici «quieti»: da 3117 a 3133 routine (16 dicembre 2026)
+
+- **Campi `[weak]`**: la lettura è quella di un campo normale (upstream genera lo stesso codice); la scrittura passa da `_WeakAssign`, che registra il posto senza prendere un riferimento; un valore restituito da una chiamata viene rilasciato dopo, come upstream.
+- **`SetLength` su array di record con campi contati**: serve la routine `__DynElems_<n>` che upstream genera per quel tipo. Il numero dipende dall'ordine interno del suo backend, quindi non si può calcolare: l'ambiente lo legge dal corpo che upstream ha prodotto per la stessa routine, e risponde solo se ce n'è uno solo.
+- **Variabili per thread** (`threadvar`) di valori semplici: nuova istruzione IR `tlsaddr @Simbolo`, emessa come `movq %fs:0` più `leaq Simbolo@tpoff`. Quelle che contengono valori contati restano a upstream (le «arma» per la fine del thread). Lo splicer ora distingue le etichette in `.tbss`/`.tdata`: una variabile per thread non viene mai più scambiata per una globale.
+- **Indice che upstream considera «con chiamata»** ma che non può modificare l'array (`Length`, `Ord`, `High`, `Low`, `SizeOf`, conversioni fra interi, controllo di un altro indice): upstream legge l'array prima dell'indice e l'IR dopo, differenza osservabile solo se l'indice sostituisse l'array.
+- **Scrittura di un elemento di un array di modulo.**
+
+Programmi di prova: `weakrec.pas`, `quietindex.pas`, `threadvars.pas` (con due thread). Test unitari: 85.
+
+| | Routine dall'IR | Su 3194 |
+|---|---|---|
+| Dopo la sezione 35 | 3117 | 97,6% |
+| Dopo questa sezione | 3133 | 98,1% |
+
+**Restano 61 routine**: virgola mobile (16), interfacce (8), array aperti (5), closure (3), e casi singoli.
+
+Verifiche: `unit.sh` 85 test; `check.sh --self` (43 programmi, auto-ricompilazione identica, stessi blocchi allocati e liberati); `suite.sh` (1210 e 6369 test, stesso resoconto); `workloads.sh` (33 esecuzioni identiche).

@@ -60,6 +60,7 @@ type
     procedure TestFunctionWithManagedSlotsReturnsFromItsLastBlock;
     procedure TestTryRoundTrips;
     procedure TestLineMarkerRoundTrips;
+    procedure TestThreadAddressRoundTrips;
     procedure TestTryNeedsAnExceptionFrameSlot;
     procedure TestRegisterAssignedInATryBodyIsNotAssignedInItsHandler;
   end;
@@ -800,6 +801,27 @@ begin
       ret i64 %4
     }
     '''));
+end;
+
+procedure TMirIrTests.TestThreadAddressRoundTrips;
+const
+  SRC = '''
+    func @F(%0: i64): i64 {
+    entry:
+      %1 = tlsaddr @GDepth
+      %2 = load i64, %1
+      %3 = add i64 %2, %0
+      store i64 %3, %1
+      ret i64 %3
+    }
+    ''';
+var
+  M: TMirModule;
+begin
+  M := ParseMirModule(SRC);
+  AssertEquals(Norm(SRC), Norm(MirModuleText(M)));
+  AssertEquals('', Errors(SRC));
+  M.Free();
 end;
 
 procedure TMirIrTests.TestLineMarkerRoundTrips;

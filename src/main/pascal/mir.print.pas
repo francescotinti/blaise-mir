@@ -72,7 +72,7 @@ begin
           MirOperandText(AInstr.Arg(1));
       moSlotAddr:
         Result := Head + ' $' + AInstr.Sym;
-      moSymAddr:
+      moSymAddr, moTlsAddr:
         Result := Head + ' @' + AInstr.Sym;
       moCall:
         Result := Head + ' ' + T + ' @' + AInstr.Sym + '(' + TypedArgs(AInstr, 0) + ')';

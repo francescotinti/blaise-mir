@@ -55,13 +55,14 @@ type
     procedure TestTemporariesOfFinishedStatementsShareASlot;
     procedure TestEmitterFramesEveryRegister;
     procedure TestEmitterReturnsEarlyWithoutAFrame;
+    procedure TestThreadVariableIsReachedThroughTheThreadBlock;
   end;
 
 implementation
 
 uses
   SysUtils, Classes, uLexer, uParser, uAST, uSemantic,
-  mir.instr, mir.print, mir.verify, mir.lower.base, mir.lower, mir.emit.x86_64;
+  mir.types, mir.instr, mir.build, mir.print, mir.verify, mir.lower.base, mir.lower, mir.emit.x86_64;
 
 type
   { Keeps the analysed program alive while a test looks at it. }
@@ -1204,6 +1205,27 @@ begin
   { the second operand is taken where it lives, the constant as it is }
   AssertContains('addq -8(%rbp), %rax', T);
   AssertContains('addq $3, %rax', T);
+  L.Free();
+  F.Free();
+end;
+
+procedure TMirLowerTests.TestThreadVariableIsReachedThroughTheThreadBlock;
+var
+  F: TMirFunction;
+  B: TMirBuilder;
+  L: TStringList;
+  P: Int;
+begin
+  F := TMirFunction.Create('Depth', mtI64);
+  B := TMirBuilder.Create(F);
+  B.StartBlock('entry');
+  P := B.TlsAddr('GDepth');
+  B.Ret(mtI64, B.R(B.Load(mtI64, B.R(P, mtPtr)), mtI64));
+  B.Free();
+  L := TStringList.Create();
+  EmitX86_64(F, 4, L);
+  AssertContains('movq %fs:0, %rax', L.Text);
+  AssertContains('leaq GDepth@tpoff(%rax), %rax', L.Text);
   L.Free();
   F.Free();
 end;

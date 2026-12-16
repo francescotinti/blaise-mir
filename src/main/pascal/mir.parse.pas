@@ -370,7 +370,7 @@ begin
           I.Typ := mtPtr;
           I.Sym := ParseName('$');
         end;
-      moSymAddr:
+      moSymAddr, moTlsAddr:
         begin
           I.Typ := mtPtr;
           I.Sym := ParseName('@');

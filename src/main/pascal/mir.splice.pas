@@ -57,7 +57,7 @@ type
     FByName: TDictionary<string, TAsmRoutine>;
     FUnwind: TUnwBlock;                              { nil when there is no table }
     FOldRecord: TDictionary<string, TUnwRoutine>;    { by start label; not owned }
-    FLabels: TDictionary<string, Boolean>;           { every global label }
+    FLabels: TDictionary<string, Boolean>;           { every global label; True for a thread variable's }
     FStrings: TDictionary<string, string>;           { pool label by escaped text }
     FReplaced: Int;
     procedure Scan;
@@ -77,6 +77,11 @@ type
       in here. }
     { Whether the module defines the global label AName. }
     function HasLabel(const AName: string): Boolean;
+    { Whether AName labels a thread variable (a place in .tbss or .tdata). }
+    function IsThreadLabel(const AName: string): Boolean;
+    { The one symbol starting with APrefix whose address upstream's body of
+      the routine AName takes; '' when there is none or more than one. }
+    function OnlySymbolIn(const AName, APrefix: string): string;
     { The pool label of the string literal AValue; '' when upstream emitted none. }
     function StringLabel(const AValue: string): string;
     procedure ReplaceRoutine(const AName: string; ABody: TStringList; AUnwind: TUnwRoutine);
@@ -149,6 +154,41 @@ begin
   Result := FLabels.ContainsKey(AName);
 end;
 
+function TAsmModule.IsThreadLabel(const AName: string): Boolean;
+begin
+  Result := False;
+  if not FLabels.TryGetValue(AName, Result) then
+    Result := False;
+end;
+
+function TAsmModule.OnlySymbolIn(const AName, APrefix: string): string;
+var
+  Rt: TAsmRoutine;
+  I, P, E: Int;
+  L, Sym: string;
+begin
+  Result := '';
+  Rt := Self.Find(AName);
+  if Rt = nil then
+    Exit;
+  for I := Rt.LabelLine to Rt.LastLine do
+  begin
+    L := FLines.Strings[I];
+    P := Pos('leaq ' + APrefix, L);
+    if P < 0 then
+      Continue;
+    P := P + 5;
+    E := P;
+    while (E < Length(L)) and (Copy(L, E, 1) <> '(') do
+      E := E + 1;
+    Sym := Copy(L, P, E - P);
+    if Result = '' then
+      Result := Sym
+    else if Result <> Sym then
+      Exit('');
+  end;
+end;
+
 function TAsmModule.StringLabel(const AValue: string): string;
 begin
   Result := '';
@@ -159,7 +199,8 @@ end;
 procedure TAsmModule.Scan;
 var
   I, J, Prev, Listed: Int;
-  Name, L: string;
+  Name, L, Sec: string;
+  Tls: Boolean;
   R: TAsmRoutine;
   Rec: TUnwRoutine;
 begin
@@ -168,15 +209,24 @@ begin
   FOldRecord.Clear();
   FLabels.Clear();
   FStrings.Clear();
+  Tls := False;
   for I := 0 to FLines.Count - 1 do
   begin
     L := FLines.Strings[I];
+    { which section the labels that follow are in: a thread's or not }
+    Sec := L;
+    if Copy(Sec, 0, 1) = #9 then
+      Sec := Copy(Sec, 1, Length(Sec) - 1);
+    if Copy(Sec, 0, 9) = '.section ' then
+      Tls := (Pos('.tbss', Sec) >= 0) or (Pos('.tdata', Sec) >= 0)
+    else if (Sec = '.text') or (Sec = '.data') or (Sec = '.bss') then
+      Tls := False;
     if (Length(L) < 2) or (Copy(L, Length(L) - 1, 1) <> ':') or
        (Copy(L, 0, 1) = '.') or (Copy(L, 0, 1) = #9) or (Pos(' ', L) >= 0) then
       Continue;
     Name := Copy(L, 0, Length(L) - 1);
     if not FLabels.ContainsKey(Name) then
-      FLabels.Add(Name, True);
+      FLabels.Add(Name, Tls);
     { a string literal of upstream's pool: a 24-byte header, the bytes, a NUL }
     if (Copy(Name, 0, 3) = '__s') and (I + 5 < FLines.Count) and
        (FLines.Strings[I + 3] = #9'.long -1') then

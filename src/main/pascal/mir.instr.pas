@@ -62,7 +62,7 @@ type
     moFAdd, moFSub, moFMul, moFDiv,
     moICmp, moFCmp,
     moSExt, moZExt, moTrunc, moSIToFP, moFPToSI, moFPExt, moFPTrunc, moBitcast,
-    moLoad, moStore, moSlotAddr, moSymAddr,
+    moLoad, moStore, moSlotAddr, moSymAddr, moTlsAddr,
     moCall, moCallInd,
     moRetain, moRelease, moBoundsCheck, moLine,
     moBr, moCondBr, moTry, moRet, moUnreachable);
@@ -202,6 +202,7 @@ begin
     moStore: Result := 'store';
     moSlotAddr: Result := 'slotaddr';
     moSymAddr: Result := 'symaddr';
+    moTlsAddr: Result := 'tlsaddr';
     moCall: Result := 'call';
     moCallInd: Result := 'calli';
     moRetain: Result := 'retain';
