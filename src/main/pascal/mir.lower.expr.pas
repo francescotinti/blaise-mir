@@ -413,6 +413,15 @@ var
   S, Idx: TMirOperand;
 begin
   Inner := AExpr.Expr;
+  if AExpr.ResolvedFreeRoutine <> nil then
+  begin
+    { the address of a routine: its symbol }
+    if TMethodDecl(AExpr.ResolvedFreeRoutine).IsExternal or
+       (TMethodDecl(AExpr.ResolvedFreeRoutine).EnclosingDecl <> nil) or
+       (TMethodDecl(AExpr.ResolvedFreeRoutine).OwnerTypeName <> '') then
+      Unsupported('address of a routine that is external, nested or a method');
+    Exit(B.R(B.SymAddr(MirRoutineSymbol(TMethodDecl(AExpr.ResolvedFreeRoutine))), mtPtr));
+  end;
   if Inner is TStringSubscriptExpr then
   begin
     Sub := TStringSubscriptExpr(Inner);
@@ -765,11 +774,12 @@ begin
     Result := LowerSubscript(TStringSubscriptExpr(AExpr))
   else if AExpr is TDerefExpr then
   begin
-    { P^: what a typed pointer points at, read at its type's width.  Nothing
-      counted is read this way. }
+    { P^: what a typed pointer points at, read at its type's width.  A
+      string, an object or an array read this way is borrowed, as one read
+      from a field is. }
     if (TDerefExpr(AExpr).Expr.ResolvedType = nil) or
        (TDerefExpr(AExpr).Expr.ResolvedType.Kind <> tyPointer) or (AExpr.ResolvedType = nil) or
-       IsManaged(AExpr.ResolvedType) then
+       (KindOf(AExpr.ResolvedType) = vkNone) then
       Unsupported('dereference of something that is not a pointer to a plain value');
     Inner := LowerExpr(TDerefExpr(AExpr).Expr);
     if FOwned or (Inner.Typ <> mtPtr) then

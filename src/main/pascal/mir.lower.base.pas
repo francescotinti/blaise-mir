@@ -148,6 +148,8 @@ type
     procedure WriteVar(AVar: TLocal; AValue: TMirOperand; AOwned: Boolean;
       const AWhat: string);
     function NewTemp(AValue: TMirOperand; AType: TTypeDesc): string;
+    function NewTempKind(AValue: TMirOperand; AKind: TMirArcKind): string;
+    procedure HoldKind(AValue: TMirOperand; AKind: TMirArcKind);
     procedure ReleaseTemp(const ASlot: string; AKind: TMirArcKind);
     procedure HoldTemp(AValue: TMirOperand; AType: TTypeDesc);
     procedure GiveBack(const ASlot: string; AKind: TMirArcKind);
@@ -179,6 +181,7 @@ type
 function MirRoutineSymbol(ADecl: TMethodDecl): string;
 function KindOf(AType: TTypeDesc): TValKind;
 function IsPlainRecord(AType: TTypeDesc): Boolean;
+function IsMethodPtr(AType: TTypeDesc): Boolean;
 function IsManaged(AType: TTypeDesc): Boolean;
 function ArcKindOf(AType: TTypeDesc): TMirArcKind;
 function ByteSizeOf(AType: TTypeDesc): Int;
@@ -216,6 +219,11 @@ begin
       Result := vkBool;
     tyPointer, tyPChar, tyNil, tyClass, tyString, tyDynArray:
       Result := vkPtr;
+    tyProcedural:
+      { a routine's address; a method pointer and a closure are two words }
+      if not (TProceduralTypeDesc(AType).IsMethodPtr or
+              TProceduralTypeDesc(AType).IsReference) then
+        Result := vkPtr;
   end;
 end;
 
@@ -225,6 +233,14 @@ function IsPlainRecord(AType: TTypeDesc): Boolean;
 begin
   Result := (AType <> nil) and (AType.Kind = tyRecord) and
     not ArcTypeHasManagedContent(AType);
+end;
+
+{ 'procedure of object': two words, the routine's address and then the
+  object it is called on.  The object is borrowed. }
+function IsMethodPtr(AType: TTypeDesc): Boolean;
+begin
+  Result := (AType <> nil) and (AType.Kind = tyProcedural) and
+    TProceduralTypeDesc(AType).IsMethodPtr and not TProceduralTypeDesc(AType).IsReference;
 end;
 
 { A value the frame owns a reference to once it is stored. }
@@ -456,6 +472,16 @@ begin
   for I := 0 to ADecl.Params.Count - 1 do
   begin
     P := TMethodParam(ADecl.Params.Items[I]);
+    if IsMethodPtr(P.ResolvedType) and not (P.IsVarParam or P.IsOutParam or P.IsOpenArray) then
+    begin
+      { its two words go by address, while there is a register for the
+        address: past the sixth they travel on the stack themselves }
+      if ADecl.Params.Count + 2 > 6 then
+        Unsupported('method pointer parameter ' + P.ParamName + ' that may be passed on the stack');
+      if (ADecl.CapturedVars <> nil) and (ADecl.CapturedVars.Count > 0) then
+        Unsupported('method pointer parameter ' + P.ParamName + ' of a nested routine');
+      Continue;
+    end;
     if P.IsOpenArray then
       Unsupported('open-array parameter ' + P.ParamName);
     if P.IsVarParam or P.IsOutParam then
@@ -835,14 +861,19 @@ end;
   ahead of the variables' slots: an unwinding exception releases the
   temporaries first, as upstream does. }
 function TLowerBase.NewTemp(AValue: TMirOperand; AType: TTypeDesc): string;
-var
-  Free: TStringList;
 begin
   if not IsManaged(AType) then
     Unsupported('owned value that is not a class reference or a string');
+  Result := NewTempKind(AValue, ArcKindOf(AType));
+end;
+
+function TLowerBase.NewTempKind(AValue: TMirOperand; AKind: TMirArcKind): string;
+var
+  Free: TStringList;
+begin
   { one nothing holds any more, of the same kind (the unwind table records
     the kind of each slot), or a new one.  A free slot holds nil. }
-  if ArcKindOf(AType) = akString then
+  if AKind = akString then
     Free := FFreeStr
   else
     Free := FFreeCls;
@@ -854,14 +885,14 @@ begin
   else
   begin
     Result := 'tmp' + IntToStr(FTemps + 1);
-    B.AddManagedSlot(Result, ArcKindOf(AType), FTemps);
+    B.AddManagedSlot(Result, AKind, FTemps);
     SetLength(FTempKinds, FTemps + 1);
-    FTempKinds[FTemps] := ArcKindOf(AType);
+    FTempKinds[FTemps] := AKind;
     Inc(FTemps);
   end;
   FTmpLog.Add(Result);
   SetLength(FTmpLogKinds, FTmpLog.Count);
-  FTmpLogKinds[FTmpLog.Count - 1] := ArcKindOf(AType);
+  FTmpLogKinds[FTmpLog.Count - 1] := AKind;
   B.Store(mtPtr, Dup(AValue), B.R(B.SlotAddr(Result), mtPtr));
 end;
 
@@ -880,6 +911,13 @@ begin
 end;
 
 { An owned argument lives until the call it is passed to returns. }
+procedure TLowerBase.HoldKind(AValue: TMirOperand; AKind: TMirArcKind);
+begin
+  FHeld.Add(NewTempKind(AValue, AKind));
+  SetLength(FHeldKinds, FHeld.Count);
+  FHeldKinds[FHeld.Count - 1] := AKind;
+end;
+
 procedure TLowerBase.HoldTemp(AValue: TMirOperand; AType: TTypeDesc);
 begin
   FHeld.Add(NewTemp(AValue, AType));

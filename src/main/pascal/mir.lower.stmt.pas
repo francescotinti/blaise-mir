@@ -1098,6 +1098,7 @@ var
   Call: TProcCall;
   MS: TMethodCallStmt;
   Base: TFieldInfo;
+  Own: Boolean;
 begin
   if AStmt = nil then
     Exit;
@@ -1106,7 +1107,13 @@ begin
   if (FEnv <> nil) and FEnv.WantLines and (AStmt.Line > 0) and
      not (AStmt is TCompoundStmt) then
     B.Line(AStmt.Line);
-  if AStmt is TCompoundStmt then
+  if LoweredSetterCall(AStmt) <> nil then
+    { a property write the semantic pass turned into its setter's call:
+      that call stands for the statement, as in upstream's backends }
+    LowerOneStmt(LoweredSetterCall(AStmt))
+  else if LoweredCallStmt(AStmt) <> nil then
+    LowerOneStmt(LoweredCallStmt(AStmt))
+  else if AStmt is TCompoundStmt then
     LowerStmts(TCompoundStmt(AStmt).Stmts)
   else if AStmt is TAssignment then
     LowerAssignment(TAssignment(AStmt))
@@ -1207,9 +1214,16 @@ begin
   else if AStmt is TProcCall then
   begin
     Call := TProcCall(AStmt);
-    if (Call.LoweredCall <> nil) or Call.IsIndirectCall or Call.IsProcFieldCall then
+    if Call.IsProcFieldCall then
       Unsupported('indirect call ' + Call.Name);
-    if (Call.ResolvedDecl = nil) and (not Call.ResolvesToUserRoutine) and
+    if Call.IsIndirectCall then
+    begin
+      Cond := LowerIndirectCall(Call.ResolvedProcType, Call.Name, Call.IndirectCallIsGlobal,
+        Call.Args);
+      if (Cond <> nil) and IsManaged(TProceduralTypeDesc(Call.ResolvedProcType).ReturnType) then
+        B.Release(ArcKindOf(TProceduralTypeDesc(Call.ResolvedProcType).ReturnType), Cond);
+    end
+    else if (Call.ResolvedDecl = nil) and (not Call.ResolvesToUserRoutine) and
        SameText(Call.Name, 'Inc') then
       LowerIncDec(Call, True)
     else if (Call.ResolvedDecl = nil) and (not Call.ResolvesToUserRoutine) and
@@ -1270,17 +1284,21 @@ begin
   else if AStmt is TPointerWriteStmt then
   begin
     { P^ := V: the value, then the pointer, stored at the pointed type's
-      width.  Nothing counted and no whole record is written this way. }
-    if (TPointerWriteStmt(AStmt).BaseTy = nil) or IsManaged(TPointerWriteStmt(AStmt).BaseTy) or
-       (TPointerWriteStmt(AStmt).BaseTy.Kind = tyRecord) then
+      width.  A string, an object or an array is stored as into a field:
+      the place takes a reference and gives up the one it had.  No whole
+      record is written this way. }
+    if (TPointerWriteStmt(AStmt).BaseTy = nil) or
+       (TPointerWriteStmt(AStmt).BaseTy.Kind = tyRecord) or
+       (KindOf(TPointerWriteStmt(AStmt).BaseTy) = vkNone) then
       Unsupported('write through a pointer to something that is not a plain value');
     Cond := LowerExpr(TPointerWriteStmt(AStmt).ValExpr);
-    if FOwned then
+    Own := FOwned;
+    if Own and not IsManaged(TPointerWriteStmt(AStmt).BaseTy) then
       Unsupported('write of a call''s result through a pointer');
     Addr := LowerExpr(TPointerWriteStmt(AStmt).PtrExpr);
     if FOwned or (Addr.Typ <> mtPtr) then
       Unsupported('write through something that is not a pointer');
-    StoreAt(Addr, TPointerWriteStmt(AStmt).BaseTy, Cond, False, False, 'write through a pointer');
+    StoreAt(Addr, TPointerWriteStmt(AStmt).BaseTy, Cond, Own, False, 'write through a pointer');
   end
   else if AStmt is TRaiseStmt then
     LowerRaise(TRaiseStmt(AStmt))
