@@ -102,6 +102,13 @@ var
   P: TMethodParam;
   D: TVarDecl;
   Ret, T: TMirType;
+  NCaps, NCapVars: Int;
+  CapReg: array[0..23] of Int;
+  CapV: array[0..23] of TLocal;
+  CapTwice: array[0..23] of Boolean;
+  CapDesc: TTypeDesc;
+  CapRef, CapConst: Boolean;
+  Outer: TMethodDecl;
   RecRet, RecSret, IntfRet: Boolean;
   SretReg: Int;
   Body: TBlock;
@@ -149,12 +156,26 @@ begin
     { a static method has no receiver }
     if (FDecl.OwnerTypeName <> '') and (not FDecl.IsStatic) then
       FSelfReg := B.AddParam(mtPtr);    { borrowed: the caller keeps it alive }
+    { a routine declared inside another: the places of the variables of
+      that one it uses come ahead of its own parameters }
+    NCaps := 0;
+    NCapVars := 0;
+    if (FDecl.EnclosingDecl <> nil) and (not FDecl.IsAnonThunk) and (FDecl.CapturedVars <> nil) then
+    begin
+      if FDecl.EnclosingDecl.EnclosingDecl <> nil then
+        Unsupported('routine nested more than one deep');
+      NCaps := FDecl.CapturedVars.Count;
+      if NCaps > 24 then
+        Unsupported('nested routine that uses more than 24 variables of its parent');
+      for I := 0 to NCaps - 1 do
+        CapReg[I] := B.AddParam(mtPtr);
+    end;
     for I := 0 to FDecl.Params.Count - 1 do
     begin
       P := TMethodParam(FDecl.Params.Items[I]);
       if P.IsVarParam or P.IsOutParam then
         AddVar(P.ParamName, B.AddParam(mtPtr), P.ResolvedType, True)
-      else if IsMethodPtr(P.ResolvedType) then
+      else if IsMethodPtr(P.ResolvedType) or IsRefProc(P.ResolvedType) then
         { the address of the caller's two words }
         AddVar(P.ParamName, B.AddParam(mtPtr), P.ResolvedType, False)
       else if P.IsOpenArray then
@@ -224,7 +245,52 @@ begin
       B.AddManagedSlot('result', ArcKindOf(FDecl.ResolvedReturnType));
     end;
 
+    { the parent's variables, each behind the address the caller hands
+      over; they are neither parameters nor locals of this routine }
+    Outer := FDecl.EnclosingDecl;
+    for I := 0 to NCaps - 1 do
+    begin
+      CapV[I] := nil;
+      CapTwice[I] := False;
+      if SameText(FDecl.CapturedVars.Strings[I], 'Self') then
+        Continue;
+      CapDesc := nil;
+      CapRef := False;
+      CapConst := False;
+      for J := 0 to Outer.Params.Count - 1 do
+        if SameText(TMethodParam(Outer.Params.Items[J]).ParamName, FDecl.CapturedVars.Strings[I]) then
+        begin
+          CapDesc := TMethodParam(Outer.Params.Items[J]).ResolvedType;
+          CapRef := TMethodParam(Outer.Params.Items[J]).IsVarParam or
+            TMethodParam(Outer.Params.Items[J]).IsOutParam;
+          CapConst := TMethodParam(Outer.Params.Items[J]).IsConstParam;
+          if TMethodParam(Outer.Params.Items[J]).IsOpenArray then
+            CapDesc := nil;
+        end;
+      if (CapDesc = nil) and SameText(FDecl.CapturedVars.Strings[I], 'Result') then
+        CapDesc := Outer.ResolvedReturnType;
+      if (CapDesc = nil) and (Outer.Body <> nil) then
+        for J := 0 to Outer.Body.Decls.Count - 1 do
+          if (Outer.Body.Decls.Items[J] is TVarDecl) and
+             (TVarDecl(Outer.Body.Decls.Items[J]).Names.IndexOf(FDecl.CapturedVars.Strings[I]) >= 0) then
+            CapDesc := TVarDecl(Outer.Body.Decls.Items[J]).ResolvedType;
+      { what the parent can hand over the address of (CaptureAddress) }
+      if (CapDesc = nil) or ((KindOf(CapDesc) = vkNone) and not IsManaged(CapDesc)) or
+         (CapDesc.Kind = tyRecord) or (FindVar(FDecl.CapturedVars.Strings[I]) <> nil) then
+        Unsupported('variable ' + FDecl.CapturedVars.Strings[I] + ' of the parent used by a nested routine');
+      CapV[I] := AddVar(FDecl.CapturedVars.Strings[I], CapReg[I], CapDesc, True);
+      CapV[I].IsConst := CapConst;
+      CapTwice[I] := CapRef;
+      Inc(NCapVars);
+    end;
     StartBlock('entry');
+    for I := 0 to NCaps - 1 do
+      if CapV[I] = nil then
+        { Self: read once from the place the parent keeps it in }
+        FSelfReg := B.Load(mtPtr, B.R(CapReg[I], mtPtr))
+      else if CapTwice[I] then
+        { a var or out parameter of the parent: the place holds the address }
+        CapV[I].Reg := B.Load(mtPtr, B.R(CapReg[I], mtPtr));
     if FDecl.IsAnonThunk and (FDecl.EnvCaptured <> nil) then
     begin
       { a closure written in a method: Self is what the environment holds }
@@ -264,10 +330,11 @@ begin
         else
           V.Fields := RecordFields(V.Desc);
       end;
-      if IsMethodPtr(V.Desc) and (not V.ByRef) then
+      if (IsMethodPtr(V.Desc) or IsRefProc(V.Desc)) and (not V.ByRef) then
       begin
         { the routine works on its own copy of the two words, as upstream's
-          does; the variable is the copy's address }
+          does; the variable is the copy's address.  A closure's copy owns
+          nothing: the caller keeps the environment alive. }
         B.AddSlot('m.' + FVarNames.Strings[I], 16, 8);
         J := B.SlotAddr('m.' + FVarNames.Strings[I]);
         B.Store(mtPtr, B.R(B.Load(mtPtr, B.R(V.Reg, mtPtr)), mtPtr), B.R(J, mtPtr));
@@ -319,7 +386,7 @@ begin
         { an integer argument arrives with only its type's bits defined }
         B.CopyTo(V.Reg, mtI64, Narrow(B.R(V.Reg, mtI64), V.Desc));
     end;
-    for I := Params to FVars.Count - 1 do
+    for I := Params to FVars.Count - NCapVars - 1 do
     begin
       V := TLocal(FVars.Items[I]);
       if RecRet and (FVarNames.Strings[I] = 'result') then
@@ -489,7 +556,7 @@ begin
     StartBlock('exit');
     if FEnvSlot <> '' then
       B.Release(akClass, SlotValue(FEnvSlot));
-    for I := Params to FVars.Count - 1 do
+    for I := Params to FVars.Count - NCapVars - 1 do
     begin
       V := TLocal(FVars.Items[I]);
       if (V.Slot <> '') and (V.Slot <> 'result') then

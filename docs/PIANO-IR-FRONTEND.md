@@ -1110,6 +1110,17 @@ Il backend di upstream è di circa 30 000 righe, assemblatore, scrittore ELF e l
 
 Una forma che obbligherebbe a divergere da upstream nel comportamento non si può più «lasciare a upstream» dopo la parte 5: va decisa caso per caso, e segnalata.
 
+### Il costo che resta per sempre
+
+Runtime e libreria standard restano quelli di upstream, e il runtime legge strutture che oggi upstream genera: vtable, informazioni di tipo, tabelle dei metodi, formato di stringhe e array, tabelle per le eccezioni. Al livello B le scriviamo noi, e devono essere uguali alle sue. Oggi un cambiamento di upstream in una di queste arriva gratis spostando il pin; dopo andrà rifatto a mano, e un disallineamento dà errori in esecuzione, non in compilazione. Lo stesso vale per ogni nuova forma del linguaggio: senza ripiego è un errore finché non la copriamo.
+
+Come lo si tiene sotto controllo:
+
+- **Il pin resta fisso e si sposta di rado**, per decisione e non per abitudine.
+- **Il generatore di upstream resta nelle verifiche come termine di confronto.** A ogni spostamento del pin un controllo confronta, programma per programma, i dati che scriviamo con quelli che scrive upstream (stesse etichette, stessi byte nelle sezioni di dati), oltre alla catena. Una struttura cambiata si vede lì, prima che in esecuzione.
+- Il ripiego su upstream resta disponibile dietro un'opzione, per sapere subito quali forme nuove mancano dopo uno spostamento.
+
+
 ## 52. Parte 1 del §51: il driver percorre tutto (16 dicembre 2026)
 
 Il driver ora abbassa anche i metodi delle istanze di classi e record generici, le istanze di metodi generici (liste `GenericInstances`, `GenericRecordInstances`, `GenericMethodInstances` di ogni unit e del programma) e le routine dichiarate dentro un'altra. Un'istanza elencata da più unit è abbassata una volta sola.
@@ -1121,3 +1132,15 @@ Le 369 rimaste: parametri che sono closure (273: `Where`, `Sort`, `Map` e simili
 Verifiche: catena completa verde; il compilatore con 4008 routine dall'IR si ricompila identico, con gli stessi blocchi allocati e liberati; le due suite danno lo stesso resoconto.
 
 Insieme, registrati nel commit precedente: `Move`, `FillByte`, `Sleep`, `GetTempFileName`, `DoubleToStr`, `Pointer` di un riferimento a classe, cast di un indirizzo a intero (programma `builtins6`).
+
+## 53. Parametri closure, corpi delle routine annidate, array aperti di oggetti: 4361 su 4377 (16 dicembre 2026)
+
+- **Una closure ricevuta come parametro.** Arriva l'indirizzo delle due parole (routine, ambiente); la routine ne tiene una copia nel frame che non possiede nulla. La chiamata è quella di un puntatore a metodo: argomenti, ambiente letto e trattenuto, chiamata con l'ambiente per primo, ambiente reso. Passata a un'altra routine, va l'indirizzo della copia.
+- **Il corpo di una routine annidata.** I posti delle variabili della routine che la contiene arrivano prima dei suoi parametri, nell'ordine di `CapturedVars`. `Self` è letto una volta dal posto ricevuto; per un parametro `var`/`out` del genitore il posto tiene l'indirizzo, letto una volta all'ingresso; ogni altra variabile si usa attraverso il posto. Solo un livello di annidamento.
+- **Array aperti di oggetti e puntatori**, dal lato di chi li riceve, e passati da un array dinamico o inoltrati.
+
+Sul compilatore: **4361 routine dall'IR su 4377**; restano 16. Nelle due suite, con il conteggio vero: 16 123 dall'IR, 930 a upstream (di cui 82 in assembly scritto a mano).
+
+Il §51 ha ora un paragrafo sul costo permanente del livello B (allineamento alle strutture del runtime a ogni spostamento del pin) e su come tenerlo sotto controllo.
+
+Programmi di prova: `closureparams`, `openarr5`; `nestedref` ora esercita anche i corpi annidati. Catena completa verde: il compilatore con 4361 routine dall'IR si ricompila identico, stessi blocchi; le suite danno lo stesso resoconto.

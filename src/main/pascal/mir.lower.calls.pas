@@ -146,6 +146,7 @@ var
   Op, Callee: TMirOperand;
   Want, Ret: TMirType;
   V: TLocal;
+  IsClosure: Boolean;
 begin
   Result := nil;
   if FRecDestReg >= 0 then
@@ -153,7 +154,13 @@ begin
   if not (AProc is TProceduralTypeDesc) then
     Unsupported('indirect call ' + AName);
   PT := TProceduralTypeDesc(AProc);
-  if PT.IsReference or (PT.CallingConv <> '') or (PT.IsMethodPtr and AGlobal) or
+  { a closure this routine received is called as a method pointer is: the
+    routine, with the environment first, kept alive for the call }
+  V := nil;
+  if PT.IsReference and (not AGlobal) and (AField = nil) then
+    V := FindVar(AName);
+  IsClosure := (V <> nil) and IsRefProc(V.Desc) and (not V.ByRef) and (V.Slot = '');
+  if (PT.IsReference and not IsClosure) or (PT.CallingConv <> '') or (PT.IsMethodPtr and AGlobal) or
      ((AField <> nil) and not PT.IsMethodPtr) then
     Unsupported('call through ' + AName + ', which is not a plain routine address');
   if AArgs.Count <> PT.Params.Count then
@@ -176,7 +183,7 @@ begin
         HoldTemp(Op, TASTExpr(AArgs.Items[I]).ResolvedType);
       Ops.Add(Op);
     end;
-    if PT.IsMethodPtr then
+    if PT.IsMethodPtr or IsClosure then
     begin
       { the object goes first, and is kept alive for the call: upstream
         takes a reference to it after the arguments and gives it back when
@@ -197,7 +204,7 @@ begin
       else
       begin
         V := FindVar(AName);
-        if (V = nil) or (not IsMethodPtr(V.Desc)) or V.ByRef or (V.Slot <> '') then
+        if (V = nil) or (not (IsMethodPtr(V.Desc) or IsClosure)) or V.ByRef or (V.Slot <> '') then
           Unsupported('indirect call ' + AName);
         Reg := B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(V.Reg, mtPtr), B.Imm(8, mtPtr)), mtPtr));
         B.Retain(akClass, B.R(Reg, mtPtr));
@@ -350,12 +357,14 @@ begin
   if not (AParam.ResolvedType is TOpenArrayTypeDesc) then
     Unsupported('open-array argument to ' + AName + ' of a kind not covered');
   Elem := TOpenArrayTypeDesc(AParam.ResolvedType).ElementType;
-  if not OpenElemCovered(Elem) then
+  if not (OpenElemCovered(Elem) or (KindOf(Elem) = vkPtr)) then
     Unsupported('open-array argument to ' + AName + ' of a kind not covered');
   if AExpr is TArrayLiteralExpr then
   begin
     Lit := TArrayLiteralExpr(AExpr);
-    if Lit.IsConstArray then
+    { a list of objects or pointers written at the call is not covered:
+      only one received or held in a dynamic array is passed on }
+    if Lit.IsConstArray or not OpenElemCovered(Elem) then
       Unsupported('open-array argument to ' + AName + ' of a kind not covered');
     Size := Elem.RawSize();
     Inc(FRecTemps);
@@ -418,6 +427,15 @@ var
   Env, Second: TMirOperand;
   Sym: string;
 begin
+  if (AExpr is TIdentExpr) and (not TIdentExpr(AExpr).IsGlobal) and
+     (not TIdentExpr(AExpr).IsImplicitSelf) then
+  begin
+    { a closure this routine received, passed on: its own copy of the two
+      words }
+    V := FindVar(TIdentExpr(AExpr).Name);
+    if (V <> nil) and IsRefProc(V.Desc) and (not V.ByRef) and (V.Slot = '') then
+      Exit(B.R(V.Reg, mtPtr));
+  end;
   if not (AExpr is TAnonMethodExpr) then
     Unsupported('closure argument to ' + AName + ' that is not written there');
   AME := TAnonMethodExpr(AExpr);
