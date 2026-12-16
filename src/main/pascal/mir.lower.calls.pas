@@ -467,7 +467,7 @@ begin
   AME := TAnonMethodExpr(AExpr);
   MD := TMethodDecl(AME.LiftedDecl);
   if (MD = nil) or (AME.ValueSlotName = '') or (not MD.IsAnonThunk) or (MD.EnvSlotName <> '') or
-     (not EnvOnlySelf(MD)) or ((MD.EnvCaptured <> nil) and (FEnvSlot = '')) then
+     (not EnvCovered(MD)) or ((MD.EnvCaptured <> nil) and (FEnvSlot = '')) then
     Unsupported('closure argument to ' + AName + ' of a kind not covered');
   V := FindVar(AME.ValueSlotName);
   if (V = nil) or (not IsRefProc(V.Desc)) or (not V.ByRef) or (V.Fields = '') then

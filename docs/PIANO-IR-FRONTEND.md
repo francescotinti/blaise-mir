@@ -1195,3 +1195,13 @@ Programma di prova: `fixedarr`. Catena completa verde (73 programmi).
 Nelle due suite: 417 routine rimaste a upstream (394 + 23).
 
 Programmi di prova: `smallsets`, `metacreate`. Catena completa verde (75 programmi).
+
+## 59. Closure che condividono variabili con la routine, indirizzo di un array fisso (17 dicembre 2026)
+
+- **Ambiente delle closure.** Quando una closure usa variabili della routine in cui è scritta, quelle variabili vivono in un blocco contato (l'ambiente) che la routine alloca all'ingresso e rilascia all'uscita; la closure lo riceve come primo parametro nascosto. Una **locale** condivisa non ha più posto nel frame: è il campo dell'ambiente. Un **parametro** condiviso mantiene il suo posto e il suo riferimento, e il valore è copiato nel campo, che prende un riferimento proprio (restituito dalla pulizia dell'ambiente). Da lì in poi routine e closure leggono e scrivono lo stesso campo. Restano a upstream: ambienti di blocco (closure dentro un ciclo), `[Weak Self]`, `Result` o un parametro per riferimento condivisi.
+- **`@A` con `A` array fisso di valori semplici** (variabile, campo): l'indirizzo del primo elemento. Copre anche `FillByte(Self.FBlock, …)`.
+- Corretto un indicatore di possesso lasciato com'era da un riferimento di classe usato come valore (`Hmac(TSha256Digest, …)`): rifiutava routine che non avevano nulla di posseduto.
+
+Nelle due suite: 337 routine rimaste a upstream (314 + 23).
+
+Programmi di prova: `closureenv`, `closureenv2`, `arrayaddr`. Catena completa verde (78 programmi).
