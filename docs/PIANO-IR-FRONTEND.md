@@ -743,3 +743,38 @@ Le colonne non sono del tutto confrontabili: tra il §27 e ora sono passate dall
 **Ancora non fatto della tappa 5:** SSA, eliminazione dei controlli sui limiti, cancellazione di coppie retain/release attraverso le chiamate, linear scan vero.
 
 Verifiche: `unit.sh` 83 test (tre nuovi: registri attraverso una chiamata, copia morta, uscita rapida); `check.sh --self` (36 programmi, auto-ricompilazione identica, 3072 routine); `suite.sh` (1210 e 6369 test, stesso resoconto); `workloads.sh` (33 esecuzioni identiche).
+
+## 33. Correzione: il totale «3135 routine con un corpo» era sbagliato (16 dicembre 2026)
+
+La sezione 21 diceva che 59 delle routine rimaste a upstream erano dichiarazioni esterne senza corpo, e da lì in poi ho riportato due totali, 3194 e 3135. **È falso, e l'errore è mio.** Il driver salta le dichiarazioni senza corpo prima di contarle (`if ADecl.Body = nil then Exit`): tutte le 3194 routine contate hanno un corpo. Le 59 erano routine con un corpo rifiutate con il messaggio «external routine X», dove X è la routine esterna che *chiamavano*; ho letto il nome dopo i due punti come se fosse la routine rifiutata. Verificato oggi: nessuna dichiarazione `external` compare nel resoconto, né tra le coperte né tra le rimaste, e dalla sezione 29 quelle chiamate passano dall'IR.
+
+Conseguenze:
+
+- **Il totale è uno solo: 3194.** Le percentuali «su 3135» delle sezioni 21, 22, 29, 30 e 31 sono gonfiate di circa due punti. Le righe «Su 3194» delle stesse tabelle sono giuste.
+- **Il traguardo della tappa 3 (90%) è 2875 routine, non 2822.** La sezione 22 lo dava per raggiunto a 2828 (che è l'88,5%): non lo era. È stato raggiunto davvero nella sezione 29, a 2925.
+- Le frasi «di cui 59 senza corpo» nelle sezioni 29 e 31 vanno lette senza quell'inciso: le routine rimaste avevano tutte un corpo, quindi l'IR poteva arrivare a coprirle. Lo stesso vale per il messaggio del commit `bb25a00`, che riporta «98,0% delle 3135 con un corpo»: il numero giusto è il 96,2% di 3194.
+
+| Sezione | Routine dall'IR | Percentuale dichiarata (su 3135) | Percentuale vera (su 3194) |
+|---|---|---|---|
+| 22 | 2828 | 90,2% | 88,5% |
+| 29 | 2994 | 95,5% | 93,7% |
+| 30 | 3049 | 97,3% | 95,5% |
+| 31 | 3072 | 98,0% | 96,2% |
+
+## 34. Valori di tipo procedura e puntatori a valori contati: da 3072 a 3102 routine (16 dicembre 2026)
+
+- **Indirizzo di una routine** (`TCompare = function(...)`): parametri, locali e variabili di modulo di questo tipo sono un puntatore; la chiamata tramite la variabile valuta gli argomenti come una chiamata diretta e legge l'indirizzo dopo, come upstream; `@Routine` è il simbolo; il cast fra puntatore e tipo procedura è la stessa parola.
+- **Puntatore a metodo** (`procedure(...) of object`): due parole, indirizzo e oggetto. Il parametro arriva come indirizzo del blocco del chiamante e la routine ne fa una copia; `@Oggetto.Metodo` costruisce il blocco nel frame (dal vtable se il metodo è virtuale), con l'oggetto in prestito; la chiamata prende un riferimento all'oggetto dopo gli argomenti e lo rilascia al ritorno, come upstream. Restano rifiutati: variabili locali e di modulo di questo tipo, parametri oltre il sesto registro, `reference to`.
+- **Stringhe, oggetti e array tramite puntatore tipizzato** (`S^` con `S: ^string`): la lettura è in prestito, la scrittura è quella di un campo (il posto prende un riferimento, salvo che il valore sia già posseduto, e rilascia quello che aveva). Così passano dall'IR gli interni di `TStringList`.
+- **Scritture di proprietà e chiamate riscritte dalla semantica**: dove upstream emette la chiamata che la semantica ha messo al posto dell'istruzione (`LoweredSetterCall`, `LoweredCallStmt`), l'abbassamento fa lo stesso.
+
+Programmi di prova: `procvals.pas`, `ptrmanaged.pas`.
+
+| | Routine dall'IR | Su 3194 |
+|---|---|---|
+| Dopo la sezione 31 | 3072 | 96,2% |
+| Dopo questa sezione | 3102 | 97,1% |
+
+**Cosa resta (92 routine, tutte con un corpo):** virgola mobile (15), built-in non ancora coperti (circa 12), interfacce (8), array statici locali (5), array aperti (5), `SetLength` di array di record (5), indice di array che può chiamare (5), variabili per thread (5), campi `weak` (3), e casi singoli.
+
+Verifiche: `unit.sh` 83 test; `check.sh --self` (38 programmi, auto-ricompilazione identica); `suite.sh` (1210 e 6369 test, stesso resoconto); `workloads.sh` (33 esecuzioni identiche).

@@ -20,6 +20,9 @@ type
       ADecl: TMethodDecl; AArgs: TObjectList; const AMember: string;
       AGlobalClass: TTypeDesc = nil; AIsGlobal: Boolean = False): TMirOperand;
     procedure DiscardResult(AValue: TMirOperand; ADecl: TMethodDecl);
+    function LowerIndirectCall(AProc: TObject; const AName: string; AGlobal: Boolean;
+      AArgs: TObjectList): TMirOperand;
+    function MethodPtrArgument(AExpr: TASTExpr; const AName: string): TMirOperand;
     function AddressArgument(AExpr: TASTExpr; AParam: TMethodParam; const AName: string): TMirOperand;
     function LowerCall(ADecl: TMethodDecl; AArgs: TObjectList; const AName: string;
       ASelf: TMirOperand = nil; AVirtual: Boolean = False): TMirOperand;
@@ -116,6 +119,150 @@ procedure TLowerCalls.DiscardResult(AValue: TMirOperand; ADecl: TMethodDecl);
 begin
   if (AValue <> nil) and IsManaged(ADecl.ResolvedReturnType) then
     B.Release(ArcKindOf(ADecl.ResolvedReturnType), AValue);
+end;
+
+{ A call through a variable that holds a routine's address.  The arguments
+  go as in a direct call; the address is read after them, as upstream has
+  it.  nil for a procedure. }
+function TLowerCalls.LowerIndirectCall(AProc: TObject; const AName: string;
+  AGlobal: Boolean; AArgs: TObjectList): TMirOperand;
+var
+  PT: TProceduralTypeDesc;
+  P: TProcParamInfo;
+  Ops: TObjectList;
+  I, Mark, Reg: Int;
+  Op, Callee: TMirOperand;
+  Want, Ret: TMirType;
+  V: TLocal;
+begin
+  Result := nil;
+  if FRecDestReg >= 0 then
+    Unsupported('record assigned from a call through ' + AName);
+  if not (AProc is TProceduralTypeDesc) then
+    Unsupported('indirect call ' + AName);
+  PT := TProceduralTypeDesc(AProc);
+  if PT.IsReference or (PT.CallingConv <> '') or (PT.IsMethodPtr and AGlobal) then
+    Unsupported('call through ' + AName + ', which is not a plain routine address');
+  if AArgs.Count <> PT.Params.Count then
+    Unsupported('call through ' + AName + ' relying on default arguments');
+  if (PT.ReturnType <> nil) and (KindOf(PT.ReturnType) = vkNone) then
+    Unsupported('call through ' + AName + ' with a result of type ' + PT.ReturnType.Name);
+  Ops := TObjectList.Create(False);
+  Mark := FHeld.Count;
+  try
+    for I := 0 to AArgs.Count - 1 do
+    begin
+      P := TProcParamInfo(PT.Params.Items[I]);
+      if P.IsVarParam or (KindOf(P.TypeDesc) = vkNone) then
+        Unsupported('argument of a kind not covered in a call through ' + AName);
+      Op := LowerExpr(TASTExpr(AArgs.Items[I]));
+      Want := ValueType(P.TypeDesc, 'argument');
+      if Op.Typ <> Want then
+        Unsupported('argument conversion in a call through ' + AName);
+      if FOwned then
+        HoldTemp(Op, TASTExpr(AArgs.Items[I]).ResolvedType);
+      Ops.Add(Op);
+    end;
+    if PT.IsMethodPtr then
+    begin
+      { the object goes first, and is kept alive for the call: upstream
+        takes a reference to it after the arguments and gives it back when
+        the call returns }
+      V := FindVar(AName);
+      if (V = nil) or (not IsMethodPtr(V.Desc)) or V.ByRef or (V.Slot <> '') then
+        Unsupported('indirect call ' + AName);
+      Reg := B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(V.Reg, mtPtr), B.Imm(8, mtPtr)), mtPtr));
+      B.Retain(akClass, B.R(Reg, mtPtr));
+      HoldKind(B.R(Reg, mtPtr), akClass);
+      Ops.Insert(0, B.R(Reg, mtPtr));
+      Callee := B.R(B.Load(mtPtr, B.R(V.Reg, mtPtr)), mtPtr);
+    end
+    else if AGlobal then
+      Callee := B.R(B.Load(mtPtr, GlobalAddr(AName)), mtPtr)
+    else
+    begin
+      V := FindVar(AName);
+      if (V = nil) or (V.Desc = nil) or (V.Desc.Kind <> tyProcedural) or IsMethodPtr(V.Desc) then
+        Unsupported('indirect call ' + AName);
+      Callee := ReadVar(V);
+    end;
+    Ret := mtVoid;
+    if PT.ReturnType <> nil then
+      Ret := OwnedType(PT.ReturnType, 'result');
+    Reg := B.CallIndList(Callee, Ret, Ops);
+    DropTemps(Mark);
+    if Ret <> mtVoid then
+      Result := Narrow(B.R(Reg, Ret), PT.ReturnType);
+    FCallOwned := IsManaged(PT.ReturnType);
+  finally
+    Ops.Free();
+  end;
+end;
+
+{ An argument for a 'procedure of object' parameter: the address of two
+  words, the routine's address and the object.  @Obj.Method builds them in
+  a block of the frame, the object borrowed; a variable of this routine
+  that holds such a value gives its own. }
+function TLowerCalls.MethodPtrArgument(AExpr: TASTExpr; const AName: string): TMirOperand;
+var
+  FA: TFieldAccessExpr;
+  MD: TMethodDecl;
+  V: TLocal;
+  Recv: TMirOperand;
+  Slot: string;
+  A, Code, VT: Int;
+begin
+  if (AExpr is TIdentExpr) and (not TIdentExpr(AExpr).IsGlobal) and
+     (not TIdentExpr(AExpr).IsImplicitSelf) then
+  begin
+    V := FindVar(TIdentExpr(AExpr).Name);
+    if (V = nil) or (not IsMethodPtr(V.Desc)) or V.ByRef or (V.Slot <> '') then
+      Unsupported('method pointer argument to ' + AName + ' that is not a variable of this routine');
+    Exit(B.R(V.Reg, mtPtr));
+  end;
+  if not ((AExpr is TAddrOfExpr) and (TAddrOfExpr(AExpr).Expr is TFieldAccessExpr)) then
+    Unsupported('method pointer argument to ' + AName + ' of a kind not covered');
+  FA := TFieldAccessExpr(TAddrOfExpr(AExpr).Expr);
+  if not (FA.ResolvedMethod is TMethodDecl) then
+    Unsupported('method pointer argument to ' + AName + ' of a kind not covered');
+  MD := TMethodDecl(FA.ResolvedMethod);
+  if MD.IsRecordMethod or MD.IsStatic or MD.IsExternal or (MD.TypeParams <> nil) or
+     (MD.OwnerTypeParams <> nil) or (MD.OwnerTypeName = '') then
+    Unsupported('address of a method that is static, generic or a record''s');
+  if FA.Base <> nil then
+  begin
+    if (FA.Base.ResolvedType = nil) or (FA.Base.ResolvedType.Kind <> tyClass) then
+      Unsupported('address of a method of something that is not an object');
+    Recv := LowerExpr(FA.Base);
+    if FOwned or (Recv.Typ <> mtPtr) then
+      Unsupported('address of a method of a call''s result');
+  end
+  else if SameText(FA.RecordName, 'Self') and (FSelfReg >= 0) then
+    Recv := SelfValue()
+  else
+  begin
+    V := FindVar(FA.RecordName);
+    if (V = nil) or FA.IsVarParam or FA.IsGlobal or (V.Desc = nil) or (V.Desc.Kind <> tyClass) or
+       V.ByRef then
+      Unsupported('address of a method of something that is not a local object');
+    Recv := ReadVar(V);
+  end;
+  Inc(FRecTemps);
+  Slot := 'mp' + IntToStr(FRecTemps);
+  B.AddSlot(Slot, 16, 8);
+  A := B.SlotAddr(Slot);
+  B.Store(mtPtr, Dup(Recv), B.R(B.Binary(moAdd, mtPtr, B.R(A, mtPtr), B.Imm(8, mtPtr)), mtPtr));
+  if MD.VTableSlot >= 0 then
+  begin
+    { the method the object's class has in that slot }
+    VT := B.Load(mtPtr, Recv);
+    Code := B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(VT, mtPtr),
+      B.Imm((MD.VTableSlot + 1) * 8, mtPtr)), mtPtr));
+  end
+  else
+    Code := B.SymAddr(MirRoutineSymbol(MD));
+  B.Store(mtPtr, B.R(Code, mtPtr), B.R(A, mtPtr));
+  Result := B.R(A, mtPtr);
 end;
 
 { An argument for a var or out parameter: the address of a variable of this
@@ -291,6 +438,11 @@ begin
           TMethodParam(ADecl.Params.Items[I]), AName));
         Continue;
       end;
+      if IsMethodPtr(TMethodParam(ADecl.Params.Items[I]).ResolvedType) then
+      begin
+        Ops.Add(MethodPtrArgument(TASTExpr(AArgs.Items[I]), AName));
+        Continue;
+      end;
       Op := LowerExpr(TASTExpr(AArgs.Items[I]));
       Want := ValueType(TMethodParam(ADecl.Params.Items[I]).ResolvedType, 'argument');
       if Op.Typ <> Want then
@@ -412,10 +564,19 @@ begin
   FCallFresh := False;
   Result := nil;
   FCallOwned := False;
-  if (ACall.LoweredCall <> nil) or ACall.IsIndirectCall or
+  if (ACall.LoweredCall <> nil) or
      ACall.IsProcFieldCall or ACall.IsIntfConversion or ACall.IsBuiltinHasClassAttr or
      (ACall.AttrRTTIBuiltin <> '') then
     Unsupported('indirect call ' + ACall.Name);
+  if ACall.IsIndirectCall then
+  begin
+    Result := LowerIndirectCall(ACall.ResolvedProcType, ACall.Name, ACall.IndirectCallIsGlobal,
+      ACall.Args);
+    FCallFresh := False;
+    if Result = nil then
+      Unsupported('procedure ' + ACall.Name + ' used as a value');
+    Exit;
+  end;
   if ACall.ResolvedDecl <> nil then
   begin
     if ACall.IsImplicitSelfMethod then
@@ -958,6 +1119,18 @@ begin
         Result := B.R(B.Convert(moBitcast, mtPtr, Result), mtPtr)
       else
         Result := B.Imm(Result.Value, mtPtr);
+      Exit;
+    end;
+    if (ArgType <> nil) and (ACall.ResolvedType <> nil) and
+       ((ArgType.Kind = tyProcedural) or (ACall.ResolvedType.Kind = tyProcedural)) and
+       (KindOf(ArgType) = vkPtr) and (KindOf(ACall.ResolvedType) = vkPtr) and
+       (not IsManaged(ArgType)) and (not IsManaged(ACall.ResolvedType)) then
+    begin
+      { a routine's address taken as a pointer, or a pointer as one: the
+        same word }
+      Result := LowerExpr(TASTExpr(ACall.Args.Items[0]));
+      if FOwned or (Result.Typ <> mtPtr) then
+        Unsupported('cast of a call''s result to ' + ACall.Name);
       Exit;
     end;
     if (KindOf(ArgType) <> vkInt) or (KindOf(ACall.ResolvedType) <> vkInt) then

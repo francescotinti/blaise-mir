@@ -145,6 +145,9 @@ begin
       P := TMethodParam(FDecl.Params.Items[I]);
       if P.IsVarParam or P.IsOutParam then
         AddVar(P.ParamName, B.AddParam(mtPtr), P.ResolvedType, True)
+      else if IsMethodPtr(P.ResolvedType) then
+        { the address of the caller's two words }
+        AddVar(P.ParamName, B.AddParam(mtPtr), P.ResolvedType, False)
       else
         AddVar(P.ParamName, B.AddParam(ValueType(P.ResolvedType, 'parameter')),
           P.ResolvedType, False);
@@ -205,7 +208,19 @@ begin
         else
           V.Fields := RecordFields(V.Desc);
       end;
-      if (V.Desc <> nil) and (V.Desc.Kind = tyRecord) then
+      if IsMethodPtr(V.Desc) and (not V.ByRef) then
+      begin
+        { the routine works on its own copy of the two words, as upstream's
+          does; the variable is the copy's address }
+        B.AddSlot('m.' + FVarNames.Strings[I], 16, 8);
+        J := B.SlotAddr('m.' + FVarNames.Strings[I]);
+        B.Store(mtPtr, B.R(B.Load(mtPtr, B.R(V.Reg, mtPtr)), mtPtr), B.R(J, mtPtr));
+        B.Store(mtPtr,
+          B.R(B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(V.Reg, mtPtr), B.Imm(8, mtPtr)), mtPtr)), mtPtr),
+          B.R(B.Binary(moAdd, mtPtr, B.R(J, mtPtr), B.Imm(8, mtPtr)), mtPtr));
+        V.Reg := J;
+      end
+      else if (V.Desc <> nil) and (V.Desc.Kind = tyRecord) then
       begin
         { a record arrives as an address.  By value or const, the routine
           works on a copy of its own, as upstream's does; var and out work
