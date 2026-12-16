@@ -603,6 +603,13 @@ begin
     Result := B.R(B.Convert(moSExt, mtI64, Low32(Result)), mtI64);
     Exit;
   end;
+  if IsBuiltinCall(ACall, 'GetProcessID') and (ACall.Args.Count = 0) then
+  begin
+    { the runtime answers a 32-bit integer }
+    Result := B.R(B.CallList('_GetProcessID', mtI64, FNoArgs), mtI64);
+    Result := B.R(B.Convert(moSExt, mtI64, Low32(Result)), mtI64);
+    Exit;
+  end;
   if IsBuiltinCall(ACall, 'ProcessCreate') and (ACall.Args.Count = 0) then
   begin
     { a handle of the runtime's, not a counted value }
@@ -693,6 +700,14 @@ begin
   begin
     Arg := StringOperand(TASTExpr(ACall.Args.Items[0]));
     B.Call('_DeleteFile', mtVoid, [Arg]);
+    DropTemps(Mark);
+    Exit(True);
+  end;
+  if IsBuiltinCall(ACall, 'RemoveDir') and (ACall.Args.Count = 1) and
+     (ArgType <> nil) and (ArgType.Kind = tyString) then
+  begin
+    Arg := StringOperand(TASTExpr(ACall.Args.Items[0]));
+    B.Call('_RemoveDir', mtVoid, [Arg]);
     DropTemps(Mark);
     Exit(True);
   end;
@@ -987,6 +1002,22 @@ begin
   begin
     Arg := StringOperand(TASTExpr(ACall.Args.Items[0]));
     Result := B.R(B.Call('_FileAge', mtI64, [Arg]), mtI64);
+    DropTemps(Mark);
+    Exit;
+  end;
+  if IsBuiltinCall(ACall, 'Abs') and (ACall.Args.Count = 1) and
+     (ArgType <> nil) and (ArgType.Kind = tyDouble) then
+  begin
+    { the runtime clears the sign bit }
+    Arg := LowerFloat(TASTExpr(ACall.Args.Items[0]), 'Abs');
+    Exit(B.R(B.Call('_BlaiseFabs', mtF64, [Arg]), mtF64));
+  end;
+  if IsBuiltinCall(ACall, 'StrToDouble') and (ACall.Args.Count = 1) and
+     (ArgType <> nil) and (ArgType.Kind = tyString) then
+  begin
+    { a string made for the call is released after it, as upstream does }
+    Arg := StringOperand(TASTExpr(ACall.Args.Items[0]));
+    Result := B.R(B.Call('_StrToDouble', mtF64, [Arg]), mtF64);
     DropTemps(Mark);
     Exit;
   end;

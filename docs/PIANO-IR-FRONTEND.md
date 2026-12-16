@@ -862,3 +862,25 @@ Il tempo di auto-compilazione **non cambia in modo misurabile** (17,4 s prima, f
 Test unitari: 89 (`TestReleaseOfNilMakesNoCall`).
 
 Verifiche: `unit.sh` 89 test; `check.sh --self` (44 programmi, auto-ricompilazione identica, stessi blocchi allocati e liberati); `suite.sh` (1210 e 6369 test, stesso resoconto); `workloads.sh` (33 esecuzioni identiche).
+
+## 39. Altri built-in: da 3141 a 3145 routine (16 dicembre 2026)
+
+- `GetProcessID`: chiamata a `_GetProcessID`, risultato a 32 bit esteso, come `ParamCount`.
+- `Abs` di un `Float64`: `_BlaiseFabs`, come upstream (l'`Abs` sugli interi c'era già).
+- `StrToDouble`: `_StrToDouble` con il risultato in `%xmm0`; una stringa costruita per la chiamata è rilasciata dopo, come upstream.
+- `RemoveDir`: `_RemoveDir`, stessa forma di `DeleteFile`.
+
+Routine recuperate: `TryStrToFloat`, `ConstFloatMod`, `BinDirCacheWritable`, `TBackendDriver.EnsureRTLObjects`.
+
+Programma di prova: `builtins4.pas` (stessa uscita e stessi blocchi allocati e liberati: 431 e 429 in entrambe le build).
+
+| | Routine dall'IR | Su 3194 |
+|---|---|---|
+| Dopo la sezione 37 | 3141 | 98,3% |
+| Dopo questa sezione | 3145 | 98,5% |
+
+**Restano 49 routine**, quasi tutte casi singoli. I gruppi: indice di array che chiama davvero (4), interfacce `ICodeGen`/`IContainerWriter`/`IReaderFrom` (8), array aperti (5), indirizzo di qualcosa che non è una variabile semplice (3), `Format` con argomenti float (2), `for … in` (2), `Float32` (2), closure (3), `UpCase` del risultato di una chiamata (2, dove upstream perde un riferimento: resta a upstream apposta). Non capito: `Pointer(Sentinel)` in `_LeakTrackerEnable` è rifiutato, mentre la stessa forma in un programma di prova passa.
+
+Gli array aperti toccano una quarantina di punti del backend di upstream (passaggio, `High`, iterazione, inoltro): per 5 routine è il gruppo con il rapporto peggiore fra lavoro e risultato.
+
+Verifiche: `unit.sh` 89 test; `check.sh --self` (45 programmi, auto-ricompilazione identica, stessi blocchi allocati e liberati); `suite.sh` (1210 e 6369 test, stesso resoconto); `workloads.sh` (33 esecuzioni identiche).
