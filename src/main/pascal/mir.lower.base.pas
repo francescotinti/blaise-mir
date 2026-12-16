@@ -275,6 +275,11 @@ begin
       if not (TProceduralTypeDesc(AType).IsMethodPtr or
               TProceduralTypeDesc(AType).IsReference) then
         Result := vkPtr;
+    tySet:
+      { up to 64 members: a mask of 32 or 64 bits.  A wider one is a block
+        of bytes the runtime works on, and is not covered. }
+      if not TSetTypeDesc(AType).IsJumbo() then
+        Result := vkInt;
   end;
 end;
 
@@ -431,6 +436,11 @@ begin
       Result := 2;
     tyInteger, tyUInt32, tyEnum:
       Result := 4;
+    tySet:
+      if TSetTypeDesc(AType).BitCount <= 32 then
+        Result := 4
+      else
+        Result := 8;
   else
     Result := 8;
   end;
