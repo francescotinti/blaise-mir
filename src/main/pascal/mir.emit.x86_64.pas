@@ -112,11 +112,33 @@ begin
   FOut.Add(#9 + AText);
 end;
 
-function TEmitter.Home(AReg: Int): string;
+{ The machine registers a call preserves, in the order cells take them. }
+function MachineReg(AIndex: Int): string;
 begin
-  if FHomes.Cell[AReg] < 0 then
+  case AIndex of
+    0: Result := '%rbx';
+    1: Result := '%r12';
+    2: Result := '%r13';
+    3: Result := '%r14';
+  else
+    Result := '%r15';
+  end;
+end;
+
+{ Where a register lives: a machine register, or a cell of the frame.  The
+  frame holds first what the machine registers in use held on entry, then
+  the cells. }
+function TEmitter.Home(AReg: Int): string;
+var
+  C: Int;
+begin
+  C := FHomes.Cell[AReg];
+  if C < 0 then
     Unsupported('register %' + IntToStr(AReg) + ', which nothing defines');
-  Result := IntToStr(-8 * (FHomes.Cell[AReg] + 1)) + '(%rbp)';
+  if FHomes.Machine[C] >= 0 then
+    Result := MachineReg(FHomes.Machine[C])
+  else
+    Result := IntToStr(-8 * (FHomes.MachineUsed + FHomes.Frame[C] + 1)) + '(%rbp)';
 end;
 
 function TEmitter.LabelOf(const ABlock: string): string;
@@ -429,6 +451,8 @@ begin
         begin
           if AInstr.Args.Count > 0 then
             LoadTo(AInstr.Arg(0), '%rax');
+          for I := 0 to FHomes.MachineUsed - 1 do
+            Ins('movq ' + IntToStr(-8 * (I + 1)) + '(%rbp), ' + MachineReg(I));
           Ins('movq %rbp, %rsp');
           Ins('popq %rbp');
           Ins('ret');
@@ -451,7 +475,7 @@ var
   Blk: TMirBlock;
 begin
   FHomes := TMirHomes.Create(FFunc);
-  Ofs := 8 * FHomes.Count;
+  Ofs := 8 * (FHomes.MachineUsed + FHomes.FrameCount);
   SetLength(FSlotOfs, FFunc.Slots.Count);
   for I := 0 to FFunc.Slots.Count - 1 do
   begin
@@ -469,6 +493,9 @@ begin
   Ins('movq %rsp, %rbp');
   if FFrame > 0 then
     Ins('subq $' + IntToStr(FFrame) + ', %rsp');
+  { the caller's values of the machine registers this routine uses }
+  for I := 0 to FHomes.MachineUsed - 1 do
+    Ins('movq ' + MachineReg(I) + ', ' + IntToStr(-8 * (I + 1)) + '(%rbp)');
   for I := 0 to FFunc.Params.Count - 1 do
   begin
     P := TMirParam(FFunc.Params.Items[I]);
