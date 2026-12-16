@@ -281,6 +281,9 @@ begin
     Exit;
   if ADecl.Body = nil then
     Exit;   { a forward or interface declaration: the definition follows }
+  { a generic routine as written is a model: code exists for its instances }
+  if (ADecl.TypeParams <> nil) or (ADecl.OwnerTypeParams <> nil) then
+    Exit;
   { an instance of a generic type may be listed by more than one unit }
   Shown := MirRoutineSymbol(ADecl);
   if MirWalked.IndexOf(Shown) >= 0 then

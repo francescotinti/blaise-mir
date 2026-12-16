@@ -279,6 +279,8 @@ begin
          (CapDesc.Kind = tyRecord) or (FindVar(FDecl.CapturedVars.Strings[I]) <> nil) then
         Unsupported('variable ' + FDecl.CapturedVars.Strings[I] + ' of the parent used by a nested routine');
       CapV[I] := AddVar(FDecl.CapturedVars.Strings[I], CapReg[I], CapDesc, True);
+      CapV[I].HasPlace := True;
+      CapV[I].Place := CapReg[I];
       CapV[I].IsConst := CapConst;
       CapTwice[I] := CapRef;
       Inc(NCapVars);
@@ -286,8 +288,11 @@ begin
     StartBlock('entry');
     for I := 0 to NCaps - 1 do
       if CapV[I] = nil then
+      begin
         { Self: read once from the place the parent keeps it in }
-        FSelfReg := B.Load(mtPtr, B.R(CapReg[I], mtPtr))
+        FSelfPlace := CapReg[I];
+        FSelfReg := B.Load(mtPtr, B.R(CapReg[I], mtPtr));
+      end
       else if CapTwice[I] then
         { a var or out parameter of the parent: the place holds the address }
         CapV[I].Reg := B.Load(mtPtr, B.R(CapReg[I], mtPtr));

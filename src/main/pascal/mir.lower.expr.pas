@@ -579,6 +579,15 @@ begin
       Unsupported('address of a record that is not a variable of this routine');
     Exit(B.R(V.Reg, mtPtr));
   end;
+  if (Inner is TDerefExpr) and (TDerefExpr(Inner).Expr.ResolvedType <> nil) and
+     (TDerefExpr(Inner).Expr.ResolvedType.Kind = tyPointer) then
+  begin
+    { the address of what a pointer points at: the pointer }
+    Result := LowerExpr(TDerefExpr(Inner).Expr);
+    if FOwned or (Result.Typ <> mtPtr) then
+      Unsupported('address of something that is not a plain variable');
+    Exit;
+  end;
   if (Inner.ResolvedType = nil) or (KindOf(Inner.ResolvedType) = vkNone) or
      IsManaged(Inner.ResolvedType) or (Inner.ResolvedType.Kind = tyRecord) then
     Unsupported('address of something that is not a plain variable');
