@@ -171,13 +171,14 @@ begin
   Result := '.Lmir' + IntToStr(FId) + '_' + ABlock;
 end;
 
-{ A 64-bit float lives where an integer would, as its bits: a general
-  register or a place in the frame.  It visits %xmm0 and %xmm1 for the time
+{ A float lives where an integer would, as its bits: a general register or
+  a place in the frame.  A 32-bit one is the low half, the high half zero;
+  nothing computes with it but the two conversions to and from 64 bits.  It visits %xmm0 and %xmm1 for the time
   of an operation, and the %xmm registers the convention names when it is
   an argument or a result. }
 procedure TEmitter.CheckType(ATyp: TMirType);
 begin
-  if (not MirIsInt(ATyp)) and (ATyp <> mtPtr) and (ATyp <> mtF64) then
+  if (not MirIsInt(ATyp)) and (ATyp <> mtPtr) and (not MirIsFloat(ATyp)) then
     Unsupported('values of type ' + MirTypeName(ATyp));
 end;
 
@@ -664,6 +665,25 @@ begin
         else
           Ins('cvtsd2si %xmm0, %rax');
       end;
+    moFPTrunc:
+      begin
+        if (AInstr.Arg(0).Typ <> mtF64) or (AInstr.Typ <> mtF32) then
+          Unsupported('conversion of ' + MirTypeName(AInstr.Arg(0).Typ) + ' to ' +
+            MirTypeName(AInstr.Typ));
+        ToXmm(AInstr.Arg(0), '%xmm0');
+        Ins('cvtsd2ss %xmm0, %xmm0');
+        Ins('movd %xmm0, %eax');
+      end;
+    moFPExt:
+      begin
+        if (AInstr.Arg(0).Typ <> mtF32) or (AInstr.Typ <> mtF64) then
+          Unsupported('conversion of ' + MirTypeName(AInstr.Arg(0).Typ) + ' to ' +
+            MirTypeName(AInstr.Typ));
+        LoadTo(AInstr.Arg(0), '%rax');
+        Ins('movd %eax, %xmm0');
+        Ins('cvtss2sd %xmm0, %xmm0');
+        Ins('movq %xmm0, %rax');
+      end;
   else
     Unsupported(MirOpName(AInstr.Op));
   end;
@@ -703,7 +723,7 @@ begin
   Ints := 0;
   Floats := 0;
   for I := AFirst to AInstr.Args.Count - 1 do
-    if AInstr.Arg(I).Typ = mtF64 then
+    if MirIsFloat(AInstr.Arg(I).Typ) then
       Inc(Floats)
     else
       Inc(Ints);
@@ -715,7 +735,7 @@ begin
   for I := AFirst to AInstr.Args.Count - 1 do
   begin
     A := AInstr.Arg(I);
-    if A.Typ <> mtF64 then
+    if not MirIsFloat(A.Typ) then
       Continue;
     if not A.IsReg then
       Unsupported('a constant float argument');
@@ -731,7 +751,7 @@ begin
   end;
   Ints := 0;
   for I := AFirst to AInstr.Args.Count - 1 do
-    if AInstr.Arg(I).Typ <> mtF64 then
+    if not MirIsFloat(AInstr.Arg(I).Typ) then
     begin
       LoadTo(AInstr.Arg(I), ArgReg(Ints));
       Inc(Ints);
@@ -748,7 +768,7 @@ begin
     First := 1;     { the callee comes before the arguments }
   HasFloat := False;
   for I := First to AInstr.Args.Count - 1 do
-    if AInstr.Arg(I).Typ = mtF64 then
+    if MirIsFloat(AInstr.Arg(I).Typ) then
       HasFloat := True;
   if HasFloat then
   begin
@@ -765,7 +785,9 @@ begin
     begin
       CheckType(AInstr.Typ);
       if AInstr.Typ = mtF64 then
-        Ins('movq %xmm0, %rax');
+        Ins('movq %xmm0, %rax')
+      else if AInstr.Typ = mtF32 then
+        Ins('movd %xmm0, %eax');
       StoreDest(AInstr);
     end;
     Exit;
@@ -800,7 +822,9 @@ begin
   begin
     CheckType(AInstr.Typ);
     if AInstr.Typ = mtF64 then
-      Ins('movq %xmm0, %rax');
+      Ins('movq %xmm0, %rax')
+    else if AInstr.Typ = mtF32 then
+      Ins('movd %xmm0, %eax');
     StoreDest(AInstr);
   end;
 end;
@@ -849,7 +873,7 @@ begin
     case AInstr.Op of
       moFCmp:
         EmitFloatCompare(AInstr);
-      moSIToFP, moFPToSI, moFPRound:
+      moSIToFP, moFPToSI, moFPRound, moFPTrunc, moFPExt:
         EmitFloatConvert(AInstr);
       moFConst:
         begin
@@ -917,7 +941,7 @@ begin
           case AInstr.Typ of
             mtI8:  Ins('movzbq (%rax), %rax');
             mtI16: Ins('movzwq (%rax), %rax');
-            mtI32: Ins('movl (%rax), %eax');
+            mtI32, mtF32: Ins('movl (%rax), %eax');
           else
             Ins('movq (%rax), %rax');
           end;
@@ -932,7 +956,7 @@ begin
           case AInstr.Typ of
             mtI8:  Ins('movb %al, (%rcx)');
             mtI16: Ins('movw %ax, (%rcx)');
-            mtI32: Ins('movl %eax, (%rcx)');
+            mtI32, mtF32: Ins('movl %eax, (%rcx)');
           else
             Ins('movq %rax, (%rcx)');
           end;
@@ -974,7 +998,7 @@ begin
           if AInstr.Args.Count > 0 then
           begin
             LoadTo(AInstr.Arg(0), '%rax');
-            if AInstr.Arg(0).Typ = mtF64 then
+            if MirIsFloat(AInstr.Arg(0).Typ) then
               Ins('movq %rax, %xmm0');
           end;
           for I := 0 to FHomes.MachineUsed - 1 do
@@ -992,7 +1016,7 @@ begin
     end;
   { only these leave in rax a value FInRax describes }
   if not (MirIsIntBinary(AInstr.Op) or MirIsFloatBinary(AInstr.Op) or
-          (AInstr.Op in [moFCmp, moSIToFP, moFPToSI, moFPRound, moFConst]) or
+          (AInstr.Op in [moFCmp, moSIToFP, moFPToSI, moFPRound, moFPTrunc, moFPExt, moFConst]) or
           (AInstr.Op in [moCopy, moSExt, moZExt, moTrunc, moBitcast, moICmp, moLine,
                          moSlotAddr, moSymAddr, moTlsAddr, moLoad, moStore, moCondBr, moCall, moCallInd,
                          moRetain, moRelease])) then
@@ -1248,7 +1272,7 @@ begin
     Ins('movq ' + MachineReg(I) + ', ' + IntToStr(-8 * (I + 1)) + '(%rbp)');
   HasFloat := False;
   for I := 0 to FFunc.Params.Count - 1 do
-    if TMirParam(FFunc.Params.Items[I]).Typ = mtF64 then
+    if MirIsFloat(TMirParam(FFunc.Params.Items[I]).Typ) then
       HasFloat := True;
   if HasFloat then
   begin
@@ -1259,6 +1283,17 @@ begin
     begin
       P := TMirParam(FFunc.Params.Items[I]);
       CheckType(P.Typ);
+      if P.Typ = mtF32 then
+      begin
+        { the low half of the register; what the high half holds is the
+          caller's leftovers }
+        if K >= 8 then
+          Unsupported('a float parameter on the stack');
+        Ins('movd %xmm' + IntToStr(K) + ', %eax');
+        Ins('movq %rax, ' + Home(P.Reg));
+        Inc(K);
+        Continue;
+      end;
       if P.Typ = mtF64 then
       begin
         if K >= 8 then

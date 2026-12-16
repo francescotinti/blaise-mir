@@ -151,6 +151,14 @@ begin
       else if IsMethodPtr(P.ResolvedType) then
         { the address of the caller's two words }
         AddVar(P.ParamName, B.AddParam(mtPtr), P.ResolvedType, False)
+      else if P.IsOpenArray then
+      begin
+        { where the elements start, and then the last index }
+        V := AddVar(P.ParamName, B.AddParam(mtPtr), P.ResolvedType, False);
+        V.High := B.AddParam(mtI64);
+        V.IsOpen := True;
+        V.IsConst := True;
+      end
       else if IsIntf(P.ResolvedType) then
       begin
         { the object, and then the table of its methods }
@@ -171,7 +179,7 @@ begin
          D.IsWeak or D.IsUnretained then
         Unsupported('local declaration that is not a plain variable');
       if (not IsPlainStaticArray(D.ResolvedType)) and (not IsIntf(D.ResolvedType)) and
-         not IsMethodPtr(D.ResolvedType) then
+         (not IsMethodPtr(D.ResolvedType)) and (CountedArrayFields(D.ResolvedType) = '') then
         OwnedType(D.ResolvedType, 'local');
       for J := 0 to D.Names.Count - 1 do
         AddVar(D.Names.Strings[J], -1, D.ResolvedType, False);
@@ -344,6 +352,19 @@ begin
       begin
         { as a plain one, and the frame owns what its fields come to hold }
         V.Fields := RecordFields(V.Desc);
+        B.AddRecordSlot('r.' + FVarNames.Strings[I],
+          ((V.Desc.RawSize() + 7) div 8) * 8, V.Fields);
+        V.Reg := B.SlotAddr('r.' + FVarNames.Strings[I]);
+        V.ByRef := True;
+        B.Call('memset', mtVoid, [B.R(V.Reg, mtPtr), B.Imm(0, mtI64),
+          B.Imm(V.Desc.RawSize(), mtI64)]);
+      end
+      else if CountedArrayFields(V.Desc) <> '' then
+      begin
+        { a fixed array of objects or strings: a block of the frame, nil
+          throughout when the routine starts; the frame owns what its
+          elements come to hold }
+        V.Fields := CountedArrayFields(V.Desc);
         B.AddRecordSlot('r.' + FVarNames.Strings[I],
           ((V.Desc.RawSize() + 7) div 8) * 8, V.Fields);
         V.Reg := B.SlotAddr('r.' + FVarNames.Strings[I]);

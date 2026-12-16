@@ -472,7 +472,9 @@ begin
     end;
     if (Local = nil) or (Local.Desc = nil) or
        not ((Local.Desc.Kind = tyDynArray) or
-            (IsPlainStaticArray(Local.Desc) and Local.ByRef and (Local.Slot = ''))) or
+            (IsPlainStaticArray(Local.Desc) and Local.ByRef and (Local.Slot = '')) or
+            ((CountedArrayFields(Local.Desc) <> '') and (Local.Fields <> '') and Local.ByRef and
+             (Local.Slot = ''))) or
        ((Local.Slot = '') and not Local.ByRef) then
       Unsupported('element write to an array that is not a field or a local array');
     Arr := Local.Desc;

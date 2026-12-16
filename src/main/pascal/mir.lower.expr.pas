@@ -32,6 +32,7 @@ type
     function ArrayStorage(AExpr: TASTExpr; out AArr: TTypeDesc): TMirOperand; override;
     function ElemAddr(AStorage: TMirOperand; AArr: TTypeDesc; AIdx: TMirOperand): TMirOperand; override;
     function CharAt(AStr, AIdx: TMirOperand): TMirOperand;
+    function OpenArrayVar(AExpr: TASTExpr): TLocal; override;
     function IsGlobalPlace(AExpr: TASTExpr): Boolean; override;
     function FieldPlace(AExpr: TASTExpr; const AWhat: string; out AField: TFieldInfo; AIndexed: Boolean = False): TMirOperand; override;
   end;
@@ -608,6 +609,7 @@ end;
 
 function TLowerExpr.LowerSubscript(AExpr: TStringSubscriptExpr): TMirOperand;
 var
+  OV: TLocal;
   S, Idx: TMirOperand;
   Len, Ch: Int;
   Fail, Check, Ok: string;
@@ -629,6 +631,36 @@ begin
     S := ArrayStorage(AExpr.StrExpr, Arr);
     Idx := LowerInt(AExpr.IndexExpr, 'array index');
     Exit(LoadAt(ElemAddr(S, Arr, Idx), ElemTypeOf(Arr), 'array element'));
+  end;
+  if (AExpr.StrExpr.ResolvedType <> nil) and (AExpr.IndexExpr <> nil) and
+     (AExpr.StrExpr.ResolvedType.Kind = tyOpenArray) then
+  begin
+    { an element of an open array: where the elements start, the index,
+      its check against the last one, as upstream has them.  The element
+      is the caller's, borrowed. }
+    OV := OpenArrayVar(AExpr.StrExpr);
+    if not QuietIndex(AExpr.IndexExpr) then
+      Unsupported('array index that may call');
+    if IsIndexCheck(AExpr.IndexExpr) then
+    begin
+      { the check the semantic pass asks for is the one made here: the
+        index, unsigned, below the last one plus one }
+      Idx := LowerInt(TASTExpr(TFuncCallExpr(AExpr.IndexExpr).Args.Items[0]), 'array index');
+      Fail := NewLabel('rngfail');
+      Ok := NewLabel('rngok');
+      Len := B.Binary(moAdd, mtI64, B.R(OV.High, mtI64), B.Imm(1, mtI64));
+      Branch(B.R(B.Compare(moICmp, mcULt, Dup(Idx), B.R(Len, mtI64)), mtI8), Ok, Fail);
+      StartBlock(Fail);
+      B.CallList('_Raise_RangeError', mtVoid, FNoArgs);
+      Jump(Ok);
+      StartBlock(Ok);
+    end
+    else
+      Unsupported('open-array element read without its check');
+    Arr := TOpenArrayTypeDesc(AExpr.StrExpr.ResolvedType).ElementType;
+    Len := B.Binary(moMul, mtI64, Dup(Idx), B.Imm(Arr.RawSize(), mtI64));
+    Exit(LoadAt(B.R(B.Binary(moAdd, mtPtr, B.R(OV.Reg, mtPtr),
+      B.R(B.Convert(moBitcast, mtPtr, B.R(Len, mtI64)), mtPtr)), mtPtr), Arr, 'array element'));
   end;
   if (AExpr.StrExpr.ResolvedType <> nil) and (AExpr.IndexExpr <> nil) and
      (AExpr.StrExpr.ResolvedType.Kind = tyPChar) then
@@ -669,6 +701,17 @@ begin
     Idx := LowerInt(AExpr.IndexExpr, 'string index');
   end;
   Result := CharAt(S, Idx);
+end;
+
+{ The open-array parameter of this routine AExpr names. }
+function TLowerExpr.OpenArrayVar(AExpr: TASTExpr): TLocal;
+begin
+  Result := nil;
+  if (AExpr is TIdentExpr) and (not TIdentExpr(AExpr).IsGlobal) and
+     (not TIdentExpr(AExpr).IsImplicitSelf) then
+    Result := FindVar(TIdentExpr(AExpr).Name);
+  if (Result = nil) or (not Result.IsOpen) then
+    Unsupported('open array that is not a parameter of this routine');
 end;
 
 { The byte of string AStr at AIdx, the index checked against the length the
@@ -934,6 +977,8 @@ begin
       Unsupported('procedure ' + MC.Name + ' used as a value');
     Owned := FCallOwned;
   end
+  else if AExpr is TSupportsExpr then
+    Result := LowerSupports(TSupportsExpr(AExpr))
   else if AExpr is TInheritedCallExpr then
   begin
     Result := LowerCall(TMethodDecl(TInheritedCallExpr(AExpr).ResolvedMethod),
@@ -1051,6 +1096,14 @@ begin
     FOwned := False;
     Exit;
   end;
+  if (T <> nil) and (T.Kind = tySingle) then
+  begin
+    { a 32-bit float widened }
+    Result := LowerExpr(AExpr);
+    if FOwned or (Result.Typ <> mtF32) then
+      Unsupported(AWhat + ' that is not a float');
+    Exit(B.R(B.Convert(moFPExt, mtF64, Result), mtF64));
+  end;
   if (T = nil) or (T.Kind <> tyDouble) then
     Unsupported(AWhat + ' that is not a 64-bit float');
   Result := LowerExpr(AExpr);
@@ -1063,6 +1116,16 @@ function TLowerExpr.LowerValueOf(AExpr: TASTExpr; ADest: TTypeDesc): TMirOperand
 begin
   if KindOf(ADest) = vkFloat then
     Result := LowerFloat(AExpr, 'value of a float')
+  else if KindOf(ADest) = vkF32 then
+  begin
+    { only a value that is already 32 bits wide: narrowing one is the
+      cast's work }
+    if (AExpr.ResolvedType = nil) or (AExpr.ResolvedType.Kind <> tySingle) then
+      Unsupported('value of a 32-bit float from another type');
+    Result := LowerExpr(AExpr);
+    if FOwned or (Result.Typ <> mtF32) then
+      Unsupported('value of a 32-bit float from another type');
+  end
   else
     Result := LowerExpr(AExpr);
 end;
@@ -1133,7 +1196,9 @@ begin
     end;
     if (AExpr is TIdentExpr) and (not TIdentExpr(AExpr).IsGlobal) then
       V := FindVar(TIdentExpr(AExpr).Name);
-    if (V <> nil) and IsPlainStaticArray(V.Desc) and V.ByRef and (V.Slot = '') then
+    if (V <> nil) and (IsPlainStaticArray(V.Desc) or (CountedArrayFields(V.Desc) <> '')) and
+       V.ByRef and (V.Slot = '') and (not V.IsConst) and
+       ((V.Fields <> '') or IsPlainStaticArray(V.Desc)) then
     begin
       { a fixed array of this routine's: its block of the frame }
       AArr := V.Desc;

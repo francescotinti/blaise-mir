@@ -29,7 +29,7 @@ type
     procedure TestCallResultPassedOnIsKeptInASlotAcrossTheCall;
     procedure TestStoringACallResultTakesOverItsReference;
     procedure TestStoringNilReleasesWithoutRetaining;
-    procedure TestFloatParameterIsRefused;
+    procedure TestA32BitFloatIsConvertedAtItsEdges;
     procedure TestConstParameterIsAValue;
     procedure TestDivisionChecksTheDivisor;
     procedure TestDivisionByANonZeroConstantNeedsNoCheck;
@@ -507,18 +507,35 @@ begin
     ''', 'Clear'));
 end;
 
-procedure TMirLowerTests.TestFloatParameterIsRefused;
+procedure TMirLowerTests.TestA32BitFloatIsConvertedAtItsEdges;
 begin
-  { a 64-bit float is covered; the 32-bit one is not }
-  AssertEquals('parameter X of type Float32', Refusal('''
+  { a 32-bit float is held as it is; the cast narrows a 64-bit value to it
+    and reading it where 64 bits are wanted widens it }
+  AssertEquals(Trim('''
+    func @Narrow(%0: f64): f64 {
+    entry:
+      %1 = copy f64 0
+      %2 = copy f32 0
+      %3 = fptrunc f64 %0 to f32
+      %2 = copy f32 %3
+      %4 = fpext f32 %2 to f64
+      %1 = copy f64 %4
+      br exit
+    exit:
+      ret f64 %1
+    }
+    '''), Lower('''
     program P;
-    function Half(X: Float32): Int;
+    function Narrow(D: Float64): Float64;
+    var
+      F: Float32;
     begin
-      Result := 0;
+      F := Float32(D);
+      Result := F;
     end;
     begin
     end.
-    ''', 'Half'));
+    ''', 'Narrow'));
 end;
 
 procedure TMirLowerTests.TestConstParameterIsAValue;
