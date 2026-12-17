@@ -1400,3 +1400,13 @@ Ora il lowering chiede un gancio per il **tipo** (`TMirEnv.OwnElemHook`) e il dr
 Corretti lungo la strada due dettagli del passo precedente, letti dal sorgente di upstream: il teardown non azzera le parole di un aggregato globale dopo averle rese; il fine-thread di un aggregato rende e poi azzera.
 
 Programma di prova: `elemhooks`. Catena completa verde (118 programmi).
+
+## 76. Parte 3 chiusa: rilascio delle statiche generiche, e `main` quasi ovunque (17 dicembre 2026)
+
+- **`<slot>_release`**: la routine che il runtime chiama, dopo la fine di ogni unit, per ogni variabile statica di un'istanza generica: il valore reso come lo rende la fine del programma, poi ogni byte a zero perché una seconda chiamata non faccia nulla (`EmitGenStaticReleaseRoutines`). Costruita con lo stesso piano di operazioni delle sezioni, più l'operazione «azzera».
+- **`Write`/`WriteLn` di un float** (`_SysWriteDouble`, `_SysWriteSingle`): mancava, e `main` è dove si scrive di più.
+- **`ClassName` dell'oggetto tenuto da una variabile di modulo** (in `main`: `E.ClassName` nel gestore).
+
+**Stato della parte 3.** Tutto il codice con `.type` che upstream inventa è ora costruito qui: pulizia dei campi, `main`, teardown, `_init`/`_fini`, `_tvf_*`, `<slot>_release`; i ganci degli elementi sono nostri sotto nome nostro. Nei 120 programmi di prova `main` resta di upstream in uno solo (`genrecs`: un `for … in` non coperto). Restano di upstream, come codice: le routine scritte in assembly (copiate per decisione); i trampolini `itab_*_ivt<n>` (tre istruzioni ciascuno, nominati solo dalle tabelle `itab_*`, che sono dati: vanno con la parte 4); i ganci `.Lunw_agg*` e i `__DynElems_*`, che nessuna routine nostra nomina più e spariscono quando il testo di upstream non viene più copiato (parte 5).
+
+Programmi di prova: `genstatics`, `writefloats`. Catena completa verde (120 programmi).

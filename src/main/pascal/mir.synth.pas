@@ -15,13 +15,15 @@ type
                     sokCallSyms,  { Sym(the address of A [, of B]) }
                     sokRelease,   { the word at A + Off is given up }
                     sokWeakClear, { _WeakClear(the address of A) }
-                    sokAggregate);{ what the value of type Ty at A holds is given up }
+                    sokAggregate, { what the value of type Ty at A holds is given up }
+                    sokZero);     { the word, or the byte, at A + Off is zero }
 
   TSectionOp = class
   public
     Kind: TSectionOpKind;
     Sym, A, B: string;
     Off: Int;
+    Wide: Boolean;       { sokZero: a word, not a byte }
     Arc: TMirArcKind;
     Ty: TTypeDesc;
   end;
@@ -43,6 +45,8 @@ type
       object word's. }
     procedure AddGlobalRelease(AOps: TObjectList; const ALabel: string; AType: TTypeDesc;
       AWeak: Boolean);
+    { The ASize bytes at ALabel are zero: word by word, then byte by byte. }
+    procedure AddZero(AOps: TObjectList; const ALabel: string; ASize: Int);
     { A module-level variable that holds an object, at ALabel. }
     procedure AddClassRelease(AOps: TObjectList; const ALabel: string);
     { The targets of the releases in AOps, in order: for checking against
@@ -295,6 +299,27 @@ begin
   AOps.Add(Op);
 end;
 
+procedure TSectionPlan.AddZero(AOps: TObjectList; const ALabel: string; ASize: Int);
+var
+  Op: TSectionOp;
+  Off: Int;
+begin
+  Off := 0;
+  while Off < ASize do
+  begin
+    Op := TSectionOp.Create();
+    Op.Kind := sokZero;
+    Op.A := ALabel;
+    Op.Off := Off;
+    Op.Wide := Off + 8 <= ASize;
+    AOps.Add(Op);
+    if Op.Wide then
+      Off := Off + 8
+    else
+      Off := Off + 1;
+  end;
+end;
+
 procedure TSectionPlan.AddClassRelease(AOps: TObjectList; const ALabel: string);
 var
   Op: TSectionOp;
@@ -354,6 +379,16 @@ begin
         end;
       sokWeakClear:
         B.Call('_WeakClear', mtVoid, [B.R(B.SymAddr(Op.A), mtPtr)]);
+      sokZero:
+        begin
+          A := B.SymAddr(Op.A);
+          if Op.Off <> 0 then
+            A := B.Binary(moAdd, mtPtr, B.R(A, mtPtr), B.Imm(Op.Off, mtPtr));
+          if Op.Wide then
+            B.Store(mtI64, B.Imm(0, mtI64), B.R(A, mtPtr))
+          else
+            B.Store(mtI8, B.Imm(0, mtI8), B.R(A, mtPtr));
+        end;
       sokAggregate:
         begin
           W := TCleanupWalk.Create();

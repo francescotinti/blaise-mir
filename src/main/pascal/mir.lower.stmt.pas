@@ -955,6 +955,21 @@ begin
         { the runtime reads the low 32 bits }
         B.Call('_SysWriteInt', mtVoid, [B.Imm(Fd, mtI64), V]);
     end
+    else if K = tyDouble then
+    begin
+      { a float goes in its own register, the descriptor in the first }
+      V := LowerValueOf(Arg, Arg.ResolvedType);
+      if V.Typ <> mtF64 then
+        Unsupported('Write of a value of type ' + Arg.ResolvedType.Name);
+      B.Call('_SysWriteDouble', mtVoid, [B.Imm(Fd, mtI64), V]);
+    end
+    else if K = tySingle then
+    begin
+      V := LowerValueOf(Arg, Arg.ResolvedType);
+      if V.Typ <> mtF32 then
+        Unsupported('Write of a value of type ' + Arg.ResolvedType.Name);
+      B.Call('_SysWriteSingle', mtVoid, [B.Imm(Fd, mtI64), V]);
+    end
     else
       Unsupported('Write of a value of type ' + Arg.ResolvedType.Name);
   end;
