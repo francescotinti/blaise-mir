@@ -1746,5 +1746,32 @@ The plan asked for the same records and the same sessions as upstream's. In nine
 
 ### Not done
 
-Step 6, the leak report. In hybrid mode the variables of the replaced routines are still not described.
+Step 6, the leak report (§90). In hybrid mode the variables of the replaced routines are still not described.
+
+## 90. The debugger: step 6, the leak report (17 December 2026)
+
+Upstream's `--debug` turns on the runtime's leak tracker: `main` calls `_LeakTrackerEnable`, every constructor call site tells the tracker the new object (`_LeakTrackerRegister(object, class name, unit name, line)`, right after the allocation and its first reference), and the runtime itself tracks strings and dynamic arrays from their first reference to their release. At exit, through libc's `__cxa_atexit`, the survivors are listed.
+
+### What was added
+
+- the driver takes `--debug` (`Opts.DebugMode`); the call of `_LeakTrackerEnable` in `main` was already there;
+- `TMirEnv.TrackLeaks` and `LeakUnit`; `LowerConstruct` takes the line of the expression and, after the allocation's retain, calls `_LeakTrackerRegister` with `[typeinfo_<Class> + 16]`, the pooled literal of the unit's name and the line: the four arguments upstream's backend passes. The unit is the one being lowered; for the methods of a generic record instance it is the unit that declares the record (`DefUnitName`), as in upstream's `LeakSiteUnit`;
+- `LinkHere` no longer leaves a `--debug` link to upstream's linker: it links for the loader, with upstream's note, unless `--static` or `--dynamic` says otherwise.
+
+### Strings the tracker would have seen here only
+
+The first run over the test programs gave 125 equal reports and three with one or two strings more (`chars`, `globalrecv`, `strpointers`). The cause is the IR's own convention for a string the runtime has just made: `FreshString` takes the first reference at once, where upstream's code uses the string uncounted. Where the string is then released, nothing shows. But in four places upstream never frees it (§45–§48: `UpCase`, `PChar` and `Pointer` of such a string, and its subscript by an index that calls), and the IR, to free the same blocks, does not free it either. The tracker notes a string when its count goes from 0 to 1: upstream's lost string is invisible to it, ours was listed.
+
+`TLowerBase.LoseFresh` is called at those four places: in a build that tracks leaks, and only for a string that is fresh and owned, it calls the runtime's `_LeakTrackString(S, 0)`, which removes the string from the tracker. The code differs from upstream's by that call; the report does not. This is listed in [DEBUGGER.md](DEBUGGER.md#the-leak-report).
+
+### Verification (`tests/leak.sh`)
+
+- 129 programs (the 128 and `tests/leak/leaks.pas`, which leaks two cycles on purpose) built with `--debug` in `--mir-own` mode, in hybrid mode and by upstream: the same lines, the same exit code; 10 of them print a report; each `--mir-own` image is the one upstream's linker writes;
+- the compiler built with `--debug` here and by upstream: after compiling a program both write the same executable and list the same 118 leaks.
+
+Lines are compared sorted, because the report's order follows the addresses and a dynamically linked program gets new ones at every run; upstream's own report is not stable either (three orders in six runs of one program).
+
+### Not done
+
+Variables in hybrid-mode debug builds.
 

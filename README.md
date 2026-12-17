@@ -22,7 +22,7 @@ Target: **Linux x86-64**. With `--mir-own`, upstream generates no code and no da
 
 Programs built this way can be debugged with `pdr` (`--debug-opdf`, see [docs/DEBUGGER.md](docs/DEBUGGER.md)).
 
-Not done: the leak report, arm64, macOS, Windows. See [docs/STATUS.md](docs/STATUS.md).
+The leak report of `--debug` works too. Not done: arm64, macOS, Windows. See [docs/STATUS.md](docs/STATUS.md).
 
 ## Quick start
 

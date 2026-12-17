@@ -50,7 +50,7 @@ type
     function ClassStem(AType: TTypeDesc): string;
     function TypeInfoOf(AType: TTypeDesc): TMirOperand;
     function LowerConstruct(AType: TTypeDesc; ADecl: TMethodDecl; AArgs: TObjectList;
-      const AName: string; AMeta: TMirOperand = nil): TMirOperand;
+      const AName: string; AMeta: TMirOperand = nil; ALine: Int = 0): TMirOperand;
     function LowerFuncCall(ACall: TFuncCallExpr): TMirOperand;
     function LowerFormat(ACall: TFuncCallExpr): TMirOperand;
     function LowerBuiltin(ACall: TFuncCallExpr; out AFresh: Boolean): TMirOperand;
@@ -1541,10 +1541,10 @@ end;
   a constructor that raises has it released; afterwards the reference is
   the result's. }
 function TLowerCalls.LowerConstruct(AType: TTypeDesc; ADecl: TMethodDecl; AArgs: TObjectList;
-  const AName: string; AMeta: TMirOperand = nil): TMirOperand;
+  const AName: string; AMeta: TMirOperand = nil; ALine: Int = 0): TMirOperand;
 var
   RT: TRecordTypeDesc;
-  Stem, Impl: string;
+  Stem, Impl, Lbl: string;
   Obj, Mark, Slot, VT, Fn: Int;
   Ops: TObjectList;
 begin
@@ -1589,6 +1589,19 @@ begin
     if RT.HasVTable() then
       B.Store(mtPtr, B.R(B.SymAddr('vtable_' + Stem), mtPtr), B.R(Obj, mtPtr));
     B.Retain(ArcKindOf(AType), B.R(Obj, mtPtr));
+    if (FEnv <> nil) and FEnv.TrackLeaks then
+    begin
+      { before the constructor runs, as upstream has it: the object, its
+        class's name out of the type information, the unit and the line }
+      Lbl := FEnv.StringLabel(FEnv.LeakUnit);
+      if Lbl = '' then
+        Unsupported('leak tracking in a unit whose name upstream did not pool');
+      B.Call('_LeakTrackerRegister', mtVoid, [B.R(Obj, mtPtr),
+        B.R(B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(B.SymAddr('typeinfo_' + Stem), mtPtr),
+          B.Imm(16, mtPtr)), mtPtr)), mtPtr),
+        B.R(B.Binary(moAdd, mtPtr, B.R(B.SymAddr(Lbl), mtPtr), B.Imm(24, mtPtr)), mtPtr),
+        B.Imm(ALine, mtI64)]);
+    end;
   end;
   if (ADecl <> nil) or (Impl <> '') or (AMeta <> nil) then
   begin
@@ -2390,6 +2403,7 @@ begin
     if (ArgType <> nil) and ArgType.IsString() then
     begin
       Arg := LowerExpr(TASTExpr(ACall.Args.Items[0]));
+      LoseFresh(Arg);
       Arg := B.R(B.Call('_OrdAt', mtI64, [Arg, B.Imm(0, mtI64)]), mtI64);
     end
     else
@@ -2725,6 +2739,7 @@ begin
     Result := LowerExpr(TASTExpr(ACall.Args.Items[0]));
     if FOwned and (ArgType.Kind <> tyString) then
       Unsupported('PChar of a call''s result');
+    LoseFresh(Result);
   end
   else if SameText(ACall.Name, 'Pointer') and (ArgType <> nil) and
           (KindOf(ArgType) = vkInt) and (ArgType.ByteSize() = 8) then
@@ -2752,6 +2767,7 @@ begin
       same is done here }
     if FOwned and not ((ArgType <> nil) and (ArgType.Kind in [tyClass, tyString])) then
       Unsupported('cast of a call''s result to Pointer');
+    LoseFresh(Result);
     FCallOwned := False;
     FOwned := False;
   end

@@ -14,6 +14,7 @@ In `--mir-own` mode nothing of upstream's backend, assembler or linker takes par
 | Linker | `mir.link.elf`: static executables and position-independent executables linked against libc and other shared libraries. | Byte-identical to upstream's linker on the same objects. |
 | Runtime | Upstream's runtime sources, compiled by blaise-mir (`--mir-unit`), cached beside the binary. | Same global definitions as upstream's objects; programs run the same. |
 | Debug information | `--debug-opdf`: lines, routine extents and the place of every variable, handed to upstream's OPDF writer; the routines in upstream's order. See [DEBUGGER.md](DEBUGGER.md). | Upstream's records but for nine listed cases; 102 `pdr` sessions print the same as on upstream's builds (`tests/debug.sh`). |
+| Leak report | `--debug`: every object made by name is told to the runtime's leak tracker with its unit and line, in all three modes; the program is linked for the loader by blaise-mir's own linker. See [DEBUGGER.md](DEBUGGER.md#the-leak-report). | The runtime's tracker (compiled here from upstream's source). |
 | Self-hosting | blaise-mir compiles itself; generations 2 and 3 are the same file. | `tests/selfhost.sh`, with no upstream binary reachable. |
 
 Numbers from the last full run:
@@ -25,7 +26,6 @@ Numbers from the last full run:
 
 ## What does not
 
-- **The leak report** (upstream's `--debug`). There is no such option here.
 - **Variables in hybrid-mode debug builds.** With `--mir --debug-opdf` upstream writes the OPDF data and blaise-mir adds line records for the routines it replaces; the variables of those routines are not described. In `--mir-own` mode they are.
 - **Other targets.** arm64, macOS and Windows are not started, and the driver has no `--target` option: it builds for the host.
 - **GOT-relative relocations** in the linker (`GOTPCREL`). Neither the generated code nor the runtime uses them; an object that does is refused.

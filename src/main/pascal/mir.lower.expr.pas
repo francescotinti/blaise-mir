@@ -57,7 +57,7 @@ begin
   FCallOwned := False;
   if AExpr.IsConstructorCall then
     Exit(LowerConstruct(AExpr.ResolvedType, TMethodDecl(AExpr.ResolvedMethod), FNoArgs,
-      AExpr.FieldName));
+      AExpr.FieldName, nil, AExpr.Line));
   if AExpr.IsArrayAccess and (AExpr.PropIndexExpr <> nil) and (AExpr.PropRead = nil) and
      (AExpr.FieldInfo <> nil) and (AExpr.LoweredSubscript = nil) and (not AExpr.IsCharAccess) and
      (not AExpr.IsMethodCall) and (not AExpr.IsConstant) then
@@ -896,6 +896,7 @@ begin
       Unsupported('subscript of something that is not a string');
     { a string made here (S + 'z') is not given back: on this path upstream
       evaluates it after the index and releases nothing, and so does this }
+    LoseFresh(S);
     FOwned := False;
   end
   else
@@ -1327,7 +1328,7 @@ begin
     end
     else if MC.IsConstructorCall then
       Result := LowerConstruct(MC.ResolvedClassType, TMethodDecl(MC.ResolvedMethod), MC.Args,
-        MC.Name)
+        MC.Name, nil, MC.Line)
     else
       Result := LowerMemberCall(MC.ObjectName, MC.ObjExpr, nil, TMethodDecl(MC.ResolvedMethod),
         MC.Args, MC.Name, MC.ResolvedClassType, MC.IsGlobal);

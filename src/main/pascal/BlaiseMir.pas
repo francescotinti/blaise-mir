@@ -159,14 +159,20 @@ var
   L: TMirLinker;
   U: TLinker;
   I, N, Attempt: Int;
-  Dynamic, UserLibs, Done: Boolean;
+  Dynamic, UserLibs, Done, Tracked: Boolean;
 begin
   Result := False;
   UserLibs := (AOpts.UserLinkLibs <> nil) and (AOpts.UserLinkLibs.Count > 0);
   if (AOpts.Target.OS <> osLinux) or (AOpts.Target.CPU <> cpuX86_64) or
-     AOpts.DebugMode or ((AOpts.LinkMode = lmStatic) and UserLibs) then
+     ((AOpts.LinkMode = lmStatic) and UserLibs) then
     Exit;
-  Dynamic := (AOpts.LinkMode = lmDynamic) or UserLibs;
+  { leak tracking prints its report through the C library's exit hooks:
+    it asks for the loader as a C library does, unless told otherwise }
+  Tracked := AOpts.DebugMode and (AOpts.LinkMode <> lmStatic) and (AOpts.LinkMode <> lmDynamic);
+  Dynamic := (AOpts.LinkMode = lmDynamic) or UserLibs or Tracked;
+  if Tracked then
+    WriteLn(StdErr, 'note: linking dynamically against libc: --debug needs ',
+      '__cxa_atexit to run the leak report at exit');
   Obj := nil;
   try
     Obj := MirAssemble(AText);
@@ -255,7 +261,7 @@ begin
         L.Free();
       end;
     end;
-    if UserLibs and (AOpts.LinkMode <> lmDynamic) then
+    if UserLibs and (AOpts.LinkMode <> lmDynamic) and (not Tracked) then
       WriteLn(StdErr, 'note: linking dynamically against libc: the program ',
         'binds external C libraries (', Joined(AOpts.UserLinkLibs), ')');
     if ACheck then
@@ -521,6 +527,8 @@ var
   MirDeclaring: Boolean;          { its first walk: routines are declared, nothing is lowered }
   MirAsmSame, MirAsmDiff: Int;    { routines written in assembly: as upstream copies them, or not }
   MirDebugMode: Boolean;          { the option that turns leak tracking on }
+  MirLeakUnit: string;            { the unit leaks are reported under, when it
+                                    is not the one being lowered }
   MirCurUnit: string;             { the module whose routines are being lowered }
   MirCurSource: string;           { its source file; empty for the program }
   MirFacts: TDbgFacts;            { --mir-own with --debug-opdf: what the debugger
@@ -1164,6 +1172,8 @@ begin
   Env := TAsmEnv.Create();
   Env.Module := AModule;
   Env.WantLines := MirDebugLines <> nil;
+  Env.TrackLeaks := MirDebugMode;
+  Env.LeakUnit := MirCurUnit;
   try
     try
       Fn := LowerSection(AStmts, APlan, Env);
@@ -1757,6 +1767,13 @@ begin
       Env.Module := AModule;
       Env.WantLines := MirDebugLines <> nil;
       Env.WantVars := MirFacts <> nil;
+      Env.TrackLeaks := MirDebugMode;
+      { a generic record's methods are the template's: the unit that
+        declares it is the one a leak is reported under }
+      if MirLeakUnit <> '' then
+        Env.LeakUnit := MirLeakUnit
+      else
+        Env.LeakUnit := MirCurUnit;
       try
         Fn := LowerRoutine(ADecl, Env);
       finally
@@ -1865,9 +1882,13 @@ begin
   if ARecords <> nil then
     for I := 0 to ARecords.Count - 1 do
       if TGenericRecordInstance(ARecords.Items[I]).RecordDef <> nil then
+      begin
+        MirLeakUnit := TGenericRecordInstance(ARecords.Items[I]).DefUnitName;
         for J := 0 to TGenericRecordInstance(ARecords.Items[I]).RecordDef.Methods.Count - 1 do
           MirRoutine(TMethodDecl(TGenericRecordInstance(ARecords.Items[I]).RecordDef.Methods.Items[J]),
             AModule, ACPU, True);
+        MirLeakUnit := '';
+      end;
   if AMethods <> nil then
     for I := 0 to AMethods.Count - 1 do
       if TGenericMethodInstance(AMethods.Items[I]).MethodDecl <> nil then
@@ -2117,6 +2138,8 @@ begin
       Opts.LinkMode := lmStatic
     else if Arg = '--dynamic' then
       Opts.LinkMode := lmDynamic
+    else if Arg = '--debug' then
+      Opts.DebugMode := True
     else if ((Arg = '--lib-path') or (Arg = '-Fl')) and (I < ParamCount()) then
     begin
       Inc(I);
