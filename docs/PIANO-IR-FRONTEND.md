@@ -1298,3 +1298,14 @@ Restano fuori: il risultato di tipo closure, `nil` come argomento, il confronto 
 Nelle due suite: 53 routine rimaste a upstream (42 + 11).
 
 Programmi di prova: `closureval`, `closureval2`. Catena completa verde (96 programmi).
+
+## 68. Risultati closure, stringhe tenute vive, casi piccoli (17 dicembre 2026)
+
+- **Risultato di tipo closure**: torna nei due registri del risultato. Chi chiama lo posa in due parole del frame, proprie di quella chiamata, che possiedono il riferimento all'ambiente. Verso una variabile (locale o di modulo): le due parole, poi il rilascio di ciò che la variabile teneva. Verso un campo nominato da solo in un metodo: copia come da una variabile e rilascio a fine istruzione. Verso un campo di qualcosa di scritto (`B.Fn := Mk(5)`): le due parole sopra il campo, **senza rilasciare ciò che teneva** — è una perdita di upstream, riprodotta. Come argomento: l'indirizzo, e rilascio a fine istruzione. Come istruzione: rilascio dell'ambiente.
+- **`nil` a un parametro closure**: due parole azzerate del frame. **Closure confrontata con `nil`**: la prima parola. **`Obj.Campo(Args)`** con il campo una closure o l'indirizzo di una routine: il posto del campo preso prima degli argomenti, l'oggetto non trattenuto.
+- **Stringhe tenute vive per la chiamata** (correzione, non copertura). Upstream dà un riferimento per la durata della chiamata a una stringa prestata a un parametro `const` o per valore quando qualcun altro può cambiarla: variabile di modulo, campo, ciò che un parametro `var` nomina, locale di cui si prende l'indirizzo o condivisa con una routine annidata, e ogni locale quando la routine chiamata prende anche una stringa per riferimento (o, in una chiamata d'interfaccia, un qualunque parametro per riferimento). L'IR lo faceva solo per le variabili di modulo e per i campi di qualcosa di scritto: nei casi restanti la routine chiamata poteva liberare la stringa che stava leggendo. L'uscita coincideva perché la memoria liberata non era ancora riusata. Ora `PinsStringArg` segue `ConstStrShape` di upstream (`FPinUnsafe` è il suo `FConstArgUnsafe`). Trovato confrontando, routine per routine, le chiamate ad AddRef/Release dei due eseguibili; il confronto non può fare da cancello perché l'IR omette apposta AddRef senza effetto (letterali, spostamenti), ma resta utile a mano. Le altre regole di upstream di questo genere (stringa tenuta mentre si valuta un indice, base presa in prestito) non sono state ripassate una per una.
+- **Chiamata d'interfaccia con argomenti `var`/`out`**: l'indirizzo, come in ogni altra chiamata. **`SetLength` su un campo stringa.**
+
+Nelle due suite: 41 routine rimaste a upstream (30 + 11).
+
+Programmi di prova: `closureret`, `closurenil`, `closurefld`, `stringpin`, `fieldcalls`, `intfpin`. Catena completa verde (102 programmi).

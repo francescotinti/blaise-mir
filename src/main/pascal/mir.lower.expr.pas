@@ -231,6 +231,24 @@ begin
   LT := AExpr.Left.ResolvedType;
   RT := AExpr.Right.ResolvedType;
   if (AExpr.Op in [boEQ, boNE]) and
+     ((IsRefProc(LT) and (AExpr.Right is TNilLiteral)) or
+      (IsRefProc(RT) and (AExpr.Left is TNilLiteral))) then
+  begin
+    { a closure against nil: its first word, the routine }
+    if AExpr.Right is TNilLiteral then
+      L := ClosurePlace(AExpr.Left, 'closure compared')
+    else
+      L := ClosurePlace(AExpr.Right, 'closure compared');
+    if FOwned then
+      Unsupported('closure from a call compared with nil');
+    if AExpr.Op = boEQ then
+      Cond := mcEq
+    else
+      Cond := mcNe;
+    FOwned := False;
+    Exit(B.R(B.Compare(moICmp, Cond, B.R(B.Load(mtPtr, L), mtPtr), B.Imm(0, mtPtr)), mtI8));
+  end;
+  if (AExpr.Op in [boEQ, boNE]) and
      ((IsIntf(LT) and (AExpr.Right is TNilLiteral)) or
       (IsIntf(RT) and (AExpr.Left is TNilLiteral))) then
   begin
@@ -1186,9 +1204,12 @@ begin
     if MC.IsGlobal and (MC.IsStaticCall or MC.IsConstructorCall) then
       Unsupported('member of a global variable');
     if (MC.LoweredCall <> nil) or MC.IsBuiltinToString or
-       MC.IsBuiltinInheritsFrom or MC.IsProcFieldCall then
+       MC.IsBuiltinInheritsFrom then
       Unsupported('method call ' + MC.Name + ' of a kind not covered');
-    if (MC.ResolvedClassType <> nil) and (MC.ResolvedClassType.Kind = tyInterface) then
+    if MC.IsProcFieldCall then
+      Result := ProcFieldCall(MC.ObjectName, MC.ObjExpr, nil, MC.IsGlobal, MC.ProcFieldInfo,
+        MC.Name, MC.Args)
+    else if (MC.ResolvedClassType <> nil) and (MC.ResolvedClassType.Kind = tyInterface) then
       Result := LowerIntfCall(MC.ObjectName, MC.ObjExpr, MC.IsGlobal or MC.IsVarParam,
         MC.ResolvedClassType, MC.Name, MC.Args, MC.ResolvedType)
     else if MC.IsStaticCall then
