@@ -28,6 +28,13 @@ type
     function Text: string;
   end;
 
+  { Where a string literal's block is: the label of the pool entry that
+    holds AValue. }
+  TDataStrings = class
+  public
+    function LabelOf(const AValue: string): string; virtual; abstract;
+  end;
+
   TDataWriter = class
   private
     FBlocks: TObjectList;
@@ -65,7 +72,23 @@ type
     procedure Itabs(AClass: TRecordTypeDesc; AIntfs: TObjectList; const ASym, ABind: string;
       ADecl: TTypeDecl; ADecls: TObjectList; ADef: TClassTypeDef);
     procedure InterfaceSection(ADecls, AGen, AGenIntf: TObjectList; ASym: TSymbolTable);
+    function StrRef(const AValue: string): string;
+    function VarPrefix(const AOwner: string): string;
+    procedure Head(const ASection, AName: string; AAlign: Int; const ABind: string);
+    procedure ZeroVar(const AName: string; AType: TTypeDesc; const ABind: string);
+    procedure ThreadZeroVar(const AName: string; AType: TTypeDesc; const ABind: string);
+    procedure InitVar(const ASection, AName: string; AType: TTypeDesc; AInit: TConstDecl;
+      const ABind: string);
+    procedure BlockVars(ABlock: TBlock; AClash: TStringList);
+    procedure StaticVars(AFields: TObjectList; const ABind: string);
+    function ElemDirective(const AElemType: string): string;
+    procedure ConstArray(const ALabel: string; AConst: TConstDecl; AGlobal: Boolean);
+    procedure BodyConsts(ABody: TBlock);
+    procedure MemberConsts(AConsts: TObjectList; const AType: string);
+    procedure BlockConsts(ABlock: TBlock);
+    procedure GenericStatics(AInstances, ARecInstances: TObjectList);
   public
+    Strings: TDataStrings;   { not owned; needed once a value names a string }
     constructor Create(const AProgram: string; AProgSym: TSymbolTable);
     destructor Destroy; override;
     procedure AddUnit(AUnit: TUnit);
@@ -959,12 +982,555 @@ begin
   end;
 end;
 
+function TDataWriter.StrRef(const AValue: string): string;
+var
+  L: string;
+begin
+  if Strings = nil then
+    raise EDataError.Create('a string in the data and no pool to put it in');
+  L := Strings.LabelOf(AValue);
+  if L = '' then
+    raise EDataError.Create('a string in the data that the pool does not hold');
+  Result := L + ' + ' + IntToStr(STRING_HEADER);
+end;
+
+{ What goes before a variable's name in its label: its unit's name, unless
+  the unit is the program or one whose symbols carry no unit name. }
+function TDataWriter.VarPrefix(const AOwner: string): string;
+begin
+  Result := '';
+  if (AOwner = '') or ((FProgram <> '') and SameText(AOwner, FProgram)) then
+    Exit;
+  Result := MangleUnitPrefix(AOwner);
+end;
+
+procedure TDataWriter.Head(const ASection, AName: string; AAlign: Int; const ABind: string);
+begin
+  Open(ASection, AName, AAlign, ABind);
+end;
+
+function IsFatProcedural(AType: TTypeDesc): Boolean;
+begin
+  Result := (AType <> nil) and (AType.Kind = tyProcedural) and
+    (TProceduralTypeDesc(AType).IsMethodPtr or TProceduralTypeDesc(AType).IsReference);
+end;
+
+function IsJumbo(AType: TTypeDesc): Boolean;
+begin
+  Result := (AType <> nil) and (AType.Kind = tySet) and TSetTypeDesc(AType).IsJumbo();
+end;
+
+function ScalarSize(AType: TTypeDesc): Int;
+begin
+  if AType = nil then
+    Exit(8);
+  case AType.Kind of
+    tyByte, tyInt8, tyBoolean:
+      Result := 1;
+    tySmallInt, tyWord:
+      Result := 2;
+    tyInteger, tyUInt32, tyEnum, tySingle:
+      Result := 4;
+    tySet:
+      if TSetTypeDesc(AType).IsJumbo() then
+        Result := TSetTypeDesc(AType).RawSize()
+      else if TSetTypeDesc(AType).BitCount > 32 then
+        Result := 8
+      else
+        Result := 4;
+  else
+    Result := 8;
+  end;
+end;
+
+{ A variable that starts as zeros, outside any thread's storage. }
+procedure TDataWriter.ZeroVar(const AName: string; AType: TTypeDesc; const ABind: string);
+begin
+  if IsFatProcedural(AType) then
+  begin
+    Head('data', AName, 8, ABind);
+    Quad('0');
+    Quad('0');
+  end
+  else if (AType <> nil) and (AType.Kind = tyInterface) then
+  begin
+    { two words under two labels; the alignment and both bindings come
+      before the first }
+    if FByName.ContainsKey(AName + '_obj') then
+      Exit;
+    FCur := TDataBlock.Create(AName + '_obj', 'data');
+    FBlocks.Add(FCur);
+    FByName.Add(FCur.Name, FCur);
+    FCur.Lines.Add('.balign 8');
+    FCur.Lines.Add(ABind + ' ' + AName + '_obj');
+    FCur.Lines.Add(ABind + ' ' + AName + '_itab');
+    FCur.Lines.Add(AName + '_obj:');
+    Quad('0');
+    Head('data', AName + '_itab', 0, '');
+    Quad('0');
+  end
+  else if (AType <> nil) and (IsJumbo(AType) or (AType.Kind in [tyRecord, tyStaticArray])) then
+  begin
+    Head('data', AName, 8, ABind);
+    Emit('.skip ' + IntToStr(AType.RawSize()));
+  end
+  else if (AType <> nil) and (AType.Kind = tyDouble) then
+  begin
+    Head('data', AName, 8, ABind);
+    Emit('.double 0.0');
+  end
+  else if (AType <> nil) and (AType.Kind = tySingle) then
+  begin
+    Head('data', AName, 4, ABind);
+    Emit('.float 0.0');
+  end
+  else
+    case ScalarSize(AType) of
+      1:
+        begin
+          Head('data', AName, 1, ABind);
+          Emit('.byte 0');
+        end;
+      2:
+        begin
+          Head('data', AName, 2, ABind);
+          Emit('.word 0');
+        end;
+      8:
+        begin
+          Head('data', AName, 8, ABind);
+          Quad('0');
+        end;
+    else
+      Head('data', AName, 4, ABind);
+      Emit('.long 0');
+    end;
+end;
+
+{ The same in a thread's storage, where space is set aside and nothing is
+  written. }
+procedure TDataWriter.ThreadZeroVar(const AName: string; AType: TTypeDesc; const ABind: string);
+var
+  Sz: Int;
+begin
+  if (AType <> nil) and (AType.Kind = tyInterface) then
+  begin
+    if FByName.ContainsKey(AName + '_obj') then
+      Exit;
+    FCur := TDataBlock.Create(AName + '_obj', 'tbss');
+    FBlocks.Add(FCur);
+    FByName.Add(FCur.Name, FCur);
+    FCur.Lines.Add('.balign 8');
+    FCur.Lines.Add(ABind + ' ' + AName + '_obj');
+    FCur.Lines.Add(ABind + ' ' + AName + '_itab');
+    FCur.Lines.Add(AName + '_obj:');
+    Emit('.skip 8');
+    Head('tbss', AName + '_itab', 0, '');
+    Emit('.skip 8');
+    Exit;
+  end;
+  if IsFatProcedural(AType) then
+    Sz := 16
+  else if (AType <> nil) and (IsJumbo(AType) or (AType.Kind in [tyRecord, tyStaticArray])) then
+    Sz := AType.RawSize()
+  else if (AType <> nil) and (AType.Kind = tyDouble) then
+    Sz := 8
+  else
+  begin
+    Sz := ScalarSize(AType);
+    if Sz < 4 then
+      Sz := 4;
+  end;
+  if Sz >= 8 then
+    Head('tbss', AName, 8, ABind)
+  else
+    Head('tbss', AName, Sz, ABind);
+  Emit('.skip ' + IntToStr(Sz));
+end;
+
+{ A variable declared with a value. }
+procedure TDataWriter.InitVar(const ASection, AName: string; AType: TTypeDesc;
+  AInit: TConstDecl; const ABind: string);
+var
+  J, At, Off, Kind, Size: Int;
+  Value, Dir: string;
+  SAT: TStaticArrayTypeDesc;
+begin
+  if (AType.Kind = tyRecord) and (AInit.RecordImage <> nil) then
+  begin
+    Head(ASection, AName, 8, ABind);
+    At := 0;
+    for J := 0 to AInit.RecordImage.Count - 1 do
+    begin
+      DecodeRecordImageEntry(AInit.RecordImage.Strings[J], Off, Kind, Size, Value);
+      if Off > At then
+        Emit('.skip ' + IntToStr(Off - At));
+      if Kind = Ord('s') then
+        Quad(StrRef(Value))
+      else if Kind = Ord('b') then
+        Emit('.byte ' + Value)
+      else if Kind = Ord('h') then
+        Emit('.word ' + Value)
+      else if Kind = Ord('w') then
+        Emit('.long ' + Value)
+      else if Kind = Ord('f') then
+        Emit('.float ' + Value)
+      else if Kind = Ord('d') then
+        Emit('.double ' + Value)
+      else
+        Quad(Value);
+      At := Off + Size;
+    end;
+    if AType.RawSize() > At then
+      Emit('.skip ' + IntToStr(AType.RawSize() - At));
+    Exit;
+  end;
+  if (AType.Kind = tyStaticArray) and AInit.IsArrayConst then
+  begin
+    SAT := TStaticArrayTypeDesc(AType);
+    while SAT.ElementType.Kind = tyStaticArray do
+      SAT := TStaticArrayTypeDesc(SAT.ElementType);
+    Head(ASection, AName, 8, ABind);
+    if SAT.ElementType.Kind = tyString then
+    begin
+      for J := 0 to AInit.ArrayElements.Count - 1 do
+        Quad(StrRef(AInit.ArrayElements.Strings[J]));
+      Exit;
+    end;
+    case SAT.ElementType.Kind of
+      tyByte, tyInt8, tyBoolean:
+        Dir := '.byte ';
+      tySmallInt, tyWord:
+        Dir := '.word ';
+      tyInt64, tyUInt64, tyPointer, tyPChar:
+        Dir := '.quad ';
+      tyDouble:
+        Dir := '.double ';
+      tySingle:
+        Dir := '.float ';
+    else
+      Dir := '.long ';
+    end;
+    for J := 0 to AInit.ArrayElements.Count - 1 do
+      Emit(Dir + AInit.ArrayElements.Strings[J]);
+    Exit;
+  end;
+  if AInit.IsSet and (AType.Kind = tySet) then
+  begin
+    Head(ASection, AName, 8, ABind);
+    if TSetTypeDesc(AType).IsJumbo() then
+    begin
+      for J := 0 to AInit.ConstSetBytes.Count - 1 do
+        Emit('.byte ' + AInit.ConstSetBytes.Strings[J]);
+      if AType.RawSize() > AInit.ConstSetBytes.Count then
+        Emit('.skip ' + IntToStr(AType.RawSize() - AInit.ConstSetBytes.Count));
+    end
+    else if AType.RawSize() > 4 then
+      Quad(IntToStr(AInit.IntVal))
+    else
+      Emit('.long ' + IntToStr(AInit.IntVal));
+    Exit;
+  end;
+  if AType.IsString() then
+  begin
+    Head(ASection, AName, 8, ABind);
+    Quad(StrRef(AInit.StrVal));
+    Exit;
+  end;
+  case AType.Kind of
+    tyDouble:
+      begin
+        Head(ASection, AName, 8, ABind);
+        Emit('.double ' + AInit.StrVal);
+      end;
+    tySingle:
+      begin
+        Head(ASection, AName, 4, ABind);
+        Emit('.float ' + AInit.StrVal);
+      end;
+    tyByte, tyInt8, tyBoolean:
+      begin
+        Head(ASection, AName, 1, ABind);
+        Emit('.byte ' + IntToStr(AInit.IntVal));
+      end;
+    tySmallInt, tyWord:
+      begin
+        Head(ASection, AName, 2, ABind);
+        Emit('.word ' + IntToStr(AInit.IntVal));
+      end;
+    tyInt64, tyUInt64, tyPointer, tyPChar:
+      begin
+        Head(ASection, AName, 8, ABind);
+        Quad(IntToStr(AInit.IntVal));
+      end;
+  else
+    { a 32-bit one is global whatever its unit }
+    Head(ASection, AName, 4, '.globl');
+    Emit('.long ' + IntToStr(AInit.IntVal));
+  end;
+end;
+
+{ The variables one block declares.  AClash, for the program, names those
+  that share a name with a routine and take a label of their own. }
+procedure TDataWriter.BlockVars(ABlock: TBlock; AClash: TStringList);
+var
+  I, J: Int;
+  VD: TVarDecl;
+  T: TTypeDesc;
+  Name, B: string;
+begin
+  B := Bind(IsUnmangledUnit(FUnit));
+  for I := 0 to ABlock.Decls.Count - 1 do
+  begin
+    VD := TVarDecl(ABlock.Decls.Items[I]);
+    T := VD.ResolvedType;
+    if T = nil then
+      Continue;
+    if not (T.Kind in [tyInteger, tyUInt32, tyInt64, tyUInt64, tyInt8, tySmallInt, tyWord,
+                       tyByte, tyBoolean, tyEnum, tyDouble, tySingle, tyRecord, tyStaticArray,
+                       tyClass, tyProcedural, tyPointer, tyString, tyPChar, tyDynArray,
+                       tyInterface, tyMetaClass, tySet]) then
+      Continue;
+    for J := 0 to VD.Names.Count - 1 do
+    begin
+      Name := VD.Names.Strings[J];
+      if (AClash <> nil) and (AClash.IndexOf(Name) >= 0) then
+        Name := '__pv_' + Name
+      else
+        Name := VarPrefix(FUnit) + Name;
+      if VD.IsThreadVar then
+      begin
+        if VD.InitConst <> nil then
+          InitVar('tdata', Name, T, VD.InitConst, B)
+        else
+          ThreadZeroVar(Name, T, B);
+        { what a thread's end runs for one that holds references: next,
+          the routine, whether it is already on the thread's list }
+        if ArcScopeExitReleaseKind(T) <> arkNone then
+        begin
+          Head('data', '_tvn_' + Name, 8, B);
+          Quad('0');
+          Quad('_tvf_' + Name);
+          Quad('0');
+        end;
+      end
+      else if VD.InitConst <> nil then
+        InitVar('data', Name, T, VD.InitConst, B)
+      else
+        ZeroVar(Name, T, B);
+    end;
+  end;
+end;
+
+{ The variables a class or record declares for itself rather than for each
+  instance. }
+procedure TDataWriter.StaticVars(AFields: TObjectList; const ABind: string);
+var
+  I: Int;
+  F: TFieldDecl;
+begin
+  if AFields = nil then
+    Exit;
+  for I := 0 to AFields.Count - 1 do
+  begin
+    F := TFieldDecl(AFields.Items[I]);
+    if F.IsClassVar and (F.ClassVarEmitName <> '') and (F.ResolvedType <> nil) then
+      ZeroVar(F.ClassVarEmitName, F.ResolvedType, ABind);
+  end;
+end;
+
+procedure TDataWriter.GenericStatics(AInstances, ARecInstances: TObjectList);
+var
+  I: Int;
+begin
+  if AInstances <> nil then
+    for I := 0 to AInstances.Count - 1 do
+      if TGenericInstance(AInstances.Items[I]).ClassDef <> nil then
+        StaticVars(TGenericInstance(AInstances.Items[I]).ClassDef.Fields, '.weak');
+  if ARecInstances <> nil then
+    for I := 0 to ARecInstances.Count - 1 do
+      if TGenericRecordInstance(ARecInstances.Items[I]).RecordDef <> nil then
+        StaticVars(TGenericRecordInstance(ARecInstances.Items[I]).RecordDef.Fields, '.weak');
+end;
+
+{ The directive for one element of a constant array, from the name of the
+  element's type. }
+function TDataWriter.ElemDirective(const AElemType: string): string;
+var
+  T: TTypeDesc;
+  Size: Int;
+  IsReal: Boolean;
+begin
+  IsReal := False;
+  T := nil;
+  if FProgSym <> nil then
+    T := FProgSym.FindType(AElemType);
+  if T = nil then
+    raise EDataError.Create('a constant array of ' + AElemType + ', a type not found');
+  if T.Kind = tyDouble then
+  begin
+    IsReal := True;
+    Size := 8;
+  end
+  else if T.Kind = tySingle then
+  begin
+    IsReal := True;
+    Size := 4;
+  end
+  else
+  begin
+    Size := T.RawSize();
+    if not ((Size = 1) or (Size = 2) or (Size = 4) or (Size = 8)) then
+      Size := 4;
+  end;
+  case Size of
+    1:
+      Result := '.byte';
+    2:
+      Result := '.word';
+    8:
+      if IsReal then
+        Result := '.double'
+      else
+        Result := '.quad';
+  else
+    if IsReal then
+      Result := '.float'
+    else
+      Result := '.long';
+  end;
+end;
+
+{ One constant that needs storage: the bytes of a large set, or the
+  elements of an array. }
+procedure TDataWriter.ConstArray(const ALabel: string; AConst: TConstDecl; AGlobal: Boolean);
+var
+  J: Int;
+  B, Dir: string;
+begin
+  B := '';
+  if AGlobal then
+    B := '.globl';
+  if not Open('data', ALabel, 8, B) then
+    Exit;
+  if (AConst.ConstSetBytes <> nil) and (AConst.ConstSetBytes.Count > 0) then
+  begin
+    for J := 0 to AConst.ConstSetBytes.Count - 1 do
+      Emit('.byte ' + AConst.ConstSetBytes.Strings[J]);
+    Exit;
+  end;
+  if SameText(AConst.ArrayElemType, 'string') then
+  begin
+    for J := 0 to AConst.ArrayElements.Count - 1 do
+      Quad(StrRef(AConst.ArrayElements.Strings[J]));
+    Exit;
+  end;
+  Dir := ElemDirective(AConst.ArrayElemType);
+  for J := 0 to AConst.ArrayElements.Count - 1 do
+    Emit(Dir + ' ' + AConst.ArrayElements.Strings[J]);
+end;
+
+function NeedsStorage(AConst: TConstDecl): Boolean;
+begin
+  Result := ((AConst.ConstSetBytes <> nil) and (AConst.ConstSetBytes.Count > 0)) or
+    (AConst.IsArrayConst and (AConst.ArrayElements <> nil) and (AConst.ArrayElements.Count > 0));
+end;
+
+function ConstLabel(AConst: TConstDecl): string;
+begin
+  if (AConst.ConstSetBytes <> nil) and (AConst.ConstSetBytes.Count > 0) then
+  begin
+    if AConst.ResolvedSetEmitName <> '' then
+      Exit(CodegenMangle(AConst.ResolvedSetEmitName));
+  end
+  else if AConst.ResolvedEmitName <> '' then
+    Exit(CodegenMangle(AConst.ResolvedEmitName));
+  Result := AConst.Name;
+end;
+
+{ The constants of a routine's body and of the routines nested in it. }
+procedure TDataWriter.BodyConsts(ABody: TBlock);
+var
+  N: Int;
+  CD: TConstDecl;
+begin
+  if ABody = nil then
+    Exit;
+  for N := 0 to ABody.ConstDecls.Count - 1 do
+  begin
+    CD := TConstDecl(ABody.ConstDecls.Items[N]);
+    if NeedsStorage(CD) then
+      ConstArray(ConstLabel(CD), CD, False);
+  end;
+  for N := 0 to ABody.ProcDecls.Count - 1 do
+    BodyConsts(TMethodDecl(ABody.ProcDecls.Items[N]).Body);
+end;
+
+procedure TDataWriter.MemberConsts(AConsts: TObjectList; const AType: string);
+var
+  J: Int;
+  CD: TConstDecl;
+begin
+  if AConsts = nil then
+    Exit;
+  for J := 0 to AConsts.Count - 1 do
+  begin
+    CD := TConstDecl(AConsts.Items[J]);
+    if CD.IsArrayConst and (CD.ArrayElements <> nil) and (CD.ArrayElements.Count > 0) then
+      ConstArray(AType + '_' + CD.Name, CD, True);
+  end;
+end;
+
+{ The constants of one block that need storage, and the variables its
+  classes and records declare for themselves. }
+procedure TDataWriter.BlockConsts(ABlock: TBlock);
+var
+  I, J: Int;
+  CD: TConstDecl;
+  TD: TTypeDecl;
+begin
+  if ABlock = nil then
+    Exit;
+  for I := 0 to ABlock.ConstDecls.Count - 1 do
+  begin
+    CD := TConstDecl(ABlock.ConstDecls.Items[I]);
+    if NeedsStorage(CD) then
+      ConstArray(ConstLabel(CD), CD, CD.IsExportedConst);
+  end;
+  for I := 0 to ABlock.ProcDecls.Count - 1 do
+    BodyConsts(TMethodDecl(ABlock.ProcDecls.Items[I]).Body);
+  for I := 0 to ABlock.TypeDecls.Count - 1 do
+  begin
+    TD := TTypeDecl(ABlock.TypeDecls.Items[I]);
+    if TD.Def is TClassTypeDef then
+      StaticVars(TClassTypeDef(TD.Def).Fields, '.globl')
+    else if TD.Def is TRecordTypeDef then
+      StaticVars(TRecordTypeDef(TD.Def).Fields, '.globl');
+  end;
+  for I := 0 to ABlock.TypeDecls.Count - 1 do
+  begin
+    TD := TTypeDecl(ABlock.TypeDecls.Items[I]);
+    if TD.Def is TRecordTypeDef then
+      MemberConsts(TRecordTypeDef(TD.Def).ConstDecls, TD.Name);
+    if not (TD.Def is TClassTypeDef) then
+      Continue;
+    MemberConsts(TClassTypeDef(TD.Def).ConstDecls, TD.Name);
+    for J := 0 to TClassTypeDef(TD.Def).Methods.Count - 1 do
+      BodyConsts(TMethodDecl(TClassTypeDef(TD.Def).Methods.Items[J]).Body);
+  end;
+end;
+
 procedure TDataWriter.AddUnit(AUnit: TUnit);
 var
   Own, None: TObjectList;
   Sym: TSymbolTable;
 begin
   FUnit := AUnit.Name;
+  BlockVars(AUnit.IntfBlock, nil);
+  BlockVars(AUnit.ImplBlock, nil);
+  BlockConsts(AUnit.IntfBlock);
+  BlockConsts(AUnit.ImplBlock);
+  GenericStatics(AUnit.GenericInstances, AUnit.GenericRecordInstances);
   Sym := AUnit.SymbolTable;
   if Sym = nil then
     Sym := FProgSym;
@@ -984,8 +1550,35 @@ end;
 procedure TDataWriter.AddProgram(AProg: TProgram);
 var
   Own: TObjectList;
+  Clash: TStringList;
+  I, J, K: Int;
+  VD: TVarDecl;
+  D: TMethodDecl;
 begin
   FUnit := AProg.Name;
+  { a variable named like one of the program's routines }
+  Clash := TStringList.Create();
+  try
+    for I := 0 to AProg.Block.Decls.Count - 1 do
+    begin
+      VD := TVarDecl(AProg.Block.Decls.Items[I]);
+      for J := 0 to VD.Names.Count - 1 do
+        for K := 0 to AProg.Block.ProcDecls.Count - 1 do
+        begin
+          D := TMethodDecl(AProg.Block.ProcDecls.Items[K]);
+          if (D.OwnerTypeName = '') and SameText(D.Name, VD.Names.Strings[J]) then
+          begin
+            Clash.Add(VD.Names.Strings[J]);
+            Break;
+          end;
+        end;
+    end;
+    BlockVars(AProg.Block, Clash);
+  finally
+    Clash.Free();
+  end;
+  BlockConsts(AProg.Block);
+  GenericStatics(AProg.GenericInstances, AProg.GenericRecordInstances);
   Own := OwnInstances(AProg.GenericInstances);
   try
     ClassSection(AProg.Block.TypeDecls, Own, AProg.SymbolTable);
