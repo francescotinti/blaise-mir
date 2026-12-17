@@ -36,6 +36,7 @@ type
     function CharAt(AStr, AIdx: TMirOperand): TMirOperand;
     function OpenArrayVar(AExpr: TASTExpr): TLocal; override;
     function IsGlobalPlace(AExpr: TASTExpr): Boolean; override;
+    function IsThreadPlace(AExpr: TASTExpr): Boolean; override;
     function FieldPlace(AExpr: TASTExpr; const AWhat: string; out AField: TFieldInfo; AIndexed: Boolean = False): TMirOperand; override;
   end;
 
@@ -748,6 +749,30 @@ begin
     Result := FieldPlace(Inner, 'address', Field);
     FOwned := False;
     Exit;
+  end;
+  if (Inner is TIdentExpr) and TIdentExpr(Inner).IsGlobal and TIdentExpr(Inner).IsThreadVar and
+     (not TIdentExpr(Inner).IsMetaclassRef) and (TIdentExpr(Inner).QualifierUnit = '') and
+     (Inner.ResolvedType <> nil) and (KindOf(Inner.ResolvedType) <> vkNone) and
+     (not IsManaged(Inner.ResolvedType)) and (Inner.ResolvedType.Kind <> tyRecord) then
+  begin
+    { a thread variable of a plain value: its place in the running thread }
+    FOwned := False;
+    Exit(ThreadAddr(TIdentExpr(Inner).Name));
+  end;
+  if (Inner is TIdentExpr) and (Inner.ResolvedType <> nil) and
+     (Inner.ResolvedType.Kind = tyString) then
+  begin
+    { a string variable of this routine: where its one word is kept.  What
+      is stored through the address is the caller's affair, as upstream
+      leaves it. }
+    Id := TIdentExpr(Inner);
+    V := FindVar(Id.Name);
+    if (V = nil) or Id.IsGlobal or Id.IsImplicitSelf or Id.IsImplicitSelfMethod or
+       Id.IsConstant or (Id.QualifierUnit <> '') or V.IsConst or V.ByRef or V.IsOpen or
+       (V.Slot = '') then
+      Unsupported('address of a string that is not a variable this routine keeps in its frame');
+    FOwned := False;
+    Exit(B.R(B.SlotAddr(V.Slot), mtPtr));
   end;
   if (Inner.ResolvedType = nil) or (KindOf(Inner.ResolvedType) = vkNone) or
      IsManaged(Inner.ResolvedType) or (Inner.ResolvedType.Kind = tyRecord) then
@@ -1733,6 +1758,15 @@ begin
   end;
   Result := B.R(B.Binary(moAdd, mtPtr, Dup(P), B.R(B.Convert(moBitcast, mtPtr,
     B.R(B.Binary(moMul, mtI64, Dup(Rel), B.Imm(Size, mtI64)), mtI64)), mtPtr)), mtPtr);
+end;
+
+{ a thread variable of this module, named plainly }
+function TLowerExpr.IsThreadPlace(AExpr: TASTExpr): Boolean;
+begin
+  Result := (AExpr is TIdentExpr) and TIdentExpr(AExpr).IsGlobal and
+    TIdentExpr(AExpr).IsThreadVar and (not TIdentExpr(AExpr).IsConstant) and
+    (not TIdentExpr(AExpr).IsMetaclassRef) and (TIdentExpr(AExpr).QualifierUnit = '') and
+    (AExpr.ResolvedType <> nil);
 end;
 
 function TLowerExpr.IsGlobalPlace(AExpr: TASTExpr): Boolean;

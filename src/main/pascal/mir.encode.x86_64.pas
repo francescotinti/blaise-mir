@@ -94,6 +94,14 @@ const
   mkBswap = 22;
   mkCrc = 23;
   mkSseImm = 24;
+  mkVex = 25;
+
+  { the shapes of the VEX-encoded instructions (the third number of Mn) }
+  vxPlain = 0;       { two or three operands }
+  vxPermute = 20;    { an immediate and two registers, the destination in the reg field }
+  vxExtract = 21;    { an immediate and two registers, the source in the reg field }
+  vxToGeneral = 22;  { vmovd, from a vector register to a general one }
+  vxNone = 23;       { no operand }
 
 const
   RegQ: array[0..15] of string = ('rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi',
@@ -140,6 +148,8 @@ type
       AAddend: Int64; ATail: Int);
     procedure Rex(AW: Boolean; AReg: Int; const ARM: TOp; AForce: Boolean);
     procedure RM(AReg: Int; const AOp: TOp);
+    function IsVec(const AOp: TOp): Boolean;
+    procedure Vex(APrefix, AMap: Int; AL: Boolean; AReg, AVvvv: Int; const ARM: TOp);
     procedure MemBits(AReg, ABase, AIndex, AScale: Int; ADisp: Int64; AWide: Boolean);
     procedure Mem(AReg: Int; const AOp: TOp);
     function IsMem(const AOp: TOp): Boolean;
@@ -329,6 +339,8 @@ begin
   end;
   for I := 0 to 15 do
     Reg('xmm' + IntToStr(I), I, 128);
+  for I := 0 to 15 do
+    Reg('ymm' + IntToStr(I), I, 256);
 
   { a mnemonic written without its size takes it from a register operand (1),
     or is always 64 bits wide (2) }
@@ -537,6 +549,25 @@ begin
   Mn('pshufd', mkSseImm, $66, $70, 0);
 
   { CRC-32C: the width of the source }
+  Mn('endbr64', mkFixed, 4, $FA1E0FF3, 0);
+  { VEX: the prefix, the map and the opcode, the shape (1 to 8 is a shift
+    by an immediate, the number less one in the reg field) }
+  Mn('vzeroupper', mkVex, 0, $177, vxNone);
+  Mn('vpxor', mkVex, $66, $1EF, vxPlain);
+  Mn('vpaddb', mkVex, $66, $1FC, vxPlain);
+  Mn('vpaddw', mkVex, $66, $1FD, vxPlain);
+  Mn('vpaddq', mkVex, $66, $1D4, vxPlain);
+  Mn('vpcmpeqb', mkVex, $66, $174, vxPlain);
+  Mn('vpcmpgtb', mkVex, $66, $164, vxPlain);
+  Mn('vpsadbw', mkVex, $66, $1F6, vxPlain);
+  Mn('vpabsb', mkVex, $66, $21C, vxPlain);
+  Mn('vmovdqa', mkVex, $66, $16F, vxPlain);
+  Mn('vmovdqu', mkVex, $F3, $16F, vxPlain);
+  Mn('vpsllw', mkVex, $66, $171, 7);
+  Mn('vpsrlw', mkVex, $66, $171, 3);
+  Mn('vpshufd', mkVex, $66, $170, vxPermute);
+  Mn('vextracti128', mkVex, $66, $339, vxExtract);
+  Mn('vmovd', mkVex, $66, $17E, vxToGeneral);
   Mn('crc32b', mkCrc, 8, 0, 0);
   Mn('crc32w', mkCrc, 16, 0, 0);
   Mn('crc32l', mkCrc, 32, 0, 0);
@@ -835,6 +866,58 @@ begin
   end;
   if (V <> 0) or AForce then
     FBuf.Push($40 or V);
+end;
+
+function TAsm.IsVec(const AOp: TOp): Boolean;
+begin
+  Result := (AOp.Kind = pkReg) and ((AOp.Width = 128) or (AOp.Width = 256));
+end;
+
+{ The VEX prefix: two bytes when the map is the first one and neither the
+  index nor the r/m register is above 7, three otherwise.  AVvvv is the
+  register that is read and not written (0 when the form has none). }
+procedure TAsm.Vex(APrefix, AMap: Int; AL: Boolean; AReg, AVvvv: Int; const ARM: TOp);
+var
+  R, X, Bx, PP, V: Int;
+begin
+  R := 0;
+  X := 0;
+  Bx := 0;
+  if AReg >= 8 then
+    R := 1;
+  if ARM.Kind = pkReg then
+  begin
+    if ARM.Reg >= 8 then
+      Bx := 1;
+  end
+  else
+  begin
+    if ARM.Index >= 8 then
+      X := 1;
+    if ARM.Base >= 8 then
+      Bx := 1;
+  end;
+  case APrefix of
+    $66: PP := 1;
+    $F3: PP := 2;
+    $F2: PP := 3;
+  else
+    PP := 0;
+  end;
+  V := ((15 - (AVvvv and 15)) shl 3) or PP;
+  if AL then
+    V := V or 4;
+  if (AMap = 1) and (X = 0) and (Bx = 0) then
+  begin
+    FBuf.Push($C5);
+    FBuf.Push(((1 - R) shl 7) or V);
+  end
+  else
+  begin
+    FBuf.Push($C4);
+    FBuf.Push(((1 - R) shl 7) or ((1 - X) shl 6) or ((1 - Bx) shl 5) or (AMap and $1F));
+    FBuf.Push(V);
+  end;
 end;
 
 procedure TAsm.RM(AReg: Int; const AOp: TOp);
@@ -1440,6 +1523,82 @@ begin
       end
       else
         Fault(Name + ': operands');
+
+    mkVex:
+      begin
+        { the 256-bit form when the last vector register written is a ymm }
+        W := False;
+        if (C.Kind = pkReg) and (C.Width = 256) then
+          W := True
+        else if (C.Kind = pkReg) and (C.Width = 128) then
+          W := False
+        else if (B.Kind = pkReg) and (B.Width = 256) then
+          W := True
+        else if (A.Kind = pkReg) and (A.Width = 256) then
+          W := True;
+        if PC = vxNone then
+        begin
+          if ACount <> 0 then
+            Fault(Name + ' takes no operand');
+          FBuf.Push($C5);
+          FBuf.Push($F8);
+          FBuf.Push(PB and $FF);
+        end
+        else if PC = vxToGeneral then
+        begin
+          if (ACount <> 2) or (A.Kind <> pkReg) or (A.Width <> 128) or (B.Kind <> pkReg) or
+             (B.Width <> 32) then
+            Fault(Name + ': from an xmm register to a 32-bit one');
+          Vex(PA, PB shr 8, False, A.Reg, 0, B);
+          FBuf.Push(PB and $FF);
+          RM(A.Reg, B);
+        end
+        else if (PC >= 1) and (PC <= 8) then
+        begin
+          if (ACount <> 3) or (A.Kind <> pkImm) or not IsVec(B) or not IsVec(C) then
+            Fault(Name + ': an immediate and two vector registers');
+          Vex(PA, PB shr 8, W, PC - 1, C.Reg, B);
+          FBuf.Push(PB and $FF);
+          RM(PC - 1, B);
+          FBuf.Push(A.Imm);
+        end
+        else if PC = vxPermute then
+        begin
+          if (ACount <> 3) or (A.Kind <> pkImm) or not IsVec(B) or not IsVec(C) then
+            Fault(Name + ': an immediate and two vector registers');
+          Vex(PA, PB shr 8, W, C.Reg, 0, B);
+          FBuf.Push(PB and $FF);
+          RM(C.Reg, B);
+          FBuf.Push(A.Imm);
+        end
+        else if PC = vxExtract then
+        begin
+          if (ACount <> 3) or (A.Kind <> pkImm) or not IsVec(B) or not IsVec(C) then
+            Fault(Name + ': an immediate and two vector registers');
+          Vex(PA, PB shr 8, True, B.Reg, 0, C);
+          FBuf.Push(PB and $FF);
+          RM(B.Reg, C);
+          FBuf.Push(A.Imm);
+        end
+        else if ACount = 2 then
+        begin
+          if not IsVec(B) or not (IsVec(A) or IsMem(A)) then
+            Fault(Name + ': a vector register or memory, then a vector register');
+          Vex(PA, PB shr 8, W, B.Reg, 0, A);
+          FBuf.Push(PB and $FF);
+          RM(B.Reg, A);
+        end
+        else if ACount = 3 then
+        begin
+          if not IsVec(B) or not IsVec(C) or not (IsVec(A) or IsMem(A)) then
+            Fault(Name + ': a vector register or memory, then two vector registers');
+          Vex(PA, PB shr 8, W, C.Reg, B.Reg, A);
+          FBuf.Push(PB and $FF);
+          RM(C.Reg, A);
+        end
+        else
+          Fault(Name + ': operands');
+      end;
 
     mkCrc:
       begin

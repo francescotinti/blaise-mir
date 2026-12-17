@@ -2747,9 +2747,10 @@ begin
             (TAddrOfExpr(ACall.Args.Items[0]).ResolvedFreeRoutine <> nil))) then
   begin
     Result := LowerExpr(TASTExpr(ACall.Args.Items[0]));
-    { an object a call returned is never given back by upstream when it is
-      taken as an address, and the same is done here }
-    if FOwned and not ((ArgType <> nil) and (ArgType.Kind = tyClass)) then
+    { an object or a string a call returned (or a string just built) is
+      never given back by upstream when it is taken as an address, and the
+      same is done here }
+    if FOwned and not ((ArgType <> nil) and (ArgType.Kind in [tyClass, tyString])) then
       Unsupported('cast of a call''s result to Pointer');
     FCallOwned := False;
     FOwned := False;

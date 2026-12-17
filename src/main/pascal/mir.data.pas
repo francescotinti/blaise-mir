@@ -91,6 +91,8 @@ type
     Strings: TDataStrings;   { not owned; needed once a value names a string }
     constructor Create(const AProgram: string; AProgSym: TSymbolTable);
     destructor Destroy; override;
+    { TObject's and TCustomAttribute's tables are another module's to write }
+    procedure SkipSystem();
     procedure AddUnit(AUnit: TUnit);
     procedure AddProgram(AProg: TProgram);
     function Count: Int;
@@ -1539,6 +1541,11 @@ begin
     for J := 0 to TClassTypeDef(TD.Def).Methods.Count - 1 do
       BodyConsts(TMethodDecl(TClassTypeDef(TD.Def).Methods.Items[J]).Body);
   end;
+end;
+
+procedure TDataWriter.SkipSystem();
+begin
+  FSysDone := True;
 end;
 
 procedure TDataWriter.AddUnit(AUnit: TUnit);

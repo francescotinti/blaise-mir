@@ -54,6 +54,23 @@ for f in cc.own cc.up sr.own; do
   fi
 done
 
+# the runtime's units, each written here on its own (--mir-unit): they bring
+# the hand-written assembly, the entry point and the AVX routines
+RN=0
+for f in "$SRC"/runtime.*.pas "$SRC"/rtl.platform*.pas; do
+  u=$(basename "$f" .pas)
+  case $u in
+    *freebsd*|*macos*|*darwin*|*windows*|*arm64*|*kqueue*) continue ;;
+  esac
+  RN=$((RN + 1))
+  if ! "$MIR" --mir-unit --source "$f" --unit-path "$SRC" --output "$u.o" --mir-check-asm > "$u.rlog" 2>&1 ||
+     ! grep -q "$SAME" "$u.rlog"; then
+    echo "FAIL encode: the runtime's $u: $(grep 'assembler:\|blaise-mir:' "$u.rlog" | head -1 | cut -c1-200)"
+    FAIL=1
+  fi
+done
+[ $FAIL = 0 ] && echo "ok  encode: $RN units of the runtime, each written here on its own, the object is upstream's assembler's"
+
 # refused, with the line named
 refuse() {
   printf '%s\n' "$2" > bad.s
@@ -74,7 +91,8 @@ refuse "ret takes no operand" "ret ret"
 refuse "cannot read the end of" "pushq %rax %rbx"
 refuse "a difference needs two labels" ".long a - b"
 refuse "unknown section" ".section .weird"
-[ $FAIL = 0 ] && echo "ok  encode: 9 texts the assembler does not know are refused"
+refuse "vpxor: a vector register or memory, then two vector registers" "vpxor %rax, %ymm1, %ymm2"
+[ $FAIL = 0 ] && echo "ok  encode: 10 texts the assembler does not know are refused"
 
 # a text of forms the modules above do not all use
 cat > forms.s <<'EOF'
@@ -153,6 +171,22 @@ f:
 	xor %eax, %eax
 	lea 8(%rsp), %rdi
 	call g
+	endbr64
+	vzeroupper
+	vpxor %ymm3, %ymm3, %ymm3
+	vpaddb %ymm2, %ymm3, %ymm3
+	vpaddq %xmm9, %xmm1, %xmm12
+	vpcmpgtb %ymm1, %ymm0, %ymm2
+	vpabsb %ymm2, %ymm10
+	vmovdqa c(%rip), %ymm1
+	vmovdqu (%rdi,%rdx), %ymm0
+	vmovdqu (%r8,%r9), %ymm8
+	vpsllw $7, %ymm2, %ymm1
+	vpsrlw $1, %ymm2, %ymm2
+	vpshufd $78, %xmm3, %xmm4
+	vextracti128 $1, %ymm3, %xmm4
+	vmovd %xmm3, %eax
+	vpsadbw %ymm4, %ymm3, %ymm3
 	syscall
 	ret
 .section .rodata
@@ -179,7 +213,7 @@ tv:
 .section .note.GNU-stack,"",@progbits
 EOF
 if "$MIR" --mir-assemble forms.s > forms.log 2>&1 && grep -q "$SAME" forms.log; then
-  echo "ok  encode: a text of 70 instruction forms and every data directive: $(sed 's/.*writes, //' forms.log)"
+  echo "ok  encode: a text of 86 instruction forms and every data directive: $(sed 's/.*writes, //' forms.log)"
 else
   echo "FAIL encode: forms: $(head -1 forms.log | cut -c1-200)"
   FAIL=1
