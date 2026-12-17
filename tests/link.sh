@@ -8,8 +8,9 @@
 # by hand.  The runtime's objects are checked against upstream's by what
 # they define and need.  The programs run and print what upstream's builds
 # print; the compiler linked here rebuilds upstream's compiler identically.
-# A program that cannot stand on its own (it binds a C library) is left to
-# upstream's linker, and says so.
+# A program that cannot stand on its own (it binds a C library), or is asked
+# not to (--dynamic), is linked here too, for the loader to finish, and is
+# again the image upstream's linker writes.
 set -u
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
@@ -29,8 +30,10 @@ SAME="the program is the one upstream's linker writes"
 ls "$PRG"/*.pas | xargs -P "$(nproc)" -I{} sh -c '
   p=$(basename {} .pas)
   "$0" --source {} --unit-path "$1" --unit-path "$2" --output $p.x --mir-own --mir-check-link > $p.log 2>&1
+  "$0" --source {} --unit-path "$1" --unit-path "$2" --output $p.d --mir-own --mir-check-link --dynamic > $p.dlog 2>&1
   "$3" --source {} --unit-path "$1" --unit-path "$2" --no-incremental --output $p.up > /dev/null 2>&1
   ./$p.x > $p.out 2>&1 < /dev/null; echo "exit $?" >> $p.out
+  ./$p.d > $p.dout 2>&1 < /dev/null; echo "exit $?" >> $p.dout
   ./$p.up > $p.upout 2>&1 < /dev/null; echo "exit $?" >> $p.upout
   ' "$MIR" "$STD" "$PRG" "$BLAISE_MIR_UPSTREAM"
 N=0
@@ -43,27 +46,90 @@ for f in "$PRG"/*.pas; do
   elif ! cmp -s "$p.out" "$p.upout"; then
     echo "FAIL link: $p: the program linked here does not print what upstream's does"
     FAIL=1
+  elif ! grep -q "$SAME" "$p.dlog"; then
+    echo "FAIL link: $p, for the loader: $(grep 'linker:\|link:\|blaise-mir:' "$p.dlog" | head -1 | cut -c1-200)"
+    FAIL=1
+  elif ! cmp -s "$p.dout" "$p.upout"; then
+    echo "FAIL link: $p: the program linked here for the loader does not print what upstream's does"
+    FAIL=1
   fi
 done
-[ $FAIL = 0 ] && echo "ok  link: $N programs linked here with the runtime compiled here: the linker writes what upstream's writes from the same objects, and they run as upstream's builds do"
+[ $FAIL = 0 ] && echo "ok  link: $N programs linked here with the runtime compiled here, standing on their own and again for the loader to finish: the linker writes what upstream's writes from the same objects, and they run as upstream's builds do"
+
+# programs that bind the C library: one by a bare name, which only the
+# loader can resolve, one by naming libraries
+cat > cbare.pas <<'EOF'
+program cbare;
+function labs(x: Int): Int; external name 'labs';
+threadvar tv: Int;
+begin
+  tv := 5;
+  WriteLn('bare ', labs(-7), ' ', tv);
+end.
+EOF
+cat > clibs.pas <<'EOF'
+program clibs;
+function abs(x: Int32): Int32; external 'c' name 'abs';
+function cos(x: Float64): Float64; external 'm' name 'cos';
+var s: string;
+begin
+  s := 'libs';
+  WriteLn(s, ' ', abs(-7), ' ', cos(0.0):0:2);
+end.
+EOF
+CB=0
+for p in cbare clibs; do
+  "$MIR" --source $p.pas --output $p.x --mir-own --mir-check-link > $p.log 2>&1
+  "$BLAISE_MIR_UPSTREAM" --source $p.pas --no-incremental --output $p.up > $p.uplog 2>&1
+  ./$p.x > $p.out 2>&1; echo "exit $?" >> $p.out
+  ./$p.up > $p.upout 2>&1; echo "exit $?" >> $p.upout
+  grep '^note:' $p.log > $p.note
+  grep '^note:' $p.uplog > $p.upnote
+  if ! grep -q "$SAME" $p.log; then
+    echo "FAIL link: $p: $(grep 'linker:\|link:\|blaise-mir:' $p.log | head -1 | cut -c1-200)"
+    CB=1
+  elif ! cmp -s $p.out $p.upout || ! grep -q "^exit 0" $p.out; then
+    echo "FAIL link: $p does not run as upstream's build does: $(head -1 $p.out | cut -c1-120)"
+    CB=1
+  elif ! cmp -s $p.note $p.upnote || [ ! -s $p.note ]; then
+    echo "FAIL link: $p: the note is not upstream's: $(head -1 $p.note)"
+    CB=1
+  elif [ "$(readelf -d $p.x | grep NEEDED)" != "$(readelf -d $p.up | grep NEEDED)" ]; then
+    echo "FAIL link: $p does not ask the loader for the libraries upstream's build asks for"
+    CB=1
+  fi
+done
+"$MIR" --source clibs.pas --output clibs.s --mir-own --static > static.log 2>&1
+if [ -e clibs.s ] || ! grep -q "^blaise-mir: --static: the program binds external C libraries" static.log; then
+  echo "FAIL link: --static on a program that binds a library: $(head -1 static.log | cut -c1-160)"
+  CB=1
+fi
+if [ $CB = 0 ]; then
+  echo "ok  link: programs that bind the C library, by a bare name and by naming libraries, are linked here for the loader as upstream links them, with upstream's note; --static on one is refused"
+else
+  FAIL=1
+fi
 
 # the runtime's objects against upstream's: the same global definitions,
 # bound the same way, and no need upstream's object does not have
-OWN=$(ls -td "$ROOT"/target/rtl/mir/*/ 2>/dev/null | head -1)
-THEIRS=$(ls -td "$UP"/target/rtl/linux-x86_64-*/ 2>/dev/null | head -1)
+# (both sets: the one of a program that stands on its own and the one of a
+# program the loader finishes; the newest object of each unit)
+OWN=$(ls -t "$ROOT"/target/rtl/mir/*/*.o 2>/dev/null | awk -F/ '!seen[$NF]++')
 RN=0
 RBAD=0
-if [ -z "$OWN" ] || [ -z "$THEIRS" ]; then
-  echo "FAIL link: the runtime's objects were not found (here: $OWN, upstream's: $THEIRS)"
+if [ -z "$OWN" ]; then
+  echo "FAIL link: the runtime's objects were not found under $ROOT/target/rtl/mir"
   FAIL=1
 else
-  for o in "$OWN"*.o; do
+  for o in $OWN; do
     u=$(basename "$o")
-    if [ ! -f "$THEIRS$u" ]; then
+    THEIRS=$(ls -t "$UP"/target/rtl/linux-x86_64-*/"$u" 2>/dev/null | head -1)
+    if [ -z "$THEIRS" ]; then
       echo "FAIL link: upstream has no object for the runtime's $u"
       FAIL=1
       continue
     fi
+    THEIRS=$(dirname "$THEIRS")/
     RN=$((RN + 1))
     readelf -sW "$o" | awk '$7 != "UND" && ($5 == "GLOBAL" || $5 == "WEAK") { print $5, $8 }' | sort > mine.def
     readelf -sW "$THEIRS$u" | awk '$7 != "UND" && ($5 == "GLOBAL" || $5 == "WEAK") { print $5, $8 }' | sort > up.def
@@ -99,12 +165,12 @@ else
   FAIL=1
 fi
 
-# binds dl and pthread: not a program that stands on its own
+# binds dl and pthread: a program the loader finishes
 "$MIR" --source "$SST/testrunner.pas" --unit-path "$SST" --unit-path "$STD" --unit-path "$SRC" --output sr --mir-own --mir-check-link > sr.log 2>&1
-if grep -q "left to upstream's linker" sr.log && [ -x sr ]; then
-  echo "ok  link: a program that binds a C library is left to upstream's linker"
+if grep -q "$SAME" sr.log && [ -x sr ] && ./sr > sr.out 2>&1 && tail -1 sr.out | grep -q "^OK ("; then
+  echo "ok  link: the standard library's tests, which bind dl and pthread: $(grep "$SAME" sr.log | sed 's/.*writes, //'), and they pass: $(tail -1 sr.out)"
 else
-  echo "FAIL link: the standard library's tests: $(head -1 sr.log | cut -c1-200)"
+  echo "FAIL link: the standard library's tests: $(grep 'linker:\|link:\|blaise-mir:' sr.log | head -1 | cut -c1-200) $(tail -1 sr.out 2>/dev/null | cut -c1-80)"
   FAIL=1
 fi
 

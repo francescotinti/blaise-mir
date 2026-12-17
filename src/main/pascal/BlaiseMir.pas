@@ -24,7 +24,7 @@ uses
   uUnitLoader, uUnitInterface, uUnitInterfaceIO, uSemanticExport,
   uConfig, uToolchain, uDebugOPDF, uDebugFacts, uUnwindFacts,
   mir.splice, mir.unwind, mir.data, mir.instr, mir.print, mir.verify, mir.lower.base, mir.lower, mir.synth, mir.homes, mir.live, mir.arc, mir.emit.x86_64,
-  mir.obj, mir.encode.x86_64, mir.link.elf,
+  mir.obj, mir.encode.x86_64, mir.link.elf, mir.link.libs,
   blaise.assembler.x86_64, blaise.elfreader, blaise.linker.elf;
 
 procedure Fail(const AMsg: string);
@@ -40,7 +40,7 @@ end;
   of this process and moved into place whole, so that compilers running
   side by side never read a half-written one.  '' when all are there, else
   what went wrong. }
-function OwnRuntime(AOpts: TBackendOpts; AObjects: TStringList): string;
+function OwnRuntime(AOpts: TBackendOpts; AStatic: Boolean; AObjects: TStringList): string;
 var
   Units, Args: TStringList;
   SrcDir, Root, Dir, Build, Src, Obj, Tmp, Msg: string;
@@ -65,7 +65,7 @@ begin
     Root := ExtractFilePath(ExecutablePath()) + 'rtl';
   { apart from upstream's objects, which the other modes link }
   Root := IncludeTrailingPathDelimiter(ExpandFileName(Root)) + 'mir';
-  Units := BuildRTLUnitList(True, AOpts.Target.OS, AOpts.Target.CPU);
+  Units := BuildRTLUnitList(AStatic, AOpts.Target.OS, AOpts.Target.CPU);
   try
     Dir := IncludeTrailingPathDelimiter(RTLObjectCacheDir(AOpts.Target,
       RTLSourceKey(SrcDir, Units), Root));
@@ -114,10 +114,33 @@ begin
   end;
 end;
 
+function IsOurSymbol(const AName: string): Boolean;
+begin
+  Result := (Copy(AName, 0, 9) = 'typeinfo_') or (Copy(AName, 0, 7) = 'vtable_') or
+    (Copy(AName, 0, 5) = 'itab_') or (Copy(AName, 0, 9) = 'impllist_') or
+    (Copy(AName, 0, 5) = '__cn_') or (Copy(AName, 0, 5) = '__mn_');
+end;
+
+function Joined(AList: TStringList): string;
+var
+  I: Int;
+begin
+  Result := '';
+  for I := 0 to AList.Count - 1 do
+  begin
+    if Result <> '' then
+      Result := Result + ', ';
+    Result := Result + AList.Strings[I];
+  end;
+end;
+
 { The program linked here, from the module's own object and the runtime's
-  own objects: an executable that stands on its own.  False when it cannot be one -- it
-  binds a C library, or needs a symbol the runtime does not define, or asks
-  for the leak report -- and the caller links it the old way.
+  own objects.  It stands on its own when it can; when it binds a C library,
+  or needs a symbol the runtime does not define, or is asked to, it is left
+  for the loader to finish against the C library, as upstream leaves it,
+  with upstream's note saying why.  False when the link is not ours to do --
+  another target, the leak report, or a mistake upstream reports -- and the
+  caller links the old way.
   With ACheck the same objects go through upstream's linker too, and the
   two images must be the same bytes. }
 function LinkHere(const AText, AOutput: string; AOpts: TBackendOpts;
@@ -125,16 +148,18 @@ function LinkHere(const AText, AOutput: string; AOpts: TBackendOpts;
 var
   Obj: TMirObject;
   Module, Mine, Theirs, Err: string;
-  Paths, Missing: TStringList;
+  Paths, Missing, Dirs, Needed, Visited: TStringList;
   L: TMirLinker;
   U: TLinker;
-  I, N: Int;
+  I, N, Attempt: Int;
+  Dynamic, UserLibs, Done: Boolean;
 begin
   Result := False;
+  UserLibs := (AOpts.UserLinkLibs <> nil) and (AOpts.UserLinkLibs.Count > 0);
   if (AOpts.Target.OS <> osLinux) or (AOpts.Target.CPU <> cpuX86_64) or
-     AOpts.DebugMode or (AOpts.LinkMode = lmDynamic) or
-     ((AOpts.UserLinkLibs <> nil) and (AOpts.UserLinkLibs.Count > 0)) then
+     AOpts.DebugMode or ((AOpts.LinkMode = lmStatic) and UserLibs) then
     Exit;
+  Dynamic := (AOpts.LinkMode = lmDynamic) or UserLibs;
   Obj := nil;
   try
     Obj := MirAssemble(AText);
@@ -146,26 +171,94 @@ begin
   Obj.Free();
   Paths := TStringList.Create();
   Missing := TStringList.Create();
-  L := TMirLinker.Create();
+  Needed := TStringList.Create();
   try
-    Err := OwnRuntime(AOpts, Paths);
-    if Err <> '' then
-      Fail(Err);
-    try
-      L.Add(TInObject.Create(AOutput + '.o', Module));
-      for I := 0 to Paths.Count - 1 do
-        L.AddFile(Paths.Strings[I]);
-      if L.Unresolved(Missing) > 0 then
-        Exit;
-      Mine := L.Link('_start');
-    except
-      on E: Exception do
-        Fail('linker: ' + E.Message);
+    if Dynamic and (AOpts.LinkLibs <> nil) then
+    begin
+      Dirs := TStringList.Create();
+      Visited := TStringList.Create();
+      try
+        MirLibraryDirs(AOpts.LibPaths, Dirs);
+        for I := 0 to AOpts.LinkLibs.Count - 1 do
+          MirLibraryNames(AOpts.LinkLibs.Strings[I], Dirs, Needed, Visited);
+      finally
+        Visited.Free();
+        Dirs.Free();
+      end;
     end;
+    Attempt := 0;
+    Done := False;
+    Mine := '';
+    while (not Done) and (Attempt < 2) do
+    begin
+      Attempt := Attempt + 1;
+      Paths.Clear();
+      Missing.Clear();
+      Err := OwnRuntime(AOpts, not Dynamic, Paths);
+      if Err <> '' then
+        Fail(Err);
+      L := TMirLinker.Create();
+      try
+        try
+          L.SetDynamic(Dynamic);
+          if Dynamic then
+            for I := 0 to Needed.Count - 1 do
+              L.NeedLibrary(Needed.Strings[I]);
+          L.Add(TInObject.Create(AOutput + '.o', Module));
+          for I := 0 to Paths.Count - 1 do
+            L.AddFile(Paths.Strings[I]);
+          if L.Unresolved(Missing) > 0 then
+          begin
+            { a symbol of the compiler's own that nothing defines is a mistake
+              no library can mend, and a program asked to stand on its own
+              cannot go to the loader: upstream says so }
+            for I := 0 to Missing.Count - 1 do
+              if IsOurSymbol(Missing.Strings[I]) then
+                Exit;
+            if not Dynamic then
+            begin
+              if AOpts.LinkMode = lmStatic then
+                Exit;
+              Dynamic := True;
+              if AOpts.LinkLibs <> nil then
+              begin
+                Dirs := TStringList.Create();
+                Visited := TStringList.Create();
+                try
+                  MirLibraryDirs(AOpts.LibPaths, Dirs);
+                  for I := 0 to AOpts.LinkLibs.Count - 1 do
+                    MirLibraryNames(AOpts.LinkLibs.Strings[I], Dirs, Needed, Visited);
+                finally
+                  Visited.Free();
+                  Dirs.Free();
+                end;
+              end;
+              WriteLn(StdErr, 'note: linking dynamically against libc: ',
+                'unresolved C symbols (', Joined(Missing), ')');
+              Continue;
+            end;
+          end;
+          Mine := L.Link('_start');
+          Done := True;
+        except
+          on E: Exception do
+            Fail('linker: ' + E.Message);
+        end;
+      finally
+        L.Free();
+      end;
+    end;
+    if UserLibs and (AOpts.LinkMode <> lmDynamic) then
+      WriteLn(StdErr, 'note: linking dynamically against libc: the program ',
+        'binds external C libraries (', Joined(AOpts.UserLinkLibs), ')');
     if ACheck then
     begin
       U := TLinker.Create();
       try
+        U.SetDynamic(Dynamic);
+        if Dynamic then
+          for I := 0 to Needed.Count - 1 do
+            U.AddNeededLib(Needed.Strings[I]);
         U.AddOwnedObject(ParseElfObject(Module, AOutput + '.o'));
         for I := 0 to Paths.Count - 1 do
           U.AddOwnedObject(ReadElfObjectFile(Paths.Strings[I]));
@@ -194,7 +287,7 @@ begin
     MirWriteProgram(AOutput, Mine);
     Result := True;
   finally
-    L.Free();
+    Needed.Free();
     Missing.Free();
     Paths.Free();
   end;
@@ -1842,6 +1935,17 @@ begin
     begin
       Inc(I);
       SearchPaths.Add(ParamStr(I));
+    end
+    else if Arg = '--static' then
+      Opts.LinkMode := lmStatic
+    else if Arg = '--dynamic' then
+      Opts.LinkMode := lmDynamic
+    else if ((Arg = '--lib-path') or (Arg = '-Fl')) and (I < ParamCount()) then
+    begin
+      Inc(I);
+      if Opts.LibPaths = nil then
+        Opts.LibPaths := TStringList.Create();
+      Opts.LibPaths.Add(ParamStr(I));
     end
     else if (Arg = '--rtl-src') and (I < ParamCount()) then
     begin

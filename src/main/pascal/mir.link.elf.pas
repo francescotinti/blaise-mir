@@ -23,8 +23,21 @@ unit mir.link.elf;
   Sections of the same name are joined in the order the objects come.  A
   global symbol is the first strong definition, or the first weak one when
   there is no strong one.  A program that needs a symbol none of the objects
-  defines cannot be linked here: Unresolved names them, and the caller
-  falls back to a link against the C library. *)
+  defines cannot stand on its own: Unresolved names them, and the caller
+  links it against the C library instead.
+
+  That second kind of program (SetDynamic) is laid out from address zero, to
+  be loaded anywhere, and names the loader that finishes it:
+
+      the headers, the loader's name, the tables the loader reads
+        (.hash, .dynsym, .dynstr, .rela.dyn, .rela.plt), read-only data
+      the code, and a stub for every routine of a library (.plt)
+      what is written once and then protected: .init_array, .dynamic, .got
+      the written data, the thread image, the zero-filled data
+
+  Every symbol no object defines is taken to be a routine of a library and
+  reached through its stub; every address stored in data is listed for the
+  loader to move with the program. *)
 
 interface
 
@@ -105,6 +118,25 @@ type
     FGCount: Int;
     FBase, FPage: Int64;
     FTlsAddr, FTlsSize, FTlsAlign, FTlsFile: Int64;
+    FDynamic: Boolean;
+    FNeeded: TStringList;               { the libraries beside the C library }
+    FPltNames: TStringList;             { the routines reached through a stub }
+    FPltIndex: TDictionary<string, Int>;
+    FDynNames: TStringList;             { .dynsym's names, the empty one first }
+    FInterp, FHash, FDynSym, FDynStr, FRelaDyn, FRelaPlt, FPlt, FDynData, FGot,
+      FNeededDyn: TObjBytes;
+    FInterpAddr, FHashAddr, FDynSymAddr, FDynStrAddr, FRelaDynAddr, FRelaPltAddr,
+      FPltAddr, FDynAddr, FGotAddr, FInitAddr, FInitSize, FFiniAddr, FFiniSize: Int64;
+    FRelAt, FRelVal: array of Int64;    { the addresses the loader moves }
+    FRelCount: Int;
+    FAbsCount: Int;                     { 64-bit address relocations in all objects }
+    function DynStr(const S: string): Int;
+    procedure PlaceThread(var AAddr: Int64);
+    procedure Externals();
+    procedure DynTables();
+    procedure LayoutDyn();
+    procedure DynamicSection();
+    function DynImage(AEntry: Int64): string;
     function Wanted(const ASec: TInSection): Boolean;
     procedure Merge(AObj: TInObject);
     procedure Place(AOut: TOutSection; var AAddr: Int64);
@@ -126,6 +158,10 @@ type
     procedure AddFile(const APath: string);
     { the strong symbols no object defines, each once; how many }
     function Unresolved(ANames: TStringList): Int;
+    { a program finished by the loader, against the C library }
+    procedure SetDynamic(AOn: Boolean);
+    { one more library the loader is to bring, by the name it goes by }
+    procedure NeedLibrary(const ASoname: string);
     function Link(const AEntry: string): string;
   end;
 
@@ -155,6 +191,27 @@ const
   SHN_ABS = $FFF1;
   SHN_COMMON = $FFF2;
   KEY_SHIFT = 44;
+  DYN_ENTRIES = 32;        { room kept for .dynamic }
+  DYN_HEADERS = 11;        { program headers of a program the loader finishes }
+  C_LIBRARY = 'libc.so.6';
+  LOADER = '/lib64/ld-linux-x86-64.so.2';
+
+function ElfHash(const S: string): Int64;
+var
+  H, G: Int64;
+  I: Int;
+begin
+  H := 0;
+  for I := 0 to Length(S) - 1 do
+  begin
+    H := ((H shl 4) + (S[I] and $FF)) and $FFFFFFFF;
+    G := H and $F0000000;
+    if G <> 0 then
+      H := H xor (G shr 24);
+    H := H and (not G);
+  end;
+  Result := H and $FFFFFFFF;
+end;
 
 function U16(const S: string; AAt: Int64): Int;
 var
@@ -359,6 +416,25 @@ begin
   FTlsSize := 0;
   FTlsAlign := 1;
   FTlsFile := 0;
+  FDynamic := False;
+  FNeeded := TStringList.Create();
+  FPltNames := TStringList.Create();
+  FPltIndex := TDictionary<string, Int>.Create();
+  FDynNames := TStringList.Create();
+  FInterp := TObjBytes.Create();
+  FHash := TObjBytes.Create();
+  FDynSym := TObjBytes.Create();
+  FDynStr := TObjBytes.Create();
+  FRelaDyn := TObjBytes.Create();
+  FRelaPlt := TObjBytes.Create();
+  FPlt := TObjBytes.Create();
+  FDynData := TObjBytes.Create();
+  FGot := TObjBytes.Create();
+  FNeededDyn := TObjBytes.Create();
+  FRelCount := 0;
+  FAbsCount := 0;
+  FInitSize := 0;
+  FFiniSize := 0;
 end;
 
 destructor TMirLinker.Destroy;
@@ -371,6 +447,22 @@ begin
     FObjects.Get(I).Free();
   SetLength(FGAddr, 0);
   SetLength(FGWeak, 0);
+  SetLength(FRelAt, 0);
+  SetLength(FRelVal, 0);
+  FNeededDyn.Free();
+  FGot.Free();
+  FDynData.Free();
+  FPlt.Free();
+  FRelaPlt.Free();
+  FRelaDyn.Free();
+  FDynStr.Free();
+  FDynSym.Free();
+  FHash.Free();
+  FInterp.Free();
+  FDynNames.Free();
+  FPltIndex.Free();
+  FPltNames.Free();
+  FNeeded.Free();
   FGlobal.Free();
   FPlaced.Free();
   FByName.Free();
@@ -443,9 +535,26 @@ begin
 end;
 
 procedure TMirLinker.Add(AObj: TInObject);
+var
+  I: Int;
 begin
   FObjects.Add(AObj);
   Merge(AObj);
+  for I := 0 to AObj.RelCount - 1 do
+    if AObj.Rels[I].Typ = 1 then
+      FAbsCount := FAbsCount + 1;
+end;
+
+procedure TMirLinker.SetDynamic(AOn: Boolean);
+begin
+  FDynamic := AOn;
+end;
+
+procedure TMirLinker.NeedLibrary(const ASoname: string);
+begin
+  if (ASoname = '') or (ASoname = C_LIBRARY) or (FNeeded.IndexOf(ASoname) >= 0) then
+    Exit;
+  FNeeded.Add(ASoname);
 end;
 
 function MirReadBytes(const APath: string): string;
@@ -502,9 +611,43 @@ begin
   AAddr := AAddr + AOut.Size;
 end;
 
+procedure TMirLinker.PlaceThread(var AAddr: Int64);
+var
+  At: Int;
+  M: TOutSection;
+begin
+  FTlsAddr := 0;
+  FTlsSize := 0;
+  FTlsAlign := 1;
+  FTlsFile := 0;
+  { the thread image, then its zero-filled tail: the block runs from the
+    start of the one to the end of the other, rounded up to its alignment }
+  if FByName.TryGetValue('.tdata', At) then
+  begin
+    M := FOut.Get(At);
+    Place(M, AAddr);
+    FTlsAddr := M.Addr;
+    FTlsFile := M.Size;
+    FTlsSize := M.Size;
+    if M.Align > FTlsAlign then
+      FTlsAlign := M.Align;
+  end;
+  if FByName.TryGetValue('.tbss', At) then
+  begin
+    M := FOut.Get(At);
+    Place(M, AAddr);
+    if FTlsAddr = 0 then
+      FTlsAddr := M.Addr;
+    FTlsSize := M.Addr + M.Size - FTlsAddr;
+    if M.Align > FTlsAlign then
+      FTlsAlign := M.Align;
+  end;
+  FTlsSize := AlignUp(FTlsSize, FTlsAlign);
+end;
+
 procedure TMirLinker.Layout();
 var
-  I, At: Int;
+  I: Int;
   M: TOutSection;
   Addr: Int64;
   Tls, Alloc, Exec, Wr: Boolean;
@@ -542,29 +685,7 @@ begin
     if Alloc and Wr and (M.Typ <> SHT_NOBITS) and ((M.Flags and SHF_TLS) = 0) then
       Place(M, Addr);
   end;
-  { the thread image, then its zero-filled tail: the block runs from the
-    start of the one to the end of the other, rounded up to its alignment }
-  if FByName.TryGetValue('.tdata', At) then
-  begin
-    M := FOut.Get(At);
-    Place(M, Addr);
-    FTlsAddr := M.Addr;
-    FTlsFile := M.Size;
-    FTlsSize := M.Size;
-    if M.Align > FTlsAlign then
-      FTlsAlign := M.Align;
-  end;
-  if FByName.TryGetValue('.tbss', At) then
-  begin
-    M := FOut.Get(At);
-    Place(M, Addr);
-    if FTlsAddr = 0 then
-      FTlsAddr := M.Addr;
-    FTlsSize := M.Addr + M.Size - FTlsAddr;
-    if M.Align > FTlsAlign then
-      FTlsAlign := M.Align;
-  end;
-  FTlsSize := AlignUp(FTlsSize, FTlsAlign);
+  PlaceThread(Addr);
   for I := 0 to FOut.Count - 1 do
   begin
     M := FOut.Get(I);
@@ -839,7 +960,22 @@ begin
             M.Data.Patch32(At, V and $FFFFFFFF);
           end;
         1:
-          M.Data.Patch64(At, AddrOf(Obj, R.Sym) + R.Addend);
+          begin
+            V := AddrOf(Obj, R.Sym) + R.Addend;
+            M.Data.Patch64(At, V);
+            if FDynamic then
+            begin
+              { the loader adds where the program was put }
+              if FRelCount = Length(FRelAt) then
+              begin
+                SetLength(FRelAt, FRelCount * 2 + 1024);
+                SetLength(FRelVal, FRelCount * 2 + 1024);
+              end;
+              FRelAt[FRelCount] := Where;
+              FRelVal[FRelCount] := V;
+              FRelCount := FRelCount + 1;
+            end;
+          end;
         10:
           begin
             V := AddrOf(Obj, R.Sym) + R.Addend;
@@ -1277,10 +1413,836 @@ begin
   end;
 end;
 
+{ ---- a program the loader finishes ---- }
+
+function TMirLinker.DynStr(const S: string): Int;
+begin
+  if S = '' then
+  begin
+    Result := 0;
+    Exit;
+  end;
+  Result := FDynStr.Count;
+  FDynStr.Str(S);
+  FDynStr.Push(0);
+end;
+
+{ The symbols no object defines, in the order they are first met: each is
+  taken to be a routine of a library, and gets a stub.  A name met first as
+  a weak reference is passed over for good, as upstream passes it over. }
+procedure TMirLinker.Externals();
+var
+  Oi, Si: Int;
+  Obj: TInObject;
+  Y: TInSymbol;
+  Defined, Seen: TDictionary<string, Boolean>;
+begin
+  Defined := TDictionary<string, Boolean>.Create();
+  Seen := TDictionary<string, Boolean>.Create();
+  try
+    for Oi := 0 to FObjects.Count - 1 do
+    begin
+      Obj := FObjects.Get(Oi);
+      for Si := 0 to Obj.SymCount - 1 do
+      begin
+        Y := Obj.Syms[Si];
+        if (Y.Shndx <> 0) and (Y.Shndx <> SHN_COMMON) and (Y.Name <> '') and
+           not Defined.ContainsKey(Y.Name) then
+          Defined.Add(Y.Name, True);
+      end;
+    end;
+    for Oi := 0 to FObjects.Count - 1 do
+    begin
+      Obj := FObjects.Get(Oi);
+      for Si := 0 to Obj.SymCount - 1 do
+      begin
+        Y := Obj.Syms[Si];
+        if (Y.Shndx <> 0) or (Y.Name = '') or (Y.Bind = STB_LOCAL) then
+          Continue;
+        if Seen.ContainsKey(Y.Name) then
+          Continue;
+        Seen.Add(Y.Name, True);
+        if IsSynth(Y.Name) or Defined.ContainsKey(Y.Name) or (Y.Bind = STB_WEAK) then
+          Continue;
+        FPltIndex.Add(Y.Name, FPltNames.Count);
+        FPltNames.Add(Y.Name);
+      end;
+    end;
+  finally
+    Seen.Free();
+    Defined.Free();
+  end;
+end;
+
+{ The tables the loader reads, before any address is known: the names, the
+  symbols, their hash table, the stubs and their slots. }
+procedure TMirLinker.DynTables();
+var
+  I, N, Buckets, B: Int;
+  Bucket, Chain: array of Int;
+begin
+  FInterp.Str(LOADER);
+  FInterp.Push(0);
+  FDynStr.Push(0);
+  DynStr(C_LIBRARY);
+  for I := 0 to FNeeded.Count - 1 do
+  begin
+    FNeededDyn.Push64(1);
+    FNeededDyn.Push64(DynStr(FNeeded.Strings[I]));
+  end;
+  FDynSym.Zeros(24);
+  FDynNames.Add('');
+  for I := 0 to FPltNames.Count - 1 do
+  begin
+    FDynSym.Push32(DynStr(FPltNames.Strings[I]));
+    FDynNames.Add(FPltNames.Strings[I]);
+    FDynSym.Push((STB_GLOBAL shl 4) or 2);
+    FDynSym.Push(0);
+    FDynSym.Push16(0);
+    FDynSym.Push64(0);
+    FDynSym.Push64(0);
+  end;
+  { the hash table of the System V ABI: a chain for each bucket }
+  Buckets := FPltNames.Count;
+  if Buckets < 1 then
+    Buckets := 1;
+  N := FDynNames.Count;
+  SetLength(Bucket, Buckets);
+  SetLength(Chain, N);
+  for I := 0 to Buckets - 1 do
+    Bucket[I] := 0;
+  for I := 0 to N - 1 do
+    Chain[I] := 0;
+  for I := 1 to N - 1 do
+  begin
+    B := Int(ElfHash(FDynNames.Strings[I]) mod Buckets);
+    Chain[I] := Bucket[B];
+    Bucket[B] := I;
+  end;
+  FHash.Push32(Buckets);
+  FHash.Push32(N);
+  for I := 0 to Buckets - 1 do
+    FHash.Push32(Bucket[I]);
+  for I := 0 to N - 1 do
+    FHash.Push32(Chain[I]);
+  SetLength(Bucket, 0);
+  SetLength(Chain, 0);
+  { three slots are the loader's own, then one for each stub }
+  FGot.Zeros(8 * (3 + FPltNames.Count));
+  FPlt.Zeros(16 + 16 * FPltNames.Count);
+  for I := 0 to FPltNames.Count - 1 do
+  begin
+    FRelaPlt.Push64(0);
+    FRelaPlt.Push64((Int64(I + 1) shl 32) or 7);
+    FRelaPlt.Push64(0);
+  end;
+end;
+
+procedure TMirLinker.LayoutDyn();
+var
+  I, J: Int;
+  M: TOutSection;
+  Addr: Int64;
+  At: Int;
+  Alloc, Exec, Wr, Tls: Boolean;
+begin
+  Addr := AlignUp(64 + DYN_HEADERS * 56, 16);
+  FInterpAddr := Addr;
+  Addr := AlignUp(Addr + FInterp.Count, 8);
+  FHashAddr := Addr;
+  Addr := AlignUp(Addr + FHash.Count, 8);
+  FDynSymAddr := Addr;
+  Addr := AlignUp(Addr + FDynSym.Count, 8);
+  FDynStrAddr := Addr;
+  Addr := AlignUp(Addr + FDynStr.Count, 8);
+  { room for every address that may have to be moved; fewer may be listed }
+  FRelaDynAddr := Addr;
+  Addr := AlignUp(Addr + Int64(FAbsCount) * 24, 8);
+  FRelaPltAddr := Addr;
+  Addr := AlignUp(Addr + FRelaPlt.Count, 8);
+  for I := 0 to FOut.Count - 1 do
+  begin
+    M := FOut.Get(I);
+    Alloc := (M.Flags and SHF_ALLOC) <> 0;
+    Exec := (M.Flags and SHF_EXEC) <> 0;
+    Wr := (M.Flags and SHF_WRITE) <> 0;
+    Tls := (M.Flags and SHF_TLS) <> 0;
+    if Alloc and (not Exec) and (not Wr) and (not Tls) then
+      Place(M, Addr);
+  end;
+  Addr := AlignUp(Addr, FPage);
+  for I := 0 to FOut.Count - 1 do
+  begin
+    M := FOut.Get(I);
+    if ((M.Flags and SHF_ALLOC) <> 0) and ((M.Flags and SHF_EXEC) <> 0) then
+      Place(M, Addr);
+  end;
+  Addr := AlignUp(Addr, 16);
+  FPltAddr := Addr;
+  Addr := Addr + FPlt.Count;
+  { what the loader writes once and then protects }
+  Addr := AlignUp(Addr, FPage);
+  FInitAddr := Addr;
+  FInitSize := 0;
+  if FByName.TryGetValue('.init_array', At) then
+  begin
+    Place(FOut.Get(At), Addr);
+    FInitSize := FOut.Get(At).Size;
+  end;
+  FFiniAddr := Addr;
+  FFiniSize := 0;
+  if FByName.TryGetValue('.fini_array', At) then
+  begin
+    Place(FOut.Get(At), Addr);
+    FFiniSize := FOut.Get(At).Size;
+  end;
+  Addr := AlignUp(Addr, 8);
+  FDynAddr := Addr;
+  Addr := Addr + DYN_ENTRIES * 16;
+  Addr := AlignUp(Addr, 8);
+  FGotAddr := Addr;
+  Addr := Addr + FGot.Count;
+  FGot.Patch64(0, FDynAddr);
+  if FPltNames.Count > 0 then
+  begin
+    { the first stub hands over to the loader's binder: push its second
+      slot, jump through its third }
+    FPlt.Patch16(0, $35FF);
+    FPlt.Patch32(2, ((FGotAddr + 8) - (FPltAddr + 6)) and $FFFFFFFF);
+    FPlt.Patch16(6, $25FF);
+    FPlt.Patch32(8, ((FGotAddr + 16) - (FPltAddr + 12)) and $FFFFFFFF);
+    FPlt.Patch32(12, $00401F0F);
+    for I := 0 to FPltNames.Count - 1 do
+    begin
+      J := 16 + I * 16;
+      { jump through the routine's slot; until it is bound the slot leads
+        back here, to push the routine's number and go to the first stub }
+      FPlt.Patch16(J, $25FF);
+      FPlt.Patch32(J + 2, ((FGotAddr + (3 + I) * 8) - (FPltAddr + J + 6)) and $FFFFFFFF);
+      FPlt.Patch16(J + 6, $68);
+      FPlt.Patch32(J + 7, I);
+      FPlt.Patch16(J + 11, $E9);
+      FPlt.Patch32(J + 12, (-(J + 16)) and $FFFFFFFF);
+      FGot.Patch64((3 + I) * 8, FPltAddr + J + 6);
+      FRelaPlt.Patch64(I * 24, FGotAddr + (3 + I) * 8);
+      Synth(FPltNames.Strings[I], FPltAddr + J);
+    end;
+  end;
+  Synth('_GLOBAL_OFFSET_TABLE_', FGotAddr);
+  { the written data on a page of its own, so that what is protected ends
+    on a page's edge }
+  Addr := AlignUp(Addr, FPage);
+  for I := 0 to FOut.Count - 1 do
+  begin
+    M := FOut.Get(I);
+    if ((M.Flags and SHF_ALLOC) = 0) or ((M.Flags and SHF_WRITE) = 0) or
+       ((M.Flags and SHF_TLS) <> 0) or (M.Name = '.init_array') or (M.Name = '.fini_array') then
+      Continue;
+    if M.Typ <> SHT_NOBITS then
+      Place(M, Addr);
+  end;
+  PlaceThread(Addr);
+  for I := 0 to FOut.Count - 1 do
+  begin
+    M := FOut.Get(I);
+    if ((M.Flags and SHF_ALLOC) = 0) or ((M.Flags and SHF_WRITE) = 0) or
+       ((M.Flags and SHF_TLS) <> 0) or (M.Name = '.init_array') or (M.Name = '.fini_array') then
+      Continue;
+    if M.Typ = SHT_NOBITS then
+      Place(M, Addr);
+  end;
+  DynamicSection();
+end;
+
+{ .dynamic: what the loader is told.  Every stub is to be bound when the
+  program is loaded, since its slots are then protected. }
+procedure TMirLinker.DynamicSection();
+var
+  D: TObjBytes;
+begin
+  D := FDynData;
+  D.Count := 0;
+  D.Push64(1);
+  D.Push64(1);
+  D.Buf(FNeededDyn);
+  D.Push64(4);
+  D.Push64(FHashAddr);
+  D.Push64(5);
+  D.Push64(FDynStrAddr);
+  D.Push64(6);
+  D.Push64(FDynSymAddr);
+  D.Push64(10);
+  D.Push64(FDynStr.Count);
+  D.Push64(11);
+  D.Push64(24);
+  D.Push64(3);
+  D.Push64(FGotAddr);
+  D.Push64(2);
+  D.Push64(FRelaPlt.Count);
+  D.Push64(20);
+  D.Push64(7);
+  D.Push64(23);
+  D.Push64(FRelaPltAddr);
+  if FRelaDyn.Count > 0 then
+  begin
+    D.Push64(7);
+    D.Push64(FRelaDynAddr);
+    D.Push64(8);
+    D.Push64(FRelaDyn.Count);
+    D.Push64(9);
+    D.Push64(24);
+    D.Push64($6FFFFFF9);
+    D.Push64(FRelCount);
+  end;
+  if FInitSize > 0 then
+  begin
+    D.Push64(25);
+    D.Push64(FInitAddr);
+    D.Push64(27);
+    D.Push64(FInitSize);
+  end;
+  if FFiniSize > 0 then
+  begin
+    D.Push64(26);
+    D.Push64(FFiniAddr);
+    D.Push64(28);
+    D.Push64(FFiniSize);
+  end;
+  D.Push64(21);
+  D.Push64(0);
+  D.Push64(30);
+  D.Push64(8);
+  D.Push64($6FFFFFFB);
+  D.Push64($08000001);
+  D.Push64(0);
+  D.Push64(0);
+  if D.Count < DYN_ENTRIES * 16 then
+    D.PadTo(DYN_ENTRIES * 16);
+end;
+
+function TMirLinker.DynImage(AEntry: Int64): string;
+var
+  B, Tab, Names, SecNames: TObjBytes;
+  I, N, FirstGlobal, TabAt, NamesAt, SecNamesAt, Count, Base: Int;
+  TabName, NamesName, SecNamesName, IdxDynSym, IdxDynStr, IdxGot: Int;
+  NameAt: array of Int;
+  M: TOutSection;
+  RoHi, ExecLo, ExecHi, RelroLo, RelroHi, DataLo, DataMemHi, DataFileHi, Top, V: Int64;
+  LName: TStringList;
+  LType, LFlags, LAddr, LSize, LLink, LInfo, LAlign, LEnt: array of Int64;
+begin
+  RoHi := 0;
+  ExecLo := -1;
+  ExecHi := 0;
+  RelroLo := -1;
+  RelroHi := 0;
+  DataLo := -1;
+  DataMemHi := 0;
+  DataFileHi := 0;
+  for I := 0 to FPlaced.Count - 1 do
+  begin
+    M := FPlaced.Get(I);
+    if (M.Flags and SHF_ALLOC) = 0 then
+      Continue;
+    if (M.Flags and SHF_EXEC) <> 0 then
+    begin
+      if ExecLo < 0 then
+        ExecLo := M.Addr;
+      if M.Addr + M.Size > ExecHi then
+        ExecHi := M.Addr + M.Size;
+    end
+    else if (M.Flags and SHF_WRITE) <> 0 then
+    begin
+      if (M.Name = '.init_array') or (M.Name = '.fini_array') then
+      begin
+        if RelroLo < 0 then
+          RelroLo := M.Addr;
+        if M.Addr + M.Size > RelroHi then
+          RelroHi := M.Addr + M.Size;
+      end
+      else
+      begin
+        if DataLo < 0 then
+          DataLo := M.Addr;
+        if M.Addr + M.Size > DataMemHi then
+          DataMemHi := M.Addr + M.Size;
+        if (M.Typ <> SHT_NOBITS) and (M.Addr + M.Size > DataFileHi) then
+          DataFileHi := M.Addr + M.Size;
+      end;
+    end
+    else if M.Addr + M.Size > RoHi then
+      RoHi := M.Addr + M.Size;
+  end;
+  if FRelaPltAddr + FRelaPlt.Count > RoHi then
+    RoHi := FRelaPltAddr + FRelaPlt.Count;
+  if FRelaDynAddr + Int64(FAbsCount) * 24 > RoHi then
+    RoHi := FRelaDynAddr + Int64(FAbsCount) * 24;
+  if FPlt.Count > 0 then
+  begin
+    if (ExecLo < 0) or (FPltAddr < ExecLo) then
+      ExecLo := FPltAddr;
+    if FPltAddr + FPlt.Count > ExecHi then
+      ExecHi := FPltAddr + FPlt.Count;
+  end;
+  if RelroLo < 0 then
+    RelroLo := FDynAddr;
+  if FDynAddr < RelroLo then
+    RelroLo := FDynAddr;
+  if FDynAddr + FDynData.Count > RelroHi then
+    RelroHi := FDynAddr + FDynData.Count;
+  if FGotAddr + FGot.Count > RelroHi then
+    RelroHi := FGotAddr + FGot.Count;
+  if ExecLo < 0 then
+    ExecLo := 0;
+  if DataLo < 0 then
+  begin
+    DataLo := RelroHi;
+    DataFileHi := RelroHi;
+    DataMemHi := RelroHi;
+  end;
+
+  B := TObjBytes.Create();
+  Tab := TObjBytes.Create();
+  Names := TObjBytes.Create();
+  SecNames := TObjBytes.Create();
+  LName := TStringList.Create();
+  try
+    B.Push($7F);
+    B.Push(69);
+    B.Push(76);
+    B.Push(70);
+    B.Push(2);
+    B.Push(1);
+    B.Push(1);
+    B.Push(0);
+    B.Zeros(8);
+    B.Push16(3);
+    B.Push16(62);
+    B.Push32(1);
+    B.Push64(AEntry);
+    B.Push64(64);
+    B.Push64(0);
+    B.Push32(0);
+    B.Push16(64);
+    B.Push16(56);
+    B.Push16(DYN_HEADERS);
+    B.Push16(64);
+    B.Push16(0);
+    B.Push16(0);
+    { the program headers themselves }
+    B.Push32(6);
+    B.Push32(4);
+    B.Push64(64);
+    B.Push64(64);
+    B.Push64(64);
+    B.Push64(DYN_HEADERS * 56);
+    B.Push64(DYN_HEADERS * 56);
+    B.Push64(8);
+    { the loader's name }
+    B.Push32(3);
+    B.Push32(4);
+    B.Push64(FInterpAddr);
+    B.Push64(FInterpAddr);
+    B.Push64(FInterpAddr);
+    B.Push64(FInterp.Count);
+    B.Push64(FInterp.Count);
+    B.Push64(1);
+    { read only: the headers, the loader's tables, the read-only data }
+    B.Push32(1);
+    B.Push32(4);
+    B.Push64(0);
+    B.Push64(0);
+    B.Push64(0);
+    B.Push64(RoHi);
+    B.Push64(RoHi);
+    B.Push64(FPage);
+    { the code and the stubs }
+    B.Push32(1);
+    B.Push32(5);
+    B.Push64(ExecLo);
+    B.Push64(ExecLo);
+    B.Push64(ExecLo);
+    B.Push64(ExecHi - ExecLo);
+    B.Push64(ExecHi - ExecLo);
+    B.Push64(FPage);
+    { written once, then protected }
+    B.Push32(1);
+    B.Push32(6);
+    B.Push64(RelroLo);
+    B.Push64(RelroLo);
+    B.Push64(RelroLo);
+    B.Push64(RelroHi - RelroLo);
+    B.Push64(RelroHi - RelroLo);
+    B.Push64(FPage);
+    { the written data }
+    B.Push32(1);
+    B.Push32(6);
+    if DataLo < DataMemHi then
+    begin
+      B.Push64(DataLo);
+      B.Push64(DataLo);
+      B.Push64(DataLo);
+      B.Push64(DataFileHi - DataLo);
+      B.Push64(DataMemHi - DataLo);
+    end
+    else
+    begin
+      B.Push64(RelroHi);
+      B.Push64(RelroHi);
+      B.Push64(RelroHi);
+      B.Push64(0);
+      B.Push64(0);
+    end;
+    B.Push64(FPage);
+    { .dynamic }
+    B.Push32(2);
+    B.Push32(6);
+    B.Push64(FDynAddr);
+    B.Push64(FDynAddr);
+    B.Push64(FDynAddr);
+    B.Push64(FDynData.Count);
+    B.Push64(FDynData.Count);
+    B.Push64(8);
+    { the thread image, of no size when the program has no thread variable }
+    B.Push32(7);
+    B.Push32(4);
+    if FTlsSize > 0 then
+    begin
+      B.Push64(FTlsAddr);
+      B.Push64(FTlsAddr);
+      B.Push64(FTlsAddr);
+      B.Push64(FTlsFile);
+      B.Push64(FTlsSize);
+      B.Push64(FTlsAlign);
+    end
+    else
+    begin
+      B.Zeros(40);
+      B.Push64(8);
+    end;
+    { the stack is not to be run }
+    B.Push32($6474E551);
+    B.Push32(6);
+    B.Zeros(40);
+    B.Push64(16);
+    { what is protected once the loader is done }
+    B.Push32($6474E552);
+    B.Push32(4);
+    B.Push64(RelroLo);
+    B.Push64(RelroLo);
+    B.Push64(RelroLo);
+    B.Push64(RelroHi - RelroLo);
+    B.Push64(RelroHi - RelroLo);
+    B.Push64(1);
+
+    Top := RoHi;
+    if ExecHi > Top then
+      Top := ExecHi;
+    if RelroHi > Top then
+      Top := RelroHi;
+    if DataFileHi > Top then
+      Top := DataFileHi;
+    if B.Count < Top then
+      B.PadTo(Int(Top));
+    { the file is the image: every part at its own address }
+    B.PutAt(Int(FInterpAddr), FInterp);
+    B.PutAt(Int(FHashAddr), FHash);
+    B.PutAt(Int(FDynSymAddr), FDynSym);
+    B.PutAt(Int(FDynStrAddr), FDynStr);
+    B.PutAt(Int(FRelaDynAddr), FRelaDyn);
+    B.PutAt(Int(FRelaPltAddr), FRelaPlt);
+    B.PutAt(Int(FPltAddr), FPlt);
+    B.PutAt(Int(FDynAddr), FDynData);
+    B.PutAt(Int(FGotAddr), FGot);
+    for I := 0 to FPlaced.Count - 1 do
+    begin
+      M := FPlaced.Get(I);
+      if M.Typ <> SHT_NOBITS then
+        B.PutAt(Int(M.Addr), M.Data);
+    end;
+
+    { headers for the linker's own sections too, after the others }
+    N := 0;
+    SetLength(LType, 12);
+    SetLength(LFlags, 12);
+    SetLength(LAddr, 12);
+    SetLength(LSize, 12);
+    SetLength(LLink, 12);
+    SetLength(LInfo, 12);
+    SetLength(LAlign, 12);
+    SetLength(LEnt, 12);
+    Base := 1 + FPlaced.Count;
+    IdxDynSym := 0;
+    IdxDynStr := 0;
+    IdxGot := 0;
+    for I := 0 to 8 do
+    begin
+      LLink[N] := 0;
+      LInfo[N] := 0;
+      case I of
+        0:
+          begin
+            LName.Add('.interp');
+            LType[N] := 1;
+            LFlags[N] := SHF_ALLOC;
+            LAddr[N] := FInterpAddr;
+            LSize[N] := FInterp.Count;
+            LAlign[N] := 1;
+            LEnt[N] := 0;
+          end;
+        1:
+          begin
+            LName.Add('.hash');
+            LType[N] := 5;
+            LFlags[N] := SHF_ALLOC;
+            LAddr[N] := FHashAddr;
+            LSize[N] := FHash.Count;
+            LAlign[N] := 8;
+            LEnt[N] := 4;
+          end;
+        2:
+          begin
+            IdxDynSym := Base + N;
+            LName.Add('.dynsym');
+            LType[N] := 11;
+            LFlags[N] := SHF_ALLOC;
+            LAddr[N] := FDynSymAddr;
+            LSize[N] := FDynSym.Count;
+            LInfo[N] := 1;
+            LAlign[N] := 8;
+            LEnt[N] := 24;
+          end;
+        3:
+          begin
+            IdxDynStr := Base + N;
+            LName.Add('.dynstr');
+            LType[N] := SHT_STRTAB;
+            LFlags[N] := SHF_ALLOC;
+            LAddr[N] := FDynStrAddr;
+            LSize[N] := FDynStr.Count;
+            LAlign[N] := 1;
+            LEnt[N] := 0;
+          end;
+        4:
+          begin
+            if FRelaDyn.Count = 0 then
+              Continue;
+            LName.Add('.rela.dyn');
+            LType[N] := SHT_RELA;
+            LFlags[N] := SHF_ALLOC;
+            LAddr[N] := FRelaDynAddr;
+            LSize[N] := FRelaDyn.Count;
+            LAlign[N] := 8;
+            LEnt[N] := 24;
+          end;
+        5:
+          begin
+            if FRelaPlt.Count = 0 then
+              Continue;
+            LName.Add('.rela.plt');
+            LType[N] := SHT_RELA;
+            LFlags[N] := SHF_ALLOC;
+            LAddr[N] := FRelaPltAddr;
+            LSize[N] := FRelaPlt.Count;
+            LAlign[N] := 8;
+            LEnt[N] := 24;
+          end;
+        6:
+          begin
+            if FPlt.Count = 0 then
+              Continue;
+            LName.Add('.plt');
+            LType[N] := 1;
+            LFlags[N] := SHF_ALLOC or SHF_EXEC;
+            LAddr[N] := FPltAddr;
+            LSize[N] := FPlt.Count;
+            LAlign[N] := 16;
+            LEnt[N] := 16;
+          end;
+        7:
+          begin
+            LName.Add('.dynamic');
+            LType[N] := 6;
+            LFlags[N] := SHF_ALLOC or SHF_WRITE;
+            LAddr[N] := FDynAddr;
+            LSize[N] := FDynData.Count;
+            LAlign[N] := 8;
+            LEnt[N] := 16;
+          end;
+        8:
+          begin
+            IdxGot := Base + N;
+            LName.Add('.got');
+            LType[N] := 1;
+            LFlags[N] := SHF_ALLOC or SHF_WRITE;
+            LAddr[N] := FGotAddr;
+            LSize[N] := FGot.Count;
+            LAlign[N] := 8;
+            LEnt[N] := 8;
+          end;
+      end;
+      N := N + 1;
+    end;
+    for I := 0 to N - 1 do
+    begin
+      if (LName.Strings[I] = '.hash') or (LName.Strings[I] = '.rela.dyn') then
+        LLink[I] := IdxDynSym;
+      if (LName.Strings[I] = '.dynsym') or (LName.Strings[I] = '.dynamic') then
+        LLink[I] := IdxDynStr;
+      if LName.Strings[I] = '.rela.plt' then
+      begin
+        LLink[I] := IdxDynSym;
+        LFlags[I] := SHF_ALLOC or $40;
+        LInfo[I] := IdxGot;
+      end;
+    end;
+
+    SecNames.Push(0);
+    SetLength(NameAt, FPlaced.Count + N);
+    for I := 0 to FPlaced.Count - 1 do
+    begin
+      NameAt[I] := SecNames.Count;
+      SecNames.Str(FPlaced.Get(I).Name);
+      SecNames.Push(0);
+    end;
+    for I := 0 to N - 1 do
+    begin
+      NameAt[FPlaced.Count + I] := SecNames.Count;
+      SecNames.Str(LName.Strings[I]);
+      SecNames.Push(0);
+    end;
+    TabName := SecNames.Count;
+    SecNames.Str('.symtab');
+    SecNames.Push(0);
+    NamesName := SecNames.Count;
+    SecNames.Str('.strtab');
+    SecNames.Push(0);
+    SecNamesName := SecNames.Count;
+    SecNames.Str('.shstrtab');
+    SecNames.Push(0);
+
+    FirstGlobal := SymbolTable(Tab, Names);
+    B.PadTo(Int(AlignUp(B.Count, 8)));
+    TabAt := B.Count;
+    B.Buf(Tab);
+    NamesAt := B.Count;
+    B.Buf(Names);
+    SecNamesAt := B.Count;
+    B.Buf(SecNames);
+    Count := FPlaced.Count + N + 4;
+    B.PadTo(Int(AlignUp(B.Count, 8)));
+    B.Patch64(40, B.Count);
+    B.Patch16(60, Count);
+    B.Patch16(62, Count - 1);
+
+    B.Zeros(64);
+    for I := 0 to FPlaced.Count - 1 do
+    begin
+      M := FPlaced.Get(I);
+      B.Push32(NameAt[I]);
+      B.Push32(M.Typ);
+      B.Push64(M.Flags);
+      B.Push64(M.Addr);
+      if M.Typ = SHT_NOBITS then
+        V := DataFileHi
+      else
+        V := M.Addr;
+      B.Push64(V and $FFFFFFFF);
+      B.Push64(M.Size);
+      B.Push32(0);
+      B.Push32(0);
+      B.Push64(M.Align);
+      B.Push64(0);
+    end;
+    for I := 0 to N - 1 do
+    begin
+      B.Push32(NameAt[FPlaced.Count + I]);
+      B.Push32(LType[I]);
+      B.Push64(LFlags[I]);
+      B.Push64(LAddr[I]);
+      B.Push64(LAddr[I]);
+      B.Push64(LSize[I]);
+      B.Push32(LLink[I]);
+      B.Push32(LInfo[I]);
+      B.Push64(LAlign[I]);
+      B.Push64(LEnt[I]);
+    end;
+    B.Push32(TabName);
+    B.Push32(SHT_SYMTAB);
+    B.Push64(0);
+    B.Push64(0);
+    B.Push64(TabAt);
+    B.Push64(Tab.Count);
+    B.Push32(FPlaced.Count + N + 2);
+    B.Push32(FirstGlobal);
+    B.Push64(8);
+    B.Push64(24);
+    B.Push32(NamesName);
+    B.Push32(SHT_STRTAB);
+    B.Push64(0);
+    B.Push64(0);
+    B.Push64(NamesAt);
+    B.Push64(Names.Count);
+    B.Push32(0);
+    B.Push32(0);
+    B.Push64(1);
+    B.Push64(0);
+    B.Push32(SecNamesName);
+    B.Push32(SHT_STRTAB);
+    B.Push64(0);
+    B.Push64(0);
+    B.Push64(SecNamesAt);
+    B.Push64(SecNames.Count);
+    B.Push32(0);
+    B.Push32(0);
+    B.Push64(1);
+    B.Push64(0);
+    Result := B.AsString();
+  finally
+    SetLength(NameAt, 0);
+    SetLength(LType, 0);
+    SetLength(LFlags, 0);
+    SetLength(LAddr, 0);
+    SetLength(LSize, 0);
+    SetLength(LLink, 0);
+    SetLength(LInfo, 0);
+    SetLength(LAlign, 0);
+    SetLength(LEnt, 0);
+    LName.Free();
+    SecNames.Free();
+    Names.Free();
+    Tab.Free();
+    B.Free();
+  end;
+end;
+
 function TMirLinker.Link(const AEntry: string): string;
 var
-  At: Int;
+  At, I: Int;
 begin
+  if FDynamic then
+  begin
+    Externals();
+    DynTables();
+    LayoutDyn();
+    Globals();
+    Synthesized();
+    Relocate();
+    for I := 0 to FRelCount - 1 do
+    begin
+      FRelaDyn.Push64(FRelAt[I]);
+      FRelaDyn.Push64(8);
+      FRelaDyn.Push64(FRelVal[I]);
+    end;
+    if FRelCount > 0 then
+      DynamicSection();
+    if not FGlobal.TryGetValue(AEntry, At) then
+      raise EMirLink.Create('entry symbol not found: ' + AEntry);
+    if FGWeak[At] then
+      raise EMirLink.Create('entry symbol not found: ' + AEntry);
+    Result := DynImage(FGAddr[At]);
+    Exit;
+  end;
   Layout();
   Globals();
   Synthesized();
