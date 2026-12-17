@@ -51,6 +51,7 @@ General:
 | `--lib-path DIR`, `-Fl DIR` | where shared libraries are looked for, ahead of the system directories |
 | `--emit-asm` | print the module's assembly |
 | `--debug-opdf` | OPDF debug information for `pdr`; see [DEBUGGER.md](DEBUGGER.md) |
+| `--debug` | leak tracking: at exit the program lists what it never gave back; links against libc, as upstream's does; see [DEBUGGER.md](DEBUGGER.md#the-leak-report) |
 
 Without `--static` or `--dynamic` the link follows upstream's policy: static when it can be, dynamic when the program binds C libraries or needs a C symbol the runtime does not define, with a note on stderr.
 

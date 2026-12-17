@@ -59,5 +59,26 @@ Two things are not differences of description but follow from different code:
 
 ## Not done
 
-- **The leak report** (upstream's `--debug`): not started.
 - **Hybrid mode** (`--mir`) still describes lines only for the routines blaise-mir replaces, not their variables.
+
+## The leak report
+
+`--debug` works in all three modes. A program built with it lists at exit the objects, strings and dynamic arrays it never gave back, each object with the unit and the line that made it:
+
+```
+blaise-mir --source prog.pas --mir-own --debug --output prog
+./prog
+Blaise leak report:
+  4 leak(s) not released:
+  - TNode (rc=1) at leaks:20
+  ...
+```
+
+The tracker is the runtime's (`runtime.arc`), unchanged. What blaise-mir adds is what upstream's backend adds: a call to `_LeakTrackerRegister` after each object is allocated, with the class's name from its type information, the unit's name and the line (for the methods of a generic record, the unit that declares the record, as upstream has it), and `_LeakTrackerEnable` at the start of the program. The report is printed through libc's `__cxa_atexit`, so `--debug` asks for a dynamic link unless `--static` is given, with upstream's note; blaise-mir's own linker does it.
+
+`tests/leak.sh` checks that the 128 test programs and one written for the purpose print the same lines and end the same in the three builds, and that the compiler built with `--debug` reports the same 118 leaks after a compilation as upstream's built the same way. Lines are compared sorted: the report walks a table keyed by address, and upstream's own report changes order from run to run.
+
+### One difference in the code, none in the report
+
+Upstream's code never counts a reference on a string the runtime has just made (a concatenation, say) when it uses it at once; the IR counts one and releases it. In four places upstream then never frees the string — the string of `UpCase(S + T)`, of `PChar(S + T)`, of `Pointer(S + T)`, and of `(S + T)[F()]` — and the IR does not free it either, so that both builds allocate and free the same blocks. The tracker learns of a string when its count goes from 0 to 1: upstream's lost string is never seen by it, ours would be listed. In a `--debug` build the IR therefore calls `_LeakTrackString(S, 0)` at those four places, which takes the string out of the tracker. The report is upstream's; the string is leaked in both builds and listed in neither. Should upstream free these strings one day, the calls go away with the leak.
+

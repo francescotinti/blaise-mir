@@ -28,6 +28,10 @@ type
     WantLines: Boolean;
     WantVars: Boolean;            { the function is to say where each variable
                                     of the source lives }
+    { Leaks are tracked (upstream's --debug): every object made by name is
+      told to the runtime, with the unit and the line that made it. }
+    TrackLeaks: Boolean;
+    LeakUnit: string;
     { The label of the pooled literal AValue, '' when there is none. }
     function StringLabel(const AValue: string): string; virtual;
     function HasSymbol(const AName: string): Boolean; virtual;
@@ -253,6 +257,7 @@ type
     function ThreadAddr(const AName: string): TMirOperand;
     function PlaceHolds(AType: TTypeDesc; AIsClassAccess: Boolean): Boolean;
     function FreshString(AReg: Int): TMirOperand;
+    procedure LoseFresh(const AOp: TMirOperand);
     { Defined by the layers above, which call one another. }
     function LowerExpr(AExpr: TASTExpr): TMirOperand; virtual; abstract;
     function IsFieldPlace(AExpr: TASTExpr): Boolean; virtual; abstract;
@@ -1731,6 +1736,19 @@ function TLowerBase.FreshString(AReg: Int): TMirOperand;
 begin
   B.Retain(akString, B.R(AReg, mtPtr));
   Result := B.R(AReg, mtPtr);
+end;
+
+{ A string the runtime made and upstream never gives back was never counted
+  in upstream's code, so its leak tracker never saw it; here FreshString
+  counted it, and the tracker took note.  Where such a string is lost as
+  upstream loses it, a build that tracks leaks takes it out of the tracker,
+  so that the report names what upstream's report names.  To be called right
+  after the LowerExpr that returned AOp. }
+procedure TLowerBase.LoseFresh(const AOp: TMirOperand);
+begin
+  if (FEnv <> nil) and FEnv.TrackLeaks and FOwned and FFresh and AOp.IsReg and
+     (AOp.Typ = mtPtr) then
+    B.Call('_LeakTrackString', mtVoid, [AOp, B.Imm(0, mtI64)]);
 end;
 
 constructor TMirSection.Create();
