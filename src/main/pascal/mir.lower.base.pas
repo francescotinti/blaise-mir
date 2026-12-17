@@ -238,6 +238,7 @@ function KindOf(AType: TTypeDesc): TValKind;
 function IsPlainRecord(AType: TTypeDesc): Boolean;
 function IsMethodPtr(AType: TTypeDesc): Boolean;
 function IsIntf(AType: TTypeDesc): Boolean;
+function IsBigSet(AType: TTypeDesc): Boolean;
 function IsPlainStaticArray(AType: TTypeDesc): Boolean;
 function IsRefProc(AType: TTypeDesc): Boolean;
 function EnvOnlySelf(ADecl: TMethodDecl): Boolean;
@@ -327,9 +328,20 @@ begin
   Result := (AType <> nil) and (AType.Kind = tyInterface);
 end;
 
-{ A fixed array of integers, Booleans or raw pointers: a block of bytes. }
+{ A set of more than 64 members: a bitmap of up to 32 bytes the runtime
+  works on, held and passed as a fixed array of bytes is. }
+function IsBigSet(AType: TTypeDesc): Boolean;
+begin
+  Result := (AType <> nil) and (AType.Kind = tySet) and TSetTypeDesc(AType).IsJumbo();
+end;
+
+{ A fixed array of integers, Booleans or raw pointers: a block of bytes.
+  A set of more than 64 members is one too: a block of the frame, copied
+  by the routine that takes it, returned through the caller's buffer. }
 function IsPlainStaticArray(AType: TTypeDesc): Boolean;
 begin
+  if IsBigSet(AType) then
+    Exit(True);
   Result := (AType <> nil) and (AType.Kind = tyStaticArray) and
     (ElemTypeOf(AType) <> nil) and
     ((KindOf(ElemTypeOf(AType)) <> vkNone) or IsPlainRecord(ElemTypeOf(AType))) and
@@ -392,6 +404,38 @@ begin
   Result := '_FieldCleanup_' + CodegenMangle(TRecordTypeDesc(ADecl.EnvType).Name);
 end;
 
+{ The counted fields of the record AType standing ABase bytes into a block,
+  added to AList as AddRecordFields has them; False for a record with a
+  field counted in a way that is not handled. }
+function FlatRecordFields(AType: TTypeDesc; ABase: Int; var AList: string): Boolean;
+var
+  I: Int;
+  F: TFieldInfo;
+  RT: TRecordTypeDesc;
+begin
+  Result := True;
+  RT := TRecordTypeDesc(AType);
+  for I := 0 to RT.Fields.Count - 1 do
+  begin
+    F := TFieldInfo(RT.Fields.Items[I]);
+    if (F.TypeDesc = nil) or not ArcTypeHasManagedContent(F.TypeDesc) then
+      Continue;
+    if F.TypeDesc.Kind = tyRecord then
+    begin
+      if F.IsWeak or F.IsUnretained or
+         not FlatRecordFields(F.TypeDesc, ABase + F.Offset, AList) then
+        Exit(False);
+      Continue;
+    end;
+    if (not IsManaged(F.TypeDesc)) or F.IsWeak or F.IsUnretained or
+       ArcTypeIsRefClosure(F.TypeDesc) or (((ABase + F.Offset) mod 8) <> 0) then
+      Exit(False);
+    if AList <> '' then
+      AList := AList + ' ';
+    AList := AList + MirArcKindName(ArcKindOf(F.TypeDesc)) + ' ' + IntToStr(ABase + F.Offset);
+  end;
+end;
+
 { For a fixed array of objects or strings that is not too long: its elements
   as the counted fields of a record, in order, which is how upstream walks
   them when the routine ends.  '' for any other type. }
@@ -404,6 +448,34 @@ begin
   if (AType = nil) or (AType.Kind <> tyStaticArray) then
     Exit;
   E := ElemTypeOf(AType);
+  if (E <> nil) and (E.Kind = tyRecord) and ArcTypeHasManagedContent(E) and (E.RawSize() > 0) and
+     ((E.RawSize() mod 8) = 0) then
+  begin
+    { records that hold counted fields: every element's, where they stand }
+    N := AType.RawSize() div E.RawSize();
+    if (N < 1) or (N > 64) then
+      Exit;
+    for I := 0 to N - 1 do
+      if not FlatRecordFields(E, I * E.RawSize(), Result) then
+        Exit('');
+    if MirFieldCount(Result) > 128 then
+      Result := '';
+    Exit;
+  end;
+  if (E <> nil) and (E.Kind = tyDynArray) and (E.RawSize() = 8) and
+     (ElemTypeOf(E) <> nil) and not ArcTypeHasManagedContent(ElemTypeOf(E)) then
+  begin
+    N := AType.RawSize() div 8;
+    if (N < 1) or (N > 64) then
+      Exit;
+    for I := 0 to N - 1 do
+    begin
+      if I > 0 then
+        Result := Result + ' ';
+      Result := Result + MirArcKindName(akDynArray) + ' ' + IntToStr(I * 8);
+    end;
+    Exit;
+  end;
   if (E = nil) or not (E.Kind in [tyClass, tyString]) or (E.RawSize() <> 8) then
     Exit;
   N := AType.RawSize() div 8;
@@ -1148,6 +1220,14 @@ procedure TLowerBase.StoreAt(AAddr: TMirOperand; AType: TTypeDesc; AValue: TMirO
 var
   Want, Stored: TMirType;
 begin
+  if IsBigSet(AType) then
+  begin
+    { a set of more than 64 members: its bytes }
+    if AValue.Typ <> mtPtr then
+      Unsupported(AWhat + ' of a set from something that is not one');
+    B.Call('memcpy', mtVoid, [AAddr, AValue, B.Imm(AType.RawSize(), mtI64)]);
+    Exit;
+  end;
   Want := ValueType(AType, AWhat);
   if AValue.Typ <> Want then
     Unsupported(AWhat + ' with a conversion from ' + MirTypeName(AValue.Typ) +

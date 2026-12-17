@@ -1324,3 +1324,14 @@ Programmi di prova: `closureret`, `closurenil`, `closurefld`, `stringpin`, `fiel
 Nelle due suite: 30 routine rimaste a upstream (20 + 10).
 
 Programmi di prova: `refargs2`, `strfieldchar`, `recvhold`. Catena completa verde (105 programmi); un'attesa dei test d'unità aggiornata.
+
+## 70. Insiemi oltre 64 membri, array fissi di record contati (17 dicembre 2026)
+
+- **Insiemi di più di 64 membri** (`set of Byte`): una mappa di bit di al più 32 byte, trattata come un array fisso di byte (`IsBigSet`, accolto da `IsPlainStaticArray`): blocco del frame azzerato per una locale, copia propria per un parametro per valore o `const`, risultato nel blocco del chiamante. `LowerBigSet` dà l'indirizzo della mappa: un letterale è costruito membro per membro con `_SetInclude`, un'unione va in un blocco suo con `_SetUnion`, il resto è il posto della variabile, del campo o del risultato. `in` chiama `_SetIn`, e dà falso oltre la larghezza. Differenza e intersezione restano rifiutate.
+- **Array fissi locali di record con campi contati** e **di array dinamici**: `CountedArrayFields` elenca i campi contati di ogni elemento, e tutto il resto (blocco azzerato, rilascio all'uscita e sotto eccezione) era già lì.
+- **Array che è elemento di un altro array**: letto (`Table[K][J]`) attraverso `ArrayStorage`; scritto, con l'array interno letto una volta sola prima di indice e valore, come upstream.
+- **Elemento contato passato per riferimento** (`Wipe(Table[K])`, `Swap(Names[0], Dyn[1])`).
+
+Nelle due suite: 16 routine rimaste a upstream (9 + 7): closure e routine annidate (11), `for … in` (2), tipi locali (1), più due da rimisurare.
+
+Programmi di prova: `bigsets`, `recarr2`, `elemrefs`. Catena completa verde (108 programmi).

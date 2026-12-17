@@ -1033,6 +1033,17 @@ var
   ArrT: TTypeDesc;
   IsCall: Boolean;
 begin
+  if IsBigSet(AParam.ResolvedType) then
+  begin
+    { a set of more than 64 members: where its bitmap is }
+    if AParam.IsVarParam or AParam.IsOutParam or (not IsBigSet(AExpr.ResolvedType)) or
+       (AExpr.ResolvedType.RawSize() <> AParam.ResolvedType.RawSize()) then
+      Unsupported('set argument to ' + AName + ' of a kind not covered');
+    Result := ArrayStorage(AExpr, ArrT);
+    if (not Result.IsReg) or (Result.Typ <> mtPtr) then
+      Unsupported('set argument to ' + AName + ' of a kind not covered');
+    Exit;
+  end;
   if (AExpr.ResolvedType = nil) or not IsPlainStaticArray(AExpr.ResolvedType) or
      (AExpr.ResolvedType.RawSize() <> AParam.ResolvedType.RawSize()) or
      (ElemTypeOf(AExpr.ResolvedType) = nil) or (ElemTypeOf(AParam.ResolvedType) = nil) or
@@ -1095,16 +1106,20 @@ begin
   if (AExpr is TStringSubscriptExpr) and (TStringSubscriptExpr(AExpr).IndexExpr <> nil) and
      (TStringSubscriptExpr(AExpr).StrExpr.ResolvedType <> nil) and
      ((TStringSubscriptExpr(AExpr).StrExpr.ResolvedType.Kind = tyDynArray) or
-      IsPlainStaticArray(TStringSubscriptExpr(AExpr).StrExpr.ResolvedType)) then
+      IsPlainStaticArray(TStringSubscriptExpr(AExpr).StrExpr.ResolvedType) or
+      (CountedArrayFields(TStringSubscriptExpr(AExpr).StrExpr.ResolvedType) <> '')) then
   begin
-    { an element of an array of plain values: its address, the index
-      checked as for a read }
+    { an element of an array: its address, the index checked as for a
+      read; a counted one too, which the routine called keeps the count of }
     ElT := ElemTypeOf(TStringSubscriptExpr(AExpr).StrExpr.ResolvedType);
     if (ElT <> nil) and (ElT.Kind = tyRecord) then
     begin
       { a record of the array: where it is }
       if ElT <> AParam.ResolvedType then
         Unsupported('argument passed by reference to ' + AName + ' as another type');
+    end
+    else if (ElT <> nil) and IsManaged(ElT) and (ElT = AParam.ResolvedType) then
+    begin
     end
     else if (ElT = nil) or (AParam.ResolvedType = nil) or IsManaged(ElT) or
        (KindOf(ElT) = vkNone) or (ElT.Kind <> AParam.ResolvedType.Kind) or
