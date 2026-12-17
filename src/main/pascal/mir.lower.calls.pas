@@ -265,9 +265,7 @@ begin
           Fld := V.Reg;
         Reg := B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(Fld, mtPtr), B.Imm(8, mtPtr)), mtPtr));
         B.Retain(akClass, B.R(Reg, mtPtr));
-        FStmtHeld.Add(NewTempKind(B.R(Reg, mtPtr), akClass));
-        SetLength(FStmtKinds, FStmtHeld.Count);
-        FStmtKinds[FStmtHeld.Count - 1] := akClass;
+        HoldKindForStatement(B.R(Reg, mtPtr), akClass);
         Ops.Insert(0, B.R(Reg, mtPtr));
         Callee := B.R(B.Load(mtPtr, B.R(Fld, mtPtr)), mtPtr);
       end
@@ -774,9 +772,7 @@ end;
   aside for it (AViaSlot), as upstream has it. }
 procedure TLowerCalls.HoldEnv(AEnv: Int);
 begin
-  FStmtHeld.Add(NewTempKind(B.R(AEnv, mtPtr), akClass));
-  SetLength(FStmtKinds, FStmtHeld.Count);
-  FStmtKinds[FStmtHeld.Count - 1] := akClass;
+  HoldKindForStatement(B.R(AEnv, mtPtr), akClass);
 end;
 
 { Obj.Field(Args), the field a closure: the field's place is taken before

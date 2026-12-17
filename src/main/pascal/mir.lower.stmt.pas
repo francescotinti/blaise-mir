@@ -27,6 +27,9 @@ type
     procedure LowerFor(AStmt: TForStmt);
     procedure LowerCaseStmt(AStmt: TCaseStmt);
     procedure NoteLoop;
+    function DeferHeld(ACond: TASTExpr; ALoop: Boolean; out ASaved: Int): Boolean;
+    function HoldsLost(AStmt: TASTStmt): Boolean;
+    procedure EndDeferred(ADeferred: Boolean; ASaved: Int);
     procedure PopExcFrame;
     procedure LeaveTries(ADepth: Int);
     procedure LowerFinally(ABody: TCompoundStmt);
@@ -1135,7 +1138,8 @@ var
   GetE, MoveN, Cur: TMethodDecl;
   CurT: TTypeDesc;
   Head, Body, Done: string;
-  IsRec: Boolean;
+  IsRec, Raw, GlobRec: Boolean;
+  DestReg: Int;
 begin
   GetE := TMethodDecl(AStmt.GetEnumDecl);
   MoveN := TMethodDecl(AStmt.MoveNextDecl);
@@ -1147,13 +1151,41 @@ begin
     loop's variable itself, which gives up what it held first }
   IsRec := (CurT <> nil) and (CurT.Kind = tyRecord) and (not AStmt.VarIsGlobal) and
     (V <> nil) and (V.Desc = CurT) and V.ByRef and (V.Slot = '') and (not V.IsConst);
-  if IsRec then
+  { the same in the program's own statements, where the loop's variable and
+    the enumerator's are both module-level }
+  GlobRec := (CurT <> nil) and (CurT.Kind = tyRecord) and AStmt.VarIsGlobal and (V = nil) and
+    (E = nil) and (FSection <> nil) and (AStmt.ResolvedVarType = CurT) and
+    (AStmt.EnumVarName <> '') and (GetE.ResolvedReturnType <> nil) and
+    (GetE.ResolvedReturnType.Kind = tyClass);
+  if GlobRec then
+    IsRec := True;
+  { an untyped pointer into a variable that holds an object (a TObjectList's
+    enumerator): upstream writes the pointer there as it is, with no
+    reference taken and none given back for what the variable held, and
+    releases the variable on the way out as it does any local }
+  Raw := (not IsRec) and (not GlobRec) and (CurT <> nil) and (CurT.Kind = tyPointer) and (not AStmt.VarIsGlobal) and
+    (V <> nil) and (V.Desc <> nil) and (V.Desc.Kind = tyClass) and (V.Slot <> '') and
+    (not V.ByRef) and (not V.IsConst);
+  if GlobRec then
+  else if IsRec then
   begin
     if (E = nil) or (E.Slot = '') or E.ByRef or (E.Desc = nil) or (E.Desc.Kind <> tyClass) then
       Unsupported('for-in over an enumerator of a kind not covered');
   end
-  else if AStmt.VarIsGlobal or (V = nil) or V.ByRef or (V.Desc = nil) or
-     (E = nil) or (E.Slot = '') or E.ByRef or (E.Desc = nil) or (E.Desc.Kind <> tyClass) or
+  else if Raw then
+  begin
+    if (E = nil) or (E.Slot = '') or E.ByRef or (E.Desc = nil) or (E.Desc.Kind <> tyClass) then
+      Unsupported('for-in over an enumerator that is not an object kept in a local');
+  end
+  else if AStmt.VarIsGlobal then
+    Unsupported('for-in over an enumerator, into a variable that is not a local')
+  else if (E = nil) or (E.Slot = '') or E.ByRef or (E.Desc = nil) or (E.Desc.Kind <> tyClass) then
+    Unsupported('for-in over an enumerator that is not an object kept in a local')
+  else if (V <> nil) and (V.Desc <> nil) and (CurT <> nil) and
+     ((KindOf(V.Desc) <> KindOf(CurT)) or (IsManaged(V.Desc) <> IsManaged(CurT))) then
+    Unsupported('for-in over an enumerator whose current value, a ' + CurT.Name +
+      ', is not of the kind of the variable, a ' + V.Desc.Name)
+  else if (V = nil) or V.ByRef or (V.Desc = nil) or
      (CurT = nil) or (CurT.Kind in [tyRecord, tyInterface, tyStaticArray]) or
      IsMethodPtr(CurT) or IsRefProc(CurT) or (KindOf(CurT) = vkNone) or
      (KindOf(V.Desc) <> KindOf(CurT)) or (IsManaged(V.Desc) <> IsManaged(CurT)) or
@@ -1169,7 +1201,7 @@ begin
   if FOwned then
   begin
     CV := FindVar(AStmt.CollVarName);
-    if (AStmt.CollVarName = '') or (CV = nil) or (CV.Slot = '') or CV.ByRef then
+    if GlobRec or (AStmt.CollVarName = '') or (CV = nil) or (CV.Slot = '') or CV.ByRef then
       Unsupported('for-in over a collection a call returned, with nowhere to keep it');
     Coll := B.R(B.Copy(mtPtr, Coll), mtPtr);
     WriteVar(CV, Dup(Coll), True, 'for-in');
@@ -1177,22 +1209,40 @@ begin
   Res := LowerCall(GetE, FNoArgs, GetE.Name, Coll, GetE.VTableSlot >= 0);
   if (Res = nil) or (Res.Typ <> mtPtr) then
     Unsupported('for-in over an enumerator of a kind not covered');
-  WriteVar(E, Res, True, 'for-in');
+  if GlobRec then
+    StoreAt(GlobalAddr(AStmt.EnumVarName), GetE.ResolvedReturnType, Res, True, False, 'for-in')
+  else
+    WriteVar(E, Res, True, 'for-in');
   Head := NewLabel('ficond');
   Body := NewLabel('fibody');
   Done := NewLabel('fiend');
   Jump(Head);
   StartBlock(Head);
-  Res := LowerCall(MoveN, FNoArgs, MoveN.Name, ReadVar(E), MoveN.VTableSlot >= 0);
+  if GlobRec then
+    Res := LowerCall(MoveN, FNoArgs, MoveN.Name,
+      B.R(B.Load(mtPtr, GlobalAddr(AStmt.EnumVarName)), mtPtr), MoveN.VTableSlot >= 0)
+  else
+    Res := LowerCall(MoveN, FNoArgs, MoveN.Name, ReadVar(E), MoveN.VTableSlot >= 0);
   if Res = nil then
     Unsupported('for-in over an enumerator of a kind not covered');
   Branch(B.R(B.Compare(moICmp, mcNe, Res, B.Imm(0, Res.Typ)), mtI8), Body, Done);
   StartBlock(Body);
   if IsRec then
   begin
-    FRecDestReg := V.Reg;
-    Res := LowerCall(Cur, FNoArgs, Cur.Name, ReadVar(E), Cur.VTableSlot >= 0);
-    if (FRecDestReg >= 0) or (Res = nil) or (not Res.IsReg) or (Res.Reg <> V.Reg) then
+    if GlobRec then
+    begin
+      DestReg := B.Copy(mtPtr, GlobalAddr(AStmt.VarName));
+      FRecDestReg := DestReg;
+      Res := LowerCall(Cur, FNoArgs, Cur.Name,
+        B.R(B.Load(mtPtr, GlobalAddr(AStmt.EnumVarName)), mtPtr), Cur.VTableSlot >= 0);
+    end
+    else
+    begin
+      DestReg := V.Reg;
+      FRecDestReg := DestReg;
+      Res := LowerCall(Cur, FNoArgs, Cur.Name, ReadVar(E), Cur.VTableSlot >= 0);
+    end;
+    if (FRecDestReg >= 0) or (Res = nil) or (not Res.IsReg) or (Res.Reg <> DestReg) then
       Unsupported('for-in over an enumerator of a kind not covered');
   end
   else
@@ -1200,8 +1250,15 @@ begin
     Res := LowerCall(Cur, FNoArgs, Cur.Name, ReadVar(E), Cur.VTableSlot >= 0);
     if Res = nil then
       Unsupported('for-in over an enumerator of a kind not covered');
-    { what the enumerator hands over is the variable's: no reference more }
-    WriteVar(V, Res, IsManaged(CurT), 'for-in');
+    if Raw then
+    begin
+      if Res.Typ <> mtPtr then
+        Unsupported('for-in over an enumerator of a kind not covered');
+      B.Store(mtPtr, Res, AddrOf(V));
+    end
+    else
+      { what the enumerator hands over is the variable's: no reference more }
+      WriteVar(V, Res, IsManaged(CurT), 'for-in');
   end;
   FBreakTo.Add(Done);
   FContinueTo.Add(Head);
@@ -1639,6 +1696,128 @@ procedure TLowerStmt.NoteLoop;
 begin
   SetLength(FLoopTry, FBreakTo.Count);
   FLoopTry[FBreakTo.Count - 1] := FTries.Count;
+  SetLength(FLoopHeld, FBreakTo.Count);
+  FLoopHeld[FBreakTo.Count - 1] := FHeldBase;
+end;
+
+{ The temporaries a condition held, once its value is known.  Upstream
+  releases them before the branch only when the condition is one it expects
+  to hold something (ExprMayDeferTransientBase); what any other condition
+  held it releases where the whole statement ends in the text.  So a loop
+  writes over the one of the turn before without releasing it, and a jump
+  out of the statement loses it.  True when they are kept that way: the
+  statements inside then leave them alone, and EndDeferred releases them.
+
+  Upstream's unwinder releases such a temporary only when the fault is
+  between the place in the text where it was stored and the place where it
+  is released.  A loop's body is written before its condition, so nothing
+  in the body is between them: once the condition is known the value goes
+  to a slot the unwinder does not know.  The arms of an if are between
+  them; but a raise statement written in them takes the temporary out of
+  the unwinder's hands for the whole statement (see HoldsLost). }
+function TLowerStmt.DeferHeld(ACond: TASTExpr; ALoop: Boolean; out ASaved: Int): Boolean;
+var
+  I, V: Int;
+  Slot, Yes, No: string;
+begin
+  ASaved := FHeldBase;
+  Result := (FStmtHeld.Count > FHeldBase) and not ExprMayDeferTransientBase(ACond);
+  if not Result then
+  begin
+    EndFullExpression();
+    Exit;
+  end;
+  if ALoop then
+    for I := FHeldBase to FStmtHeld.Count - 1 do
+      if FHeldPlain.Strings[I] = '' then
+      begin
+        { a turn that did not reach the operand keeps what the one before
+          left }
+        Slot := NewPlainHold();
+        FHeldPlain.Strings[I] := Slot;
+        Yes := NewLabel('held');
+        No := NewLabel('kept');
+        V := B.Load(mtPtr, B.R(B.SlotAddr(FStmtHeld.Strings[I]), mtPtr));
+        Branch(B.R(B.Compare(moICmp, mcNe, B.R(V, mtPtr), B.Imm(0, mtPtr)), mtI8), Yes, No);
+        StartBlock(Yes);
+        V := B.Load(mtPtr, B.R(B.SlotAddr(FStmtHeld.Strings[I]), mtPtr));
+        B.Store(mtPtr, B.R(V, mtPtr), B.R(B.SlotAddr(Slot), mtPtr));
+        B.Store(mtPtr, B.Imm(0, mtPtr), B.R(B.SlotAddr(FStmtHeld.Strings[I]), mtPtr));
+        Jump(No);
+        StartBlock(No);
+      end;
+  FHeldBase := FStmtHeld.Count;
+end;
+
+procedure TLowerStmt.EndDeferred(ADeferred: Boolean; ASaved: Int);
+var
+  I, P, V: Int;
+begin
+  if not ADeferred then
+    Exit;
+  for I := FHeldBase - 1 downto ASaved do
+    if FHeldPlain.Strings[I] <> '' then
+    begin
+      P := B.SlotAddr(FHeldPlain.Strings[I]);
+      V := B.Load(mtPtr, B.R(P, mtPtr));
+      B.Store(mtPtr, B.Imm(0, mtPtr), B.R(P, mtPtr));
+      B.Release(FStmtKinds[I], B.R(V, mtPtr));
+    end;
+  FHeldBase := ASaved;
+  EndFullExpression();
+end;
+
+{ Whether a raise statement is written in AStmt.  Upstream ends at each
+  one every stretch of the text in which its unwinder releases a temporary
+  an enclosing statement keeps, and marks the stretch as releasing nothing:
+  so a temporary an if keeps to its end is never given back by the unwinder
+  when one of its arms holds a raise, wherever the fault is.  A bare raise,
+  which sends on the exception being handled, ends nothing. }
+function TLowerStmt.HoldsLost(AStmt: TASTStmt): Boolean;
+var
+  I: Int;
+begin
+  Result := False;
+  if AStmt = nil then
+    Exit;
+  if AStmt is TRaiseStmt then
+    Exit(TRaiseStmt(AStmt).Expr <> nil);
+  if AStmt is TCompoundStmt then
+  begin
+    for I := 0 to TCompoundStmt(AStmt).Stmts.Count - 1 do
+      if HoldsLost(TASTStmt(TCompoundStmt(AStmt).Stmts.Items[I])) then
+        Exit(True);
+  end
+  else if AStmt is TIfStmt then
+    Result := HoldsLost(TIfStmt(AStmt).ThenStmt) or HoldsLost(TIfStmt(AStmt).ElseStmt)
+  else if AStmt is TWhileStmt then
+    Result := HoldsLost(TWhileStmt(AStmt).Body)
+  else if AStmt is TRepeatStmt then
+    Result := HoldsLost(TRepeatStmt(AStmt).Body)
+  else if AStmt is TForStmt then
+    Result := HoldsLost(TForStmt(AStmt).Body)
+  else if AStmt is TForInStmt then
+    Result := HoldsLost(TForInStmt(AStmt).Body)
+  else if AStmt is TCaseStmt then
+  begin
+    for I := 0 to TCaseStmt(AStmt).Branches.Count - 1 do
+      if HoldsLost(TCaseBranch(TCaseStmt(AStmt).Branches.Items[I]).Stmt) then
+        Exit(True);
+    Result := HoldsLost(TCaseStmt(AStmt).ElseStmt);
+  end
+  else if AStmt is TTryFinallyStmt then
+    Result := HoldsLost(TTryFinallyStmt(AStmt).TryBody) or
+      HoldsLost(TTryFinallyStmt(AStmt).FinallyBody)
+  else if AStmt is TTryExceptStmt then
+  begin
+    if HoldsLost(TTryExceptStmt(AStmt).TryBody) or HoldsLost(TTryExceptStmt(AStmt).ElseBody) or
+       HoldsLost(TTryExceptStmt(AStmt).ExceptBody) then
+      Exit(True);
+    if TTryExceptStmt(AStmt).Handlers <> nil then
+      for I := 0 to TTryExceptStmt(AStmt).Handlers.Count - 1 do
+        if HoldsLost(TExceptHandlerClause(TTryExceptStmt(AStmt).Handlers.Items[I]).Body) then
+          Exit(True);
+  end;
 end;
 
 procedure TLowerStmt.PopExcFrame;
@@ -1996,7 +2175,7 @@ procedure TLowerStmt.LowerRaise(AStmt: TRaiseStmt);
 var
   E: TMirOperand;
   V: TLocal;
-  Cur: Int;
+  Cur, I: Int;
   Fetch, Send: string;
   GAddr: Int;
 begin
@@ -2052,7 +2231,7 @@ begin
   finally
     FNoRecvHold := False;
   end;
-  if FStmtHeld.Count > 0 then
+  if FStmtHeld.Count > FHeldBase then
     Unsupported('raise of a value read through a temporary');
   if not FOwned then
     B.Retain(akClass, E);
@@ -2090,8 +2269,8 @@ var
   Call: TProcCall;
   MS: TMethodCallStmt;
   Base: TFieldInfo;
-  Own: Boolean;
-  RecMark, RecIdx: Int;
+  Own, Deferred: Boolean;
+  RecMark, RecIdx, HeldSaved: Int;
 begin
   if AStmt = nil then
     Exit;
@@ -2124,8 +2303,15 @@ begin
   else if AStmt is TIfStmt then
   begin
     RecMark := FRecLive.Count;
-    Cond := LowerCondition(TIfStmt(AStmt).Condition);
-    EndFullExpression();
+    Own := FHoldPlain;
+    FHoldPlain := (not ExprMayDeferTransientBase(TIfStmt(AStmt).Condition)) and
+      (HoldsLost(TIfStmt(AStmt).ThenStmt) or HoldsLost(TIfStmt(AStmt).ElseStmt));
+    try
+      Cond := LowerCondition(TIfStmt(AStmt).Condition);
+    finally
+      FHoldPlain := Own;
+    end;
+    Deferred := DeferHeld(TIfStmt(AStmt).Condition, False, HeldSaved);
     { what a record the condition's calls returned holds is given up before
       the branch, as upstream gives it up once the comparison is made: a
       jump out of either arm then leaves nothing behind.  Not what a call
@@ -2153,6 +2339,7 @@ begin
       Jump(Join);
     end;
     StartBlock(Join);
+    EndDeferred(Deferred, HeldSaved);
   end
   else if AStmt is TForInStmt then
     LowerForInString(TForInStmt(AStmt))
@@ -2164,7 +2351,7 @@ begin
     Jump(Head);
     StartBlock(Head);
     Cond := LowerCondition(TWhileStmt(AStmt).Condition);
-    EndFullExpression();
+    Deferred := DeferHeld(TWhileStmt(AStmt).Condition, True, HeldSaved);
     Branch(Cond, Body, Done);
     StartBlock(Body);
     FBreakTo.Add(Done);
@@ -2175,6 +2362,7 @@ begin
     FContinueTo.Delete(FContinueTo.Count - 1);
     Jump(Head);
     StartBlock(Done);
+    EndDeferred(Deferred, HeldSaved);
   end
   else if AStmt is TRepeatStmt then
   begin
@@ -2192,9 +2380,10 @@ begin
     Jump(Head);
     StartBlock(Head);
     Cond := LowerCondition(TRepeatStmt(AStmt).Condition);
-    EndFullExpression();
+    Deferred := DeferHeld(TRepeatStmt(AStmt).Condition, True, HeldSaved);
     Branch(Cond, Done, Body);
     StartBlock(Done);
+    EndDeferred(Deferred, HeldSaved);
   end
   else if AStmt is TForStmt then
     LowerFor(TForStmt(AStmt))
@@ -2208,6 +2397,7 @@ begin
       Unsupported('Exit with a value the analyser did not lower');
     if FInFinally > 0 then
       Unsupported('Exit inside a finally block');
+    AbandonHeld(0);
     LeaveTries(0);
     Jump('exit');
   end
@@ -2217,6 +2407,7 @@ begin
       Unsupported('Break outside a loop');
     if (FInFinally > 0) and (FBreakTo.Count <= FFinallyLoops) then
       Unsupported('Break out of a finally block');
+    AbandonHeld(FLoopHeld[FBreakTo.Count - 1]);
     LeaveTries(FLoopTry[FBreakTo.Count - 1]);
     Jump(FBreakTo.Strings[FBreakTo.Count - 1]);
   end
@@ -2226,6 +2417,7 @@ begin
       Unsupported('Continue outside a loop');
     if (FInFinally > 0) and (FBreakTo.Count <= FFinallyLoops) then
       Unsupported('Continue out of a finally block');
+    AbandonHeld(FLoopHeld[FBreakTo.Count - 1]);
     LeaveTries(FLoopTry[FBreakTo.Count - 1]);
     Jump(FContinueTo.Strings[FContinueTo.Count - 1]);
   end
@@ -2418,7 +2610,7 @@ begin
   else
     Unsupported('statement ' + AStmt.ClassName);
   { a simple statement is done: a compound one has let go already }
-  if FStmtHeld.Count > 0 then
+  if FStmtHeld.Count > FHeldBase then
     EndFullExpression();
 end;
 
