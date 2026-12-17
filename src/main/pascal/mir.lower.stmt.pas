@@ -874,8 +874,11 @@ begin
   end;
   if (Hook = '?') and (ArcScopeExitReleaseKind(Elem) = arkAggregate) and (FEnv <> nil) then
   begin
-    { records with counted fields: the routine upstream made for them }
-    Hook := FEnv.ElemHook(FFunc.Name);
+    { elements with counted content: a routine made for their type; else
+      the one upstream made for them }
+    Hook := FEnv.OwnElemHook(Elem);
+    if Hook = '' then
+      Hook := FEnv.ElemHook(FFunc.Name);
     if (Hook = '') and (Elem.Kind = tyRecord) then
       { more than one in this routine: the one made for this shape }
       Hook := FEnv.ElemHookFor(FFunc.Name,

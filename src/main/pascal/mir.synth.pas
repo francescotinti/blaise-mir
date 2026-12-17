@@ -53,6 +53,12 @@ type
 { A routine that is all section and no statements. }
 function SynthPlain(APlan: TSectionPlan): TMirFunction;
 
+{ The routine the runtime calls with the elements of an array it resizes or
+  copies, when they hold counted values: ACount elements of AElem from
+  AData on take a reference each (AMode <> 0) or give theirs up (upstream's
+  EmitDynElemHooks). }
+function SynthElemHook(const ASymbol: string; AElem: TTypeDesc): TMirFunction;
+
 { What a thread does as it ends with its copy of a thread variable of AType
   at ALabel (an interface's: its object word's): the copy is nil first,
   then what it held is given up (upstream's EmitThreadVarFini). }
@@ -79,6 +85,8 @@ type
     B: TMirBuilder;
     Base: Int;
     NilFirst: Boolean;   { the word is nil before what it held is given up }
+    NoZero: Boolean;     { the word keeps what it held, released }
+    Retain: Boolean;     { the walk takes references, where it would give them up }
     function Place(AOffset: Int): Int;
     procedure ReleaseAt(AOffset: Int; AKind: TMirArcKind);
     procedure WalkRecord(AType: TRecordTypeDesc; AOffset: Int);
@@ -112,6 +120,16 @@ var
   A, V: Int;
 begin
   A := Place(AOffset);
+  if Retain then
+  begin
+    B.Retain(AKind, B.R(B.Load(mtPtr, B.R(A, mtPtr)), mtPtr));
+    Exit;
+  end;
+  if NoZero then
+  begin
+    B.Release(AKind, B.R(B.Load(mtPtr, B.R(A, mtPtr)), mtPtr));
+    Exit;
+  end;
   if NilFirst then
   begin
     V := B.Load(mtPtr, B.R(A, mtPtr));
@@ -161,7 +179,9 @@ begin
       Continue;
     if F.IsWeak then
     begin
-      B.Call('_WeakClear', mtVoid, [B.R(Place(AOffset + F.Offset), mtPtr)]);
+      { a weak field holds no reference to take }
+      if not Retain then
+        B.Call('_WeakClear', mtVoid, [B.R(Place(AOffset + F.Offset), mtPtr)]);
       Continue;
     end;
     { an interface: the object, its first word }
@@ -340,6 +360,7 @@ begin
           try
             W.B := B;
             W.Base := B.SymAddr(Op.A);
+            W.NoZero := True;    { upstream's walk at the program's end leaves the words }
             W.WalkManaged(Op.Ty, 0);
           finally
             W.Free();
@@ -374,6 +395,55 @@ begin
     B.StartBlock('exit');
     B.RetVoid();
   finally
+    B.Free();
+  end;
+end;
+
+function SynthElemHook(const ASymbol: string; AElem: TTypeDesc): TMirFunction;
+var
+  B: TMirBuilder;
+  P, N, M, Cur, Left, Mode: Int;
+  W: TCleanupWalk;
+begin
+  Result := TMirFunction.Create(ASymbol, mtVoid);
+  B := TMirBuilder.Create(Result);
+  W := TCleanupWalk.Create();
+  try
+    P := B.AddParam(mtPtr);
+    N := B.AddParam(mtI64);
+    M := B.AddParam(mtI64);
+    B.StartBlock('entry');
+    Cur := B.Copy(mtPtr, B.R(P, mtPtr));
+    Left := B.Copy(mtI64, B.R(N, mtI64));
+    { the mode is a 32-bit value }
+    Mode := B.Convert(moTrunc, mtI32, B.R(M, mtI64));
+    B.Br('head');
+    B.StartBlock('head');
+    B.CondBr(B.R(B.Compare(moICmp, mcSGt, B.R(Left, mtI64), B.Imm(0, mtI64)), mtI8),
+      'body', 'exit');
+    B.StartBlock('body');
+    B.CondBr(B.R(B.Compare(moICmp, mcNe, B.R(Mode, mtI32), B.Imm(0, mtI32)), mtI8),
+      'take', 'give');
+    W.B := B;
+    W.Base := Cur;
+    B.StartBlock('take');
+    W.Retain := True;
+    W.WalkManaged(AElem, 0);
+    B.Br('next');
+    B.StartBlock('give');
+    W.Retain := False;
+    W.NoZero := True;
+    W.WalkManaged(AElem, 0);
+    B.Br('next');
+    B.StartBlock('next');
+    B.CopyTo(Cur, mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(Cur, mtPtr),
+      B.Imm(AElem.RawSize(), mtPtr)), mtPtr));
+    B.CopyTo(Left, mtI64, B.R(B.Binary(moSub, mtI64, B.R(Left, mtI64), B.Imm(1, mtI64)), mtI64));
+    B.Br('head');
+    B.StartBlock('exit');
+    B.RetVoid();
+  finally
+    W.Free();
     B.Free();
   end;
 end;
@@ -446,7 +516,6 @@ begin
       try
         W.B := B;
         W.Base := A;
-        W.NilFirst := True;
         W.WalkManaged(AType, 0);
       finally
         W.Free();

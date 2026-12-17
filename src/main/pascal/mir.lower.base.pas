@@ -41,6 +41,9 @@ type
       counted fields as TMirSlot.Fields lists them), among the routines
       upstream's body of ARoutine names; '' when none is certain. }
     function ElemHookFor(const ARoutine, AShape: string): string; virtual;
+    { A routine of the program's own for the elements of type AElem, made
+      once the routines are lowered; '' when there will be none. }
+    function OwnElemHook(AElem: TTypeDesc): string; virtual;
     { The table of methods upstream's body of ARoutine gives the objects it
       turns into interface values; '' unless it names exactly one. }
     function ItabHook(const ARoutine: string): string; virtual;
@@ -1689,6 +1692,11 @@ begin
 end;
 
 function TMirEnv.ItabHook(const ARoutine: string): string;
+begin
+  Result := '';
+end;
+
+function TMirEnv.OwnElemHook(AElem: TTypeDesc): string;
 begin
   Result := '';
 end;

@@ -60,6 +60,7 @@ type
     FLabels: TDictionary<string, Boolean>;           { every global label; True for a thread variable's }
     FStrings: TDictionary<string, string>;           { pool label by escaped text }
     FReplaced: Int;
+    FAdded: TStringList;                             { the lines of the routines added }
     procedure Scan;
     procedure WriteUnwind(AOut: TStringList);
   public
@@ -99,6 +100,9 @@ type
     { The pool label of the string literal AValue; '' when upstream emitted none. }
     function StringLabel(const AValue: string): string;
     procedure ReplaceRoutine(const AName: string; ABody: TStringList; AUnwind: TUnwRoutine);
+    { A routine upstream's text does not have, put after all of it.  Its
+      body owns nothing an unwinding would have to clean. }
+    procedure AddRoutine(const AName: string; ABody: TStringList);
     function Text: string;
   end;
 
@@ -584,6 +588,18 @@ begin
   R.Replaced := True;
 end;
 
+procedure TAsmModule.AddRoutine(const AName: string; ABody: TStringList);
+begin
+  if FAdded = nil then
+    FAdded := TStringList.Create();
+  FAdded.Add('.text');
+  FAdded.Add(AName + ':');
+  FAdded.AddStrings(ABody);
+  FAdded.Add('.type ' + AName + ', @function');
+  if not FLabels.ContainsKey(AName) then
+    FLabels.Add(AName, False);
+end;
+
 { The table again, each routine with the record of the body it now has.  The
   routines are in the order of the text, which is the order of their start
   addresses the runtime's search relies on. }
@@ -638,7 +654,7 @@ var
   end;
 
 begin
-  if FReplaced = 0 then
+  if (FReplaced = 0) and (FAdded = nil) then
     Exit(FLines.Text);
   Fresh := TStringList.Create();
   try
@@ -664,6 +680,8 @@ begin
     if not TableDone then
       Table();
     CopyUpTo(FLines.Count - 1);
+    if FAdded <> nil then
+      Fresh.AddStrings(FAdded);
     Result := Fresh.Text;
   finally
     Fresh.Free();

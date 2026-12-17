@@ -161,6 +161,7 @@ type
     function GlobalLabel(const AName, ARoutine: string): string; override;
     function ElemHook(const ARoutine: string): string; override;
     function ElemHookFor(const ARoutine, AShape: string): string; override;
+    function OwnElemHook(AElem: TTypeDesc): string; override;
     function ItabHook(const ARoutine: string): string; override;
     function ThreadLabel(const AName, ARoutine: string): string; override;
   private
@@ -168,6 +169,10 @@ type
   end;
 
 var
+  MirElemTypes: TObjectList;        { not owned: the element types a routine
+                                      of the program's own is to be made for,
+                                      __MirElems_<index> }
+  MirOwnHooks: Boolean;             { such routines can be made }
   MirWalked: TStringList;           { the symbols of the routines already met }
   MirUnitNames: TStringList;        { the units of the program, for the labels
                                       of their variables }
@@ -242,6 +247,22 @@ begin
   end;
 end;
 
+function TAsmEnv.OwnElemHook(AElem: TTypeDesc): string;
+var
+  I: Int;
+begin
+  Result := '';
+  if (not MirOwnHooks) or (MirElemTypes = nil) or (AElem = nil) then
+    Exit;
+  I := MirElemTypes.IndexOf(AElem);
+  if I < 0 then
+  begin
+    MirElemTypes.Add(AElem);
+    I := MirElemTypes.Count - 1;
+  end;
+  Result := '__MirElems_' + IntToStr(I);
+end;
+
 { Upstream numbers these routines as its backend meets the types, which
   nothing outside it can repeat: the number is read from the body it made. }
 function TAsmEnv.ElemHook(const ARoutine: string): string;
@@ -271,7 +292,8 @@ end;
 
 { A routine built without a declaration takes the place of upstream's.  The
   function is freed here. }
-procedure MirInstall(Fn: TMirFunction; AModule: TAsmModule; ACPU: TTargetCPU);
+procedure MirInstall(Fn: TMirFunction; AModule: TAsmModule; ACPU: TTargetCPU;
+  AAdd: Boolean = False);
 var
   Errs, Body, Marks: TStringList;
   Unw: TUnwRoutine;
@@ -291,7 +313,19 @@ begin
       Errs.Free();
       MirDropDeadArc(Fn);
       MirDropDeadCopies(Fn);
-      if AModule.Find(Name) = nil then
+      if AAdd then
+      begin
+        { a routine upstream's text has no place for: after all of it }
+        Unw := TUnwRoutine.Create();
+        EmitX86_64(Fn, 1000000 + MirMade, Body, Unw);
+        if not Unw.IsEmpty() then
+          Fail('the routine ' + Name + ' made here owns managed values');
+        Unw.Free();
+        AModule.AddRoutine(Name, Body);
+        if EmitMir then
+          WriteLn(MirFunctionText(Fn));
+      end
+      else if AModule.Find(Name) = nil then
         Why := 'no routine ' + Name + ' in the upstream assembly'
       else if ACPU <> cpuX86_64 then
         Why := 'no emitter for this CPU yet'
@@ -1142,6 +1176,8 @@ begin
     MirUnitNames := TStringList.Create();
     MirWalked := TStringList.Create();
     MirWalked.Sorted := True;
+    MirElemTypes := TObjectList.Create(False);
+    MirOwnHooks := MirMakes and (MirOnly = '') and (Opts.Target.CPU = cpuX86_64);
     if Units <> nil then
       for I := 0 to Units.Count - 1 do
         MirUnitNames.Add(TUnit(Units.Items[I]).Name);
@@ -1167,6 +1203,12 @@ begin
           Opts.Target.CPU);
       end;
     MirThreadFinis(Prog.Block, '', Module, Opts.Target.CPU);
+    { the routines the lowering asked for, for the elements of the arrays
+      it resizes: made last, since any routine may ask.  Making one asks
+      for nothing. }
+    for I := 0 to MirElemTypes.Count - 1 do
+      MirInstall(SynthElemHook('__MirElems_' + IntToStr(I), TTypeDesc(MirElemTypes.Items[I])),
+        Module, Opts.Target.CPU, True);
     { the two classes every program has, which have nothing to clean }
     MirCleanup('TObject', nil, Module, Opts.Target.CPU);
     MirCleanup('TCustomAttribute', nil, Module, Opts.Target.CPU);

@@ -1390,3 +1390,13 @@ Lungo la strada: contatore di `for` che è una variabile di modulo (letta e scri
 **Quello che il rapporto non vedeva.** Upstream emette codice anche fuori dalle routine con `.type`: i ganci `__DynElems_<n>` (trattenere o rendere gli elementi di un array di record), i trampolini delle tabelle `itab_*` (tre istruzioni: salto attraverso la vtable), i ganci `.Lunw_agg*` a cui puntano solo i record di unwind delle routine di upstream, e le `<slot>_release` delle variabili statiche generiche. Sono i prossimi passi.
 
 Programmi di prova: `mainbody`, `threadfini`, `unitsect`. Catena completa verde (117 programmi).
+
+## 75. Ganci degli elementi fatti in proprio (17 dicembre 2026)
+
+Quando un array dinamico di record (o di array fissi) con contenuto contato viene ridimensionato, il runtime chiama un gancio che trattiene o rende gli elementi. Upstream ne emette uno per tipo, `__DynElems_<n>`, numerato nell'ordine in cui il suo backend incontra i tipi, senza `.type`: finora il lowering risaliva al numero leggendo il corpo di upstream.
+
+Ora il lowering chiede un gancio per il **tipo** (`TMirEnv.OwnElemHook`) e il driver, finite le routine, ne costruisce uno per ogni tipo chiesto, `__MirElems_<n>`, direttamente nell'IR (`SynthElemHook`): un ciclo sugli elementi che, secondo il modo, prende un riferimento per ogni parola contata o lo rende senza azzerarla — lo stesso percorso di upstream (`EmitManagedAddRefAt` / `EmitManagedReleaseAt` con `AZero` falso). È la prima routine **aggiunta** al modulo invece che sostituita (`TAsmModule.AddRoutine`), e la prima per cui il testo di upstream non serve più a niente: i suoi `__DynElems_*` restano nel file ma nessuna routine nostra li nomina.
+
+Corretti lungo la strada due dettagli del passo precedente, letti dal sorgente di upstream: il teardown non azzera le parole di un aggregato globale dopo averle rese; il fine-thread di un aggregato rende e poi azzera.
+
+Programma di prova: `elemhooks`. Catena completa verde (118 programmi).
