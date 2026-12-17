@@ -44,14 +44,27 @@ Nothing below has been reported or sent upstream. They were observed at upstream
 | What | Where | State |
 |---|---|---|
 | A `case` whose selector keeps a temporary alive takes the wrong branch: releasing the temporary overwrites the register holding the selector. | `tests/upstream-bugs/case-selector-temporary.pas`; log §11 | reproducible with the program given |
-| A `Break`, `Continue`, `Exit` or `raise` that leaves a statement still holding a record returned by a call never releases it: one block leaked each time. | log §30 | measured with `heapcount.sh`; the IR reproduces the leak |
-| The string produced by `UpCase` or `PChar` applied to a call's result is never released. | log §45–§46, §48 | measured; the IR reproduces the leak |
-| The selector of a `case` over a string, when a call or a concatenation makes it (`case F() of`, `case A + B of`), is never released: one block leaked each time the statement runs. A selector that is a variable is not affected. | log §91 | measured; the IR reproduces the leak |
-| A `raise` whose expression reads through the object a call returned (`raise E.Create(List[I].Name)`, `raise E.Create(Make().Name)`) never releases that object: it is kept for the end of a statement the raise never reaches, and the unwinder is told to release nothing from the raise on. | log §92 | measured; the IR reproduces the leak |
+| An object, a string or a record's field that a call returned and a condition reads (`while Make().N > I do`, `until F().Done`, `if G().Name = S then`) is released where the statement ends in the text, unless the condition is of a few shapes released at once. In a loop the next turn writes over the one before without releasing it: one object leaked per turn. A `Break`, `Continue` or `Exit` out of the statement loses it, and so does an exception when an arm of the `if` contains a `raise`. | log §30, §93; `tests/programs/condheld.pas`, `recjump.pas` | measured (26 blocks in `condheld.pas`); blaise-mir frees it |
+| The string produced by `UpCase` or `PChar` applied to a call's result is never released. | log §45–§46, §48 | measured; blaise-mir frees it |
+| The string of a subscript whose index runs code, when the string is made on the spot (`(S + T)[F()]`), is never released. | log §90, §93; `tests/programs/subidx.pas` | measured (5 blocks); blaise-mir frees it |
+| The selector of a `case` over a string, when a call or a concatenation makes it (`case F() of`, `case A + B of`), is never released: one block leaked each time the statement runs. A selector that is a variable is not affected. | log §91 | measured; blaise-mir frees it |
+| A `raise` whose expression reads through the object a call returned (`raise E.Create(List[I].Name)`, `raise E.Create(Make().Name)`) never releases that object: it is kept for the end of a statement the raise never reaches, and the unwinder is told to release nothing from the raise on. | log §92 | measured; blaise-mir frees it |
+| A string or an object a call returned and `Pointer(...)` takes as an address is never released. | log §90; `tests/programs/strpointers.pas` | measured; **blaise-mir leaks it too**, see below |
 | The internal assembler copies and clears a `TParsedLine` record (three operands) for every line; about 30% of the compiler's self-compile time went to such copies in one sampling. | log §41 | a performance observation from one measurement, not a defect |
 | Class references are compared at 32 bits (`cmpl`); with addresses above 4 GB two classes could compare equal. | log §50 | **not verified**; a reading of the generated code only |
 
-Where upstream leaks, the IR leaks the same way on purpose: the heap-count checks require the two builds to agree, and a silent "fix" here would hide the difference instead of documenting it. The one exception is listed in [STATUS.md](STATUS.md).
+### Leaks: what blaise-mir does
+
+Until 17 December 2026 the IR leaked wherever upstream leaks, on purpose, so that the heap counts of the two builds could be compared for equality. It no longer does: a program built by blaise-mir frees these blocks. The consequences, all intended:
+
+- **Heap counts differ** in the programs that use these forms. `tests/heap-differences.txt` lists them one by one with the number of blocks; the checks require exactly that number, and equality everywhere else.
+- **A destructor runs** where upstream never runs it, since the object is now released. A program that prints from a destructor prints more.
+- **The leak report of `--debug`** is shorter than upstream's for such a program, never longer.
+- **When each temporary is released:** one a condition holds, as soon as the condition's value is known; the string of `PChar` and of a subscript, when the statement ends; the string of `UpCase`, once the character is read; the selector of a `case`, once the branch is chosen; what a `raise` read through, before the exception is sent.
+
+One leak is still reproduced: `Pointer(F())`. The pointer is all that is left of the value, and a program may keep it and use it after the statement (a list of raw pointers to objects, say): releasing at the statement's end would turn upstream's leak into a dangling pointer. It is left as upstream has it until someone decides what the cast should mean.
+
+In hybrid mode a routine the lowering refuses keeps upstream's body, leaks included.
 
 ## If any of this is offered upstream
 

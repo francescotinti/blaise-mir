@@ -323,10 +323,6 @@ begin
   FRecLate := '';
   FRecAll.Clear();
   FStmtHeld.Clear();
-  FHeldPlain.Clear();
-  FHeldBase := 0;
-  FHoldPlain := False;
-  FPlainSlots := 0;
   if (FSection <> nil) and FSection.IsMain then
     FFunc := TMirFunction.Create(FSection.Name, mtI64)
   else if FSection <> nil then

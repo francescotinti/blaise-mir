@@ -52,7 +52,7 @@ FAIL=0
 #           not in the other: stepping out stops one line apart
 #   runs    the program does not run the same twice (threads, a process id),
 #           or unwinds through frames the two builds lay differently
-SKIP=" value:bigsets value:condrecord2 value:fixedarr value:forinkinds value:genrecs value:holdrecs value:intfplaces value:mrecords value:nestedrec value:recarr2 value:recmethods value:recresults value:recvhold value:threadrec value:closurerec value:nested value:pairresult value:recvrec value:arrcall value:intfargs twice:nestedref twice:nestedsib block:blockvars asm:asmproc return:cdeclptr return:nesteddeep runs:threadvars runs:builtins4 runs:ctorstmt "
+SKIP=" value:bigsets value:condrecord2 value:fixedarr value:forinkinds value:genrecs value:holdrecs value:intfplaces value:mrecords value:nestedrec value:recarr2 value:recmethods value:recresults value:recvhold value:threadrec value:closurerec value:nested value:pairresult value:recvrec value:arrcall value:intfargs value:recjump twice:nestedref twice:nestedsib block:blockvars asm:asmproc return:cdeclptr return:nesteddeep runs:threadvars runs:builtins4 runs:ctorstmt "
 
 ls "$PRG"/*.pas | xargs -P "$(nproc)" -I{} sh "$HERE/one.sh" {} "$MIR" "$BLAISE_MIR_UPSTREAM" "$STD" "$PRG" "$PDR" "$HERE"
 

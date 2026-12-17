@@ -48,7 +48,7 @@ for F in "$PRG"/*.pas; do
   if command -v gdb > /dev/null; then
     U="$("$HERE/tests/heapcount.sh" "./$P.up")"
     M="$("$HERE/tests/heapcount.sh" "./$P.own")"
-    if [ "$U" != "$M" ]; then
+    if ! "$HERE/tests/heapsame.sh" "$P" "$U" "$M"; then
       echo "FAIL own: $P allocates and frees differently: upstream $U, own $M"
       exit 1
     fi

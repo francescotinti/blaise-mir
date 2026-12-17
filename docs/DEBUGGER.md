@@ -27,7 +27,7 @@ The routines are written in the module in upstream's order (methods, instances o
 
 ## What is checked
 
-`tests/debug.sh`, for each of the 134 test programs, built here and by upstream:
+`tests/debug.sh`, for each of the 137 test programs, built here and by upstream:
 
 - the image is the one upstream's linker writes from the same objects, `.opdf` included;
 - the routines are in upstream's order;
@@ -76,9 +76,12 @@ Blaise leak report:
 
 The tracker is the runtime's (`runtime.arc`), unchanged. What blaise-mir adds is what upstream's backend adds: a call to `_LeakTrackerRegister` after each object is allocated, with the class's name from its type information, the unit's name and the line (for the methods of a generic record, the unit that declares the record, as upstream has it), and `_LeakTrackerEnable` at the start of the program. The report is printed through libc's `__cxa_atexit`, so `--debug` asks for a dynamic link unless `--static` is given, with upstream's note; blaise-mir's own linker does it.
 
-`tests/leak.sh` checks that the 134 test programs and one written for the purpose print the same lines and end the same in the three builds, and that the compiler built with `--debug` reports the same 118 leaks after a compilation as upstream's built the same way. Lines are compared sorted: the report walks a table keyed by address, and upstream's own report changes order from run to run.
+`tests/leak.sh` checks that the 137 test programs and one written for the purpose print the same lines and end the same in the three builds, and that the compiler built with `--debug` reports after a compilation no leak that upstream's, built the same way, does not report (118 lines in both today). Lines are compared sorted: the report walks a table keyed by address, and upstream's own report changes order from run to run.
+
+### Where the report is shorter than upstream's
+
+blaise-mir frees memory that upstream leaks in a few forms ([UPSTREAM.md](UPSTREAM.md#leaks-what-blaise-mir-does)). A program that uses one of them reports fewer leaks here than built by upstream, or none. For the programs listed in `tests/heap-differences.txt` the check therefore asks that the report have no line upstream's lacks, and that everything else be the same.
 
 ### One difference in the code, none in the report
 
-Upstream's code never counts a reference on a string the runtime has just made (a concatenation, say) when it uses it at once; the IR counts one and releases it. In four places upstream then never frees the string — the string of `UpCase(S + T)`, of `PChar(S + T)`, of `Pointer(S + T)`, and of `(S + T)[F()]` — and the IR does not free it either, so that both builds allocate and free the same blocks. The tracker learns of a string when its count goes from 0 to 1: upstream's lost string is never seen by it, ours would be listed. In a `--debug` build the IR therefore calls `_LeakTrackString(S, 0)` at those four places, which takes the string out of the tracker. The report is upstream's; the string is leaked in both builds and listed in neither. Should upstream free these strings one day, the calls go away with the leak.
-
+Upstream's code never counts a reference on a string the runtime has just made (a concatenation, say) when it uses it at once; the IR counts one and releases it. In `Pointer(S + T)` upstream never frees the string, and the IR does not free it either (the reason is in UPSTREAM.md). The tracker learns of a string when its count goes from 0 to 1: upstream's lost string is never seen by it, ours would be listed. In a `--debug` build the IR therefore calls `_LeakTrackString(S, 0)` at that place, which takes the string out of the tracker. The report is upstream's; the string is leaked in both builds and listed in neither.

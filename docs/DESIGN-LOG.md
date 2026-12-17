@@ -1839,3 +1839,40 @@ One mistake found on the way: after the object was held, the flag saying "the la
 
 Each of the five programs: same output and same heap counts as upstream's build, in `--mir-own` and in hybrid mode. Full chain green with 134 programs. Three of the five return a record through a buffer, so their `pdr` sessions show `Result` by its type where upstream shows an address (the first of the differences listed in [DEBUGGER.md](DEBUGGER.md)): they join the sessions left out for that reason, now 29 of 134.
 
+## 93. blaise-mir frees what upstream leaks (17 December 2026)
+
+From the first increment the rule was that the IR does what upstream's code does, leaks included: the heap counts of the two builds were compared for equality, and a block freed here and not there would have failed the check. The rule was right while the lowering was being written, because it caught every reference handled differently. It is wrong as a property of the compiler: a program built by blaise-mir leaked for no reason of its own. A server that runs `case F() of` or `while Next().More do` on every request grows without bound.
+
+So the rule changes: **same output, same allocations, and no fewer frees**; where the frees are more, the program and the number are declared.
+
+### The forms
+
+| Form | What upstream does | What the IR does now |
+|---|---|---|
+| a temporary read in a condition (`while Make().N > I do`, `until F().Done`, `if G().Name = S then`) | releases it where the statement ends in the text, but for a few shapes of condition: a loop's next turn overwrites it, a jump out or a `raise` in an arm loses it | releases it as soon as the condition's value is known |
+| `UpCase(F())` | never releases the string | releases it once the character is read |
+| `PChar(F())` | never releases the string | keeps it to the end of the statement, then releases it |
+| `(S + T)[F()]` | never releases the string | keeps it to the end of the statement, then releases it |
+| `case F() of` over a string | never releases the selector | releases it at the start of the branch chosen (or of `else`) |
+| `raise E.Create(Make().Name)` | never releases what `Make` returned | releases it once the exception object exists, before it is sent |
+
+The first row is the heavy one and had not been written down as a leak before: in `condheld.pas` upstream leaks 26 of 58 blocks, one object and its string for every turn of three small loops. It had been reproduced with a good deal of machinery: a second kind of slot the unwinder does not know, a base index marking which temporaries belong to enclosing statements, a pass telling whether an arm contains a `raise`. All of it is gone (`DeferHeld`, `EndDeferred`, `HoldsLost`, `AbandonHeld`, the plain slots): some 180 lines less in the lowering, and one rule in their place — a condition's temporaries end with the condition.
+
+### What is still reproduced
+
+`Pointer(F())`, for a string or an object. The cast leaves the program with a raw address and nothing else; upstream never releases the value, so the address stays good for ever. Releasing at the statement's end is what the other casts now do, but here it could break a program that keeps the pointer (a list of raw pointers to objects is the obvious case). Left as it is, and written down in [UPSTREAM.md](UPSTREAM.md#leaks-what-blaise-mir-does) as an open question rather than decided here.
+
+A `Break`, `Continue`, `Exit` or `raise` written while a record a call returned is still held is refused by the lowering, as before: in hybrid mode the routine keeps upstream's body and its leak, in `--mir-own` mode the build stops. No program met so far has it outside a condition, and in a condition it is now covered (`recjump.pas`).
+
+### The checks
+
+- `tests/heap-differences.txt`: the programs in which blaise-mir frees more, each with the number of blocks and the form. Twelve of 137.
+- `tests/heapsame.sh`: the comparison `check.sh` and `own.sh` now use: upstream's counts, plus the declared frees, must be ours exactly. A program not listed must still match exactly, so a new difference fails until it is understood and declared.
+- The compiler built through the IR, compiling one program: as many allocations, and no fewer frees.
+- `tests/leak.sh`: for the declared programs the `--debug` report may lack lines of upstream's and must have no line of its own; for the rest, and for everything outside the report, equality as before. The compiler's own report has the same 118 lines either way: its leaks are in its source, not in the forms above.
+- One test program printed from a destructor that upstream never runs (`raisetmp.pas`): the destructor was taken out, since the output of the two builds can no longer agree on it; the heap count covers the release.
+
+### Verification
+
+Three new test programs (`condheld.pas`, `recjump.pas`, `subidx.pas`), each measured against upstream's build before and after. The compile test of §91 was built again with `--mir-own` and passes its own checks. Full chain green with 137 programs.
+
