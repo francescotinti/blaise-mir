@@ -306,6 +306,8 @@ begin
       Fresh.AddStrings(R.NewBody);
       if R.EndLbl <> '' then
         Fresh.Add(R.EndLbl + ':');
+      if R.DbgEndLbl <> '' then
+        Fresh.Add(R.DbgEndLbl + ':');
       Fresh.Add('.type ' + R.Name + ', @function');
     end;
     if FAdded <> nil then

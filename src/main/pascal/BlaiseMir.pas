@@ -522,6 +522,10 @@ var
   MirAsmSame, MirAsmDiff: Int;    { routines written in assembly: as upstream copies them, or not }
   MirDebugMode: Boolean;          { the option that turns leak tracking on }
   MirCurUnit: string;             { the module whose routines are being lowered }
+  MirCurSource: string;           { its source file; empty for the program }
+  MirFacts: TDbgFacts;            { --mir-own with --debug-opdf: what the debugger
+                                    is told of each routine written here }
+  MirFactSeq: Int;
   MirOwnVars: TStringList;        { 'unit|name' for each variable a module declares }
   MirClash: TStringList;          { the program's variables named like one of its routines }
   MirProgSym: TSymbolTable;
@@ -543,6 +547,82 @@ var
   MirMade, MirMadeKept: Int;        { routines no declaration stands for: built, and left }
   MirDebugLines: TStringList;       { with --debug-opdf: 'routine|label=line'
                                       for each line marker the IR emitted }
+
+{ What the debugger is told of a routine written here: where it starts and
+  ends, and the label of every statement with its line. }
+function TellDebugger(const AName: string; ARoutine: TAsmRoutine; AMarks: TStringList): TDbgFunc;
+var
+  F: TDbgFunc;
+  L: TDbgLine;
+  K, At: Int;
+  Rec: string;
+begin
+  F := MirFacts.BeginFunc(AName);
+  F.SourceFile := MirCurSource;
+  F.EndLabel := '.Ldbg_end_' + IntToStr(MirFactSeq);
+  Inc(MirFactSeq);
+  ARoutine.DbgEndLbl := F.EndLabel;
+  for K := 0 to AMarks.Count - 1 do
+  begin
+    Rec := AMarks.Strings[K];
+    At := Pos('=', Rec);
+    L := TDbgLine.Create();
+    L.LabelName := Copy(Rec, 0, At);
+    L.Line := StrToInt(Copy(Rec, At + 1, Length(Rec))) mod MIR_LINE_COLUMN;
+    L.Col := StrToInt(Copy(Rec, At + 1, Length(Rec))) div MIR_LINE_COLUMN;
+    F.Lines.Add(L);
+  end;
+  Result := F;
+end;
+
+{ And where each of its variables is in the frame. }
+procedure TellVariables(AFunc: TDbgFunc; AFn: TMirFunction; ADecl: TMethodDecl);
+var
+  I: Int;
+  D: TMirDebugVar;
+  V: TDbgVar;
+  Desc: TTypeDesc;
+  Sym: TSymbol;
+  Owner: TMethodDecl;
+begin
+  if (ADecl.EnclosingDecl <> nil) and (ADecl.EnclosingDecl is TMethodDecl) then
+    AFunc.ParentSymbol := MirRoutineSymbol(TMethodDecl(ADecl.EnclosingDecl));
+  if AFn.DebugVars = nil then
+    Exit;
+  for I := 0 to AFn.DebugVars.Count - 1 do
+  begin
+    D := TMirDebugVar(AFn.DebugVars.Items[I]);
+    if not D.Placed then
+      Continue;
+    Desc := TTypeDesc(D.Desc);
+    if (Desc = nil) and (D.Name = 'Self') and (MirProgSym <> nil) then
+    begin
+      { Self as its class, so that the debugger can show its fields; in a
+        routine nested in a method, the class of that method }
+      Owner := ADecl;
+      while (Owner <> nil) and (Owner.OwnerTypeName = '') and (Owner.EnclosingDecl <> nil) and
+            (Owner.EnclosingDecl is TMethodDecl) do
+        Owner := TMethodDecl(Owner.EnclosingDecl);
+      if (Owner <> nil) and (Owner.OwnerTypeName <> '') then
+      begin
+        Sym := MirProgSym.Lookup(Owner.OwnerTypeName);
+        if (Sym <> nil) and (Sym.TypeDesc <> nil) then
+          Desc := Sym.TypeDesc;
+      end;
+    end;
+    V := AFunc.AddVar(D.Name, Desc, D.Offset);
+    V.IsParam := D.IsParam;
+    V.IsVarParam := D.IsVarParam;
+    V.IsConstParam := D.IsConstParam;
+    V.Indirect := D.Indirect;
+    { a record's method is handed the record's address.  Upstream leaves
+      this out, and its debugger reads the frame as the record. }
+    if (D.Name = 'Self') and (Desc <> nil) and (Desc.Kind = tyRecord) then
+      V.Indirect := True;
+    V.IsOpenArray := D.IsOpen;
+    V.HighRbpOffset := D.HighOffset;
+  end;
+end;
 
 { Route one routine through the IR: lower it, verify the result, emit its
   body and splice it over the upstream one.  A routine the IR does not cover
@@ -927,7 +1007,10 @@ begin
           Errs.Text + MirFunctionText(Fn));
       Errs.Free();
       MirDropDeadArc(Fn);
-      MirDropDeadCopies(Fn);
+      { a debugger shows a variable from the routine's first line: the
+        copy that gives it its first value stays }
+      if Fn.DebugVars = nil then
+        MirDropDeadCopies(Fn);
       if AAdd then
       begin
         { a routine upstream's text has no place for: after all of it }
@@ -963,6 +1046,10 @@ begin
           AModule.ReplaceRoutine(Name, Body, Unw);
           for K := 0 to Marks.Count - 1 do
             MirDebugLines.Add(Name + '|' + Marks.Strings[K]);
+          { of the routines made here upstream describes the program's body
+            alone: not a unit's sections }
+          if (MirFacts <> nil) and (Name = 'main') then
+            TellDebugger(Name, AModule.Find(Name), Marks).ParentSymbol := '';
         finally
           Marks.Free();
         end;
@@ -993,18 +1080,44 @@ begin
   end;
 end;
 
+type
+  { A cleanup that waits for the routines to be written: upstream writes
+    the cleanups after the program's body, and a module of ours that puts
+    them anywhere else would have a debugger, asked for the line of an
+    address in one, answer with a line of another file. }
+  TLaterCleanup = class
+  public
+    Stem, InUnit: string;
+    Desc: TRecordTypeDesc;
+    Weak: Boolean;
+  end;
+
+var
+  MirLater: TObjectList;          { owned TLaterCleanup; nil when none waits }
+
 { The cleanup of a class, or of the record of variables a routine shares
   with its closures, when upstream emitted one under this name here. }
 procedure MirCleanup(const AStem: string; AType: TRecordTypeDesc; AModule: TAsmModule;
   ACPU: TTargetCPU; AWeak: Boolean);
 var
   Sym, Destroy, B: string;
+  Later: TLaterCleanup;
 begin
   if (not MirMakes) or (MirOnly <> '') then
     Exit;
   Sym := '_FieldCleanup_' + AStem;
   if MirWalked.IndexOf(Sym) >= 0 then
     Exit;
+  if MirLater <> nil then
+  begin
+    Later := TLaterCleanup.Create();
+    Later.Stem := AStem;
+    Later.InUnit := MirCurUnit;
+    Later.Desc := AType;
+    Later.Weak := AWeak;
+    MirLater.Add(Later);
+    Exit;
+  end;
   B := '.globl';
   if AWeak then
     B := '.weak';
@@ -1527,7 +1640,7 @@ end;
   module of the program's own it is the routine's body. }
 procedure MirAsmBody(ADecl: TMethodDecl; const ASym: string; AModule: TAsmModule);
 var
-  Lines: TStringList;
+  Lines, Marks: TStringList;
   I: Int;
   Mine: string;
 begin
@@ -1541,7 +1654,26 @@ begin
       Lines.Add(TAsmStmt(ADecl.Body.Stmts.Items[I]).Code);
     end;
     if MirOwn then
-      AModule.ReplaceRoutine(ASym, Lines, nil)
+    begin
+      if (MirFacts <> nil) and (ADecl.Body.Stmts.Count > 0) then
+      begin
+        { for a debugger: where the routine is and where its text begins.
+          Its arguments are not described: it has no frame to find them in. }
+        Marks := TStringList.Create();
+        try
+          Marks.Add('.Lmirasm' + IntToStr(MirFactSeq) + '=' +
+            IntToStr(TASTStmt(ADecl.Body.Stmts.Items[0]).Line +
+              Int64(TASTStmt(ADecl.Body.Stmts.Items[0]).Col) * MIR_LINE_COLUMN));
+          Lines.Insert(0, '.Lmirasm' + IntToStr(MirFactSeq) + ':' + #10);
+          AModule.ReplaceRoutine(ASym, Lines, nil);
+          TellDebugger(ASym, AModule.Find(ASym), Marks).ParentSymbol := '';
+        finally
+          Marks.Free();
+        end;
+      end
+      else
+        AModule.ReplaceRoutine(ASym, Lines, nil);
+    end
     else
     begin
       Mine := '';
@@ -1585,6 +1717,13 @@ begin
   if MirWalked.IndexOf(Shown) >= 0 then
     Exit;
   MirWalked.Add(Shown);
+  { the routines declared inside this one are routines of their own, and
+    come before it, as upstream writes them: a debugger that is asked for
+    the line of a routine's first instructions answers with the nearest
+    line below, which is then one of the same file }
+  if ADecl.Body.ProcDecls <> nil then
+    for K := 0 to ADecl.Body.ProcDecls.Count - 1 do
+      MirRoutine(TMethodDecl(ADecl.Body.ProcDecls.Items[K]), AModule, ACPU, False);
   MirHave(AModule, Shown, RoutineBind(ADecl, Shown, AExported), not ADecl.NoStackFrame);
   { what the routine shares with its closures has a cleanup of its own }
   if (ADecl.EnvType is TRecordTypeDesc) and (not ADecl.IsAnonThunk) then
@@ -1594,10 +1733,6 @@ begin
     for K := 0 to ADecl.BlockEnvTypes.Count - 1 do
       MirCleanup(CodegenMangle(TRecordTypeDesc(ADecl.BlockEnvTypes.Items[K]).Name),
         TRecordTypeDesc(ADecl.BlockEnvTypes.Items[K]), AModule, ACPU, False);
-  { the routines declared inside this one are routines of their own }
-  if ADecl.Body.ProcDecls <> nil then
-    for K := 0 to ADecl.Body.ProcDecls.Count - 1 do
-      MirRoutine(TMethodDecl(ADecl.Body.ProcDecls.Items[K]), AModule, ACPU, False);
   if MirDeclaring then
     Exit;
   if ADecl.NoStackFrame then
@@ -1621,6 +1756,7 @@ begin
       Env := TAsmEnv.Create();
       Env.Module := AModule;
       Env.WantLines := MirDebugLines <> nil;
+      Env.WantVars := MirFacts <> nil;
       try
         Fn := LowerRoutine(ADecl, Env);
       finally
@@ -1633,7 +1769,10 @@ begin
           Errs.Text + MirFunctionText(Fn));
       Errs.Free();
       MirDropDeadArc(Fn);
-      MirDropDeadCopies(Fn);
+      { a debugger shows a variable from the routine's first line: the
+        copy that gives it its first value stays }
+      if Fn.DebugVars = nil then
+        MirDropDeadCopies(Fn);
       Target := AModule.Find(Fn.Name);
       if Target = nil then
         Why := 'no routine ' + Fn.Name + ' in the upstream assembly'
@@ -1651,6 +1790,8 @@ begin
           AModule.ReplaceRoutine(Fn.Name, Body, Unw);
           for K := 0 to Marks.Count - 1 do
             MirDebugLines.Add(Fn.Name + '|' + Marks.Strings[K]);
+          if MirFacts <> nil then
+            TellVariables(TellDebugger(Fn.Name, Target, Marks), Fn, ADecl);
         finally
           Marks.Free();
         end;
@@ -1735,9 +1876,10 @@ end;
 
 { AIntf, for a unit's implementation, is the unit's interface: a routine
   that is no method is bound only when the interface declares it.  ABare
-  says the unit's symbols carry no unit name. }
+  says the unit's symbols carry no unit name.  AMethods chooses what is
+  walked: the methods of the block's types, or its other routines. }
 procedure MirBlock(ABlock: TBlock; AModule: TAsmModule; ACPU: TTargetCPU; AIntf: TBlock;
-  ABare: Boolean);
+  ABare, AMethods: Boolean);
 var
   I, J: Int;
   Cls: TClassTypeDef;
@@ -1746,6 +1888,7 @@ var
 begin
   if ABlock = nil then
     Exit;
+  if not AMethods then
   for I := 0 to ABlock.ProcDecls.Count - 1 do
   begin
     D := TMethodDecl(ABlock.ProcDecls.Items[I]);
@@ -1757,6 +1900,7 @@ begin
     MirRoutine(D, AModule, ACPU, Shared);
   end;
   { the methods of the classes the block declares }
+  if AMethods then
   for I := 0 to ABlock.TypeDecls.Count - 1 do
     if TTypeDecl(ABlock.TypeDecls.Items[I]).Def is TClassTypeDef then
     begin
@@ -1807,7 +1951,10 @@ procedure MirWalk(AProg: TProgram; AUnits: TObjectList; AModule: TAsmModule;
 var
   I: Int;
   U: TUnit;
+  Later: TObjectList;
 begin
+  if MirOwn then
+    MirLater := TObjectList.Create(True);
   if AUnits <> nil then
     for I := 0 to AUnits.Count - 1 do
     begin
@@ -1815,19 +1962,39 @@ begin
       if not UnitIsOurs(U.Name) then
         Continue;
       MirCurUnit := U.Name;
-      MirBlock(U.IntfBlock, AModule, ATarget.CPU, nil, IsUnmangledUnit(U.Name));
-      MirBlock(U.ImplBlock, AModule, ATarget.CPU, U.IntfBlock, IsUnmangledUnit(U.Name));
+      MirCurSource := U.SourceFile;
+      { in upstream's order: methods, the instances of generic types,
+        then the routines that are no methods }
+      MirBlock(U.IntfBlock, AModule, ATarget.CPU, nil, IsUnmangledUnit(U.Name), True);
       MirInstances(U.GenericInstances, U.GenericRecordInstances, U.GenericMethodInstances,
         AModule, ATarget.CPU);
+      MirBlock(U.ImplBlock, AModule, ATarget.CPU, U.IntfBlock, IsUnmangledUnit(U.Name), True);
+      MirBlock(U.IntfBlock, AModule, ATarget.CPU, nil, IsUnmangledUnit(U.Name), False);
+      MirBlock(U.ImplBlock, AModule, ATarget.CPU, U.IntfBlock, IsUnmangledUnit(U.Name), False);
     end;
   if MirRootUnit = '' then
   begin
     MirCurUnit := AProg.Name;
-    MirBlock(AProg.Block, AModule, ATarget.CPU, nil, False);
+    MirCurSource := '';
+    MirBlock(AProg.Block, AModule, ATarget.CPU, nil, False, True);
     MirInstances(AProg.GenericInstances, AProg.GenericRecordInstances,
       AProg.GenericMethodInstances, AModule, ATarget.CPU);
+    MirBlock(AProg.Block, AModule, ATarget.CPU, nil, False, False);
   end;
   MirSections(AProg, AUnits, AModule, ATarget);
+  if MirLater <> nil then
+  begin
+    { the cleanups that waited }
+    Later := MirLater;
+    MirLater := nil;
+    for I := 0 to Later.Count - 1 do
+    begin
+      MirCurUnit := TLaterCleanup(Later.Items[I]).InUnit;
+      MirCleanup(TLaterCleanup(Later.Items[I]).Stem, TLaterCleanup(Later.Items[I]).Desc,
+        AModule, ATarget.CPU, TLaterCleanup(Later.Items[I]).Weak);
+    end;
+    Later.Free();
+  end;
   if AUnits <> nil then
     for I := 0 to AUnits.Count - 1 do
     begin
@@ -1903,6 +2070,9 @@ begin
   MirSymbols := False;
   MirOnly := '';
   MirDebugLines := nil;
+  MirFacts := nil;
+  MirFactSeq := 0;
+  MirCurSource := '';
   MirFrom := 0;
   MirUpTo := 1000000000;
   MirSeen := 0;
@@ -2074,6 +2244,10 @@ begin
     RTLSrc := GetEnvironmentVariable('BLAISE_RTL_SRC');
   if RTLSrc = '' then
     RTLSrc := RTLSourceDir();
+  { without the ".." a path beside the executable carries: the path is
+    what a debugger is told for the runtime's lines }
+  if RTLSrc <> '' then
+    RTLSrc := ExpandFileName(RTLSrc);
   if (RTLSrc <> '') and DirectoryExists(RTLSrc) then
     AddOnce(SearchPaths, RTLSrc);
   SetUnitSearchPaths(SearchPaths);
@@ -2166,7 +2340,11 @@ begin
     if Opts.Target.CPU <> cpuX86_64 then
       Fail('--mir-own: only x86-64 so far');
     if Opts.OPDFEnabled then
-      Fail('--mir-own: no debug information yet');
+    begin
+      { as upstream does for a debugger: every variable in the frame }
+      MirFacts := TDbgFacts.Create();
+      MirHomesPromote := False;
+    end;
     Module := TAsmModule.CreateOwn(not GNoUnwindTables);
   end
   else
@@ -2181,6 +2359,12 @@ begin
     MirProgramName := Prog.Name;
     MirDebugMode := Opts.DebugMode;
     MirProgSym := Prog.SymbolTable;
+    { Code is being written, and the symbol table is told so, as upstream's
+      backend tells it and leaves it told: from then on a lookup finds the
+      classes of a unit's implementation too.  When upstream's backend has
+      run before this (the hybrid mode) it is already so. }
+    if MirProgSym <> nil then
+      MirProgSym.InCodegen := True;
     if Opts.Target.CPU = cpuX86_64 then
     begin
       MirData := TDataWriter.Create(Prog.Name, Prog.SymbolTable);
@@ -2374,14 +2558,26 @@ begin
               Rec := Copy(Rec, Length(Module.Routine(I).Name) + 1, Length(Rec));
               DL := TDbgLine.Create();
               DL.LabelName := Copy(Rec, 0, Pos('=', Rec));
-              DL.Line := StrToInt(Copy(Rec, Pos('=', Rec) + 1, Length(Rec)));
-              DL.Col := 1;
+              DL.Line := StrToInt(Copy(Rec, Pos('=', Rec) + 1, Length(Rec))) mod MIR_LINE_COLUMN;
+              DL.Col := StrToInt(Copy(Rec, Pos('=', Rec) + 1, Length(Rec))) div MIR_LINE_COLUMN;
               TDbgFunc(Facts.Funcs.Items[J]).Lines.Add(DL);
             end;
           end;
     OE := TOPDFEmitter.Create(Prog, SourceFile);
     try
       OE.SetFacts(Facts);
+      DebugText := OE.GetOutput();
+    finally
+      OE.Free();
+    end;
+  end;
+  if MirFacts <> nil then
+  begin
+    { upstream's writer of the debugger's section walks the declarations
+      for types, globals and constants; the routines it takes from here }
+    OE := TOPDFEmitter.Create(Prog, SourceFile);
+    try
+      OE.SetFacts(MirFacts);
       DebugText := OE.GetOutput();
     finally
       OE.Free();

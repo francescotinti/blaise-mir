@@ -50,7 +50,7 @@ General:
 | `--dynamic` | a position-independent executable linked against libc |
 | `--lib-path DIR`, `-Fl DIR` | where shared libraries are looked for, ahead of the system directories |
 | `--emit-asm` | print the module's assembly |
-| `--debug-opdf` | OPDF debug information (hybrid mode only) |
+| `--debug-opdf` | OPDF debug information for `pdr`; see [DEBUGGER.md](DEBUGGER.md) |
 
 Without `--static` or `--dynamic` the link follows upstream's policy: static when it can be, dynamic when the program binds C libraries or needs a C symbol the runtime does not define, with a note on stderr.
 

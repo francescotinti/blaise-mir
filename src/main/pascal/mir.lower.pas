@@ -95,14 +95,162 @@ implementation
 
 type
   TLowering = class(TLowerStmt)
+  private
+    procedure TellVars(AParams: Int);
   public
     function Run: TMirFunction;
   end;
 
 
+{ The variables of the source, for a debugger: for each, the slot or the
+  register that holds it for as long as the routine runs.  A slot the
+  routine made for the variable holds the variable itself; a register holds
+  its value, or its address when the variable is reached by reference or is
+  not a single value. }
+procedure TLowering.TellVars(AParams: Int);
+const
+  KINDS: array[0..5] of string = ('r.', 'i.', 'm.', 'k.', 'a.', 'c.');
+var
+  I, K: Int;
+  V: TLocal;
+  D: TMirDebugVar;
+  P: TMethodParam;
+  Low: string;
+  Shared: Boolean;
+  Found: TObjectList;
+  Best: Int;
+
+  { Where upstream lists a variable the routine reaches in its parent or
+    in the environment: before everything else, in the order they are
+    named.  -1 for a variable that is the routine's own. }
+  function Reached(const AName: string): Int;
+  var
+    C: Int;
+  begin
+    Result := -1;
+    if FDecl.CapturedVars <> nil then
+      for C := 0 to FDecl.CapturedVars.Count - 1 do
+        if SameText(FDecl.CapturedVars.Strings[C], AName) then
+          Exit(C);
+    if FDecl.EnvCaptured <> nil then
+      for C := 0 to FDecl.EnvCaptured.Count - 1 do
+        if SameText(FDecl.EnvCaptured.Strings[C], AName) then
+          Exit(1000 + C);
+  end;
+
+begin
+  Found := TObjectList.Create(False);
+  if FSelfReg >= 0 then
+  begin
+    D := TMirDebugVar.Create();
+    D.Name := 'Self';
+    D.Reg := FSelfReg;
+    D.HighReg := -1;
+    D.Slot := FSelfSlot;
+    D.IsParam := True;
+    D.Order := 100000;
+    if FDecl.EnvCaptured <> nil then
+      for K := 0 to FDecl.EnvCaptured.Count - 1 do
+        if SameText(FDecl.EnvCaptured.Strings[K], 'Self') then
+        begin
+          { the environment's: not an argument, and typed as its field is }
+          D.IsParam := False;
+          if FDecl.EnvType <> nil then
+            D.Desc := TRecordTypeDesc(FDecl.EnvType).FindField('Self').TypeDesc;
+        end;
+    Found.Add(D);
+  end;
+  for I := 0 to FVars.Count - 1 do
+  begin
+    V := TLocal(FVars.Items[I]);
+    if (FSelfReg >= 0) and SameText(V.Name, 'Self') then
+      Continue;
+    { the compiler's own variables are not the program's, as in upstream }
+    if (V.Name = '') or (V.Name[0] = 95) then
+      Continue;
+    Low := FVarNames.Strings[I];
+    { what the routine shares with its closures lives in the environment;
+      upstream describes it in the closures only }
+    Shared := False;
+    if (FDecl.EnvCaptured <> nil) and (not FDecl.IsAnonThunk) then
+      for K := 0 to FDecl.EnvCaptured.Count - 1 do
+        if SameText(FDecl.EnvCaptured.Strings[K], V.Name) then
+          Shared := True;
+    if Shared then
+    begin
+      if FFunc.FindSlot('d.' + Low) = nil then
+        Continue;
+      D := TMirDebugVar.Create();
+      D.Name := V.Name;
+      D.Desc := TRecordTypeDesc(FDecl.EnvType).FindField(V.Name).TypeDesc;
+      D.Reg := -1;
+      D.HighReg := -1;
+      D.Slot := 'd.' + Low;
+      D.Indirect := True;
+      D.Order := Reached(V.Name);
+      Found.Add(D);
+      Continue;
+    end;
+    D := TMirDebugVar.Create();
+    D.Name := V.Name;
+    D.Desc := V.Desc;
+    D.Reg := V.Reg;
+    D.HighReg := -1;
+    D.Slot := V.Slot;
+    if (D.Slot = '') and (Low = 'result') and (FFunc.FindSlot('r.result') <> nil) then
+      D.Slot := 'r.result';
+    if (D.Slot = '') and (Low <> 'result') then
+      for K := 0 to High(KINDS) do
+        if FFunc.FindSlot(KINDS[K] + Low) <> nil then
+        begin
+          D.Slot := KINDS[K] + Low;
+          Break;
+        end;
+    if D.Slot = '' then
+      D.Indirect := V.ByRef or ((V.Desc <> nil) and (KindOf(V.Desc) = vkNone) and not V.IsOpen);
+    if V.IsOpen then
+    begin
+      D.IsOpen := True;
+      D.HighReg := V.High;
+    end;
+    { in upstream's order: what is reached outside, Self, the arguments,
+      Result, the locals }
+    if Reached(V.Name) >= 0 then
+      D.Order := Reached(V.Name)
+    else if I < AParams then
+      D.Order := 200000 + I
+    else if Low = 'result' then
+      D.Order := 300000
+    else
+      D.Order := 400000 + I;
+    if I < AParams then
+    begin
+      P := TMethodParam(FDecl.Params.Items[I]);
+      D.IsParam := True;
+      D.IsVarParam := P.IsVarParam;
+      D.IsConstParam := P.IsConstParam;
+    end;
+    if (D.Slot = '') and (D.Reg < 0) then
+      D.Free()
+    else
+      Found.Add(D);
+  end;
+  FFunc.DebugVars := TObjectList.Create(True);
+  while Found.Count > 0 do
+  begin
+    Best := 0;
+    for I := 1 to Found.Count - 1 do
+      if TMirDebugVar(Found.Items[I]).Order < TMirDebugVar(Found.Items[Best]).Order then
+        Best := I;
+    FFunc.DebugVars.Add(Found.Items[Best]);
+    Found.Delete(Best);
+  end;
+  Found.Free();
+end;
+
 function TLowering.Run: TMirFunction;
 var
-  I, J, Params: Int;
+  I, J, Params, DbgI: Int;
   P: TMethodParam;
   D: TVarDecl;
   Ret, T: TMirType;
@@ -696,6 +844,18 @@ begin
         B.R(B.SymAddr(EnvCleanupSymbol(FDecl)), mtPtr)]);
       B.Store(mtPtr, B.R(J, mtPtr), B.R(B.SlotAddr(FEnvSlot), mtPtr));
       B.Retain(akClass, B.R(J, mtPtr));
+      if (FEnv <> nil) and FEnv.WantVars then
+        { for a debugger: where in the environment each shared variable is,
+          kept in the frame as upstream keeps it }
+        for DbgI := 0 to FDecl.EnvCaptured.Count - 1 do
+          if not SameText(FDecl.EnvCaptured.Strings[DbgI], 'Self') then
+          begin
+            B.AddSlot('d.' + LowerCase(FDecl.EnvCaptured.Strings[DbgI]), 8, 8);
+            B.Store(mtPtr,
+              B.R(B.Binary(moAdd, mtPtr, B.R(J, mtPtr),
+                B.Imm(TRecordTypeDesc(FDecl.EnvType).FindField(FDecl.EnvCaptured.Strings[DbgI]).Offset, mtPtr)), mtPtr),
+              B.R(B.SlotAddr('d.' + LowerCase(FDecl.EnvCaptured.Strings[DbgI])), mtPtr));
+          end;
       if FDecl.EnvCaptured.IndexOf('Self') >= 0 then
       begin
         B.Store(mtPtr, B.R(FSelfReg, mtPtr), B.R(B.Binary(moAdd, mtPtr, B.R(J, mtPtr),
@@ -805,6 +965,8 @@ begin
       B.RetVoid()
     else
       B.Ret(Ret, ReadVar(FindVar('Result')));
+    if (FEnv <> nil) and FEnv.WantVars then
+      TellVars(Params);
     Result := FFunc;
   except
     FFunc.Free();

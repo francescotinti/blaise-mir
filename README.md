@@ -20,7 +20,9 @@ Target: **Linux x86-64**. With `--mir-own`, upstream generates no code and no da
 - blaise-mir compiles itself to a fixed point, with no upstream binary in reach;
 - the Blaise compiler built this way rebuilds itself byte-identically to upstream's own build.
 
-Not done: debug information and the leak report in `--mir-own` mode, arm64, macOS, Windows. See [docs/STATUS.md](docs/STATUS.md).
+Programs built this way can be debugged with `pdr` (`--debug-opdf`, see [docs/DEBUGGER.md](docs/DEBUGGER.md)).
+
+Not done: the leak report, arm64, macOS, Windows. See [docs/STATUS.md](docs/STATUS.md).
 
 ## Quick start
 
@@ -51,6 +53,7 @@ The full list is in [docs/TESTING.md](docs/TESTING.md).
 |---|---|
 | [docs/STATUS.md](docs/STATUS.md) | what works, what does not, known differences from upstream |
 | [docs/USAGE.md](docs/USAGE.md) | building, modes, every command-line option |
+| [docs/DEBUGGER.md](docs/DEBUGGER.md) | debugging with `pdr`, and where the debug information differs from upstream's |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | the pipeline and the source units |
 | [docs/TESTING.md](docs/TESTING.md) | each check and what it proves |
 | [docs/UPSTREAM.md](docs/UPSTREAM.md) | what ties this to upstream's internals, moving the pin, defects met in upstream |

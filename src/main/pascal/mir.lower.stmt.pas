@@ -46,6 +46,8 @@ type
     procedure LowerStmts(AStmts: TObjectList);
     procedure LowerStmt(AStmt: TASTStmt);
     procedure LowerOneStmt(AStmt: TASTStmt);
+  private
+    FQuietLine: Boolean;   { the next statement marks no line }
   end;
 
 implementation
@@ -62,6 +64,8 @@ var
 begin
   if AStmt.SetterCall <> nil then
   begin
+    { the setter's call is this statement, not another line of the source }
+    FQuietLine := True;
     LowerStmt(AStmt.SetterCall);
     Exit;
   end;
@@ -286,6 +290,8 @@ var
 begin
   if AStmt.SetterCall <> nil then
   begin
+    { the setter's call is this statement, not another line of the source }
+    FQuietLine := True;
     LowerStmt(AStmt.SetterCall);
     Exit;
   end;
@@ -2275,7 +2281,7 @@ var
   Call: TProcCall;
   MS: TMethodCallStmt;
   Base: TFieldInfo;
-  Own, Deferred: Boolean;
+  Own, Deferred, Quiet: Boolean;
   RecMark, RecIdx, HeldSaved: Int;
 begin
   if AStmt = nil then
@@ -2293,13 +2299,19 @@ begin
   end;
   if not FOpen then
     StartBlock(NewLabel('dead'));
-  if (FEnv <> nil) and FEnv.WantLines and (AStmt.Line > 0) and
+  Quiet := FQuietLine;
+  FQuietLine := False;
+  if (FEnv <> nil) and FEnv.WantLines and (AStmt.Line > 0) and (not Quiet) and
      not (AStmt is TCompoundStmt) then
-    B.Line(AStmt.Line);
+    { the column rides above the line: a debugger is told both }
+    B.Line(AStmt.Line + Int64(AStmt.Col) * MIR_LINE_COLUMN);
   if LoweredSetterCall(AStmt) <> nil then
     { a property write the semantic pass turned into its setter's call:
       that call stands for the statement, as in upstream's backends }
-    LowerOneStmt(LoweredSetterCall(AStmt))
+  begin
+    FQuietLine := True;
+    LowerOneStmt(LoweredSetterCall(AStmt));
+  end
   else if LoweredCallStmt(AStmt) <> nil then
     LowerOneStmt(LoweredCallStmt(AStmt))
   else if AStmt is TCompoundStmt then

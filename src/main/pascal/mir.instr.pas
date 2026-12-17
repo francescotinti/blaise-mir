@@ -54,6 +54,10 @@ interface
 uses
   Classes, SysUtils, contnrs, mir.types;
 
+const
+  { a line marker holds the line, and the column times this }
+  MIR_LINE_COLUMN = 10000000;
+
 type
   TMirOp = (
     moCopy,
@@ -125,9 +129,28 @@ type
     Typ: TMirType;
   end;
 
+  { A variable of the source, for a debugger: where the emitter put it.
+    Lowering names the register or the slot; the emitter fills the offsets. }
+  TMirDebugVar = class
+  public
+    Name: string;
+    Desc: TObject;          { the front end's description of its type; not owned }
+    Reg: Int;               { the register that holds it, or -1 }
+    Slot: string;           { the slot that holds it, or '' }
+    Indirect: Boolean;      { what is held is its address }
+    IsParam, IsVarParam, IsConstParam: Boolean;
+    IsOpen: Boolean;        { an open array: Reg holds where its elements start }
+    HighReg: Int;           { for one, the register of its last index }
+    Order: Int;             { where it comes among the routine's variables }
+    Placed: Boolean;        { the emitter found it in the frame }
+    Offset: Int;            { from the frame pointer }
+    HighOffset: Int;
+  end;
+
   TMirFunction = class
   public
     Name: string;
+    DebugVars: TObjectList; { owned TMirDebugVar; nil unless asked for }
     RetType: TMirType;
     Params: TObjectList;    { owned TMirParam }
     Slots: TObjectList;     { owned TMirSlot }
@@ -406,6 +429,7 @@ end;
 
 destructor TMirFunction.Destroy;
 begin
+  DebugVars.Free();
   Blocks.Free();
   Slots.Free();
   Params.Free();
