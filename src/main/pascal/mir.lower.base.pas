@@ -49,6 +49,24 @@ type
     function ThreadLabel(const AName, ARoutine: string): string; virtual;
   end;
 
+  { Statements that are no routine's body: the program's own, a unit's
+    initialization or finalization.  What the routine made of them does
+    before and after is not in the statements: the section says. }
+  TMirSection = class
+  public
+    Name: string;                 { the symbol the routine takes }
+    IsMain: Boolean;              { the program's: two parameters, returns 0 }
+    Arg0, Arg1: Int;              { main's parameters, as the lowering made them }
+    HandlerNames: TStringList;    { the handler variables met, as written }
+    HandlerGlobals: TStringList;  { the labels of the handler variables met,
+                                    in order: module-level here, since the
+                                    statements have no routine to own them }
+    constructor Create();
+    destructor Destroy; override;
+    procedure Before(B: TMirBuilder); virtual;
+    procedure After(B: TMirBuilder); virtual;
+  end;
+
   TValKind = (vkNone, vkInt, vkBool, vkPtr, vkFloat, vkF32);
 
   { A try statement being lowered: the finally block a jump out of it has to
@@ -207,6 +225,10 @@ type
     function SelfValue: TMirOperand;
     function FieldAddr(ABase: TMirOperand; AField: TFieldInfo): TMirOperand;
     function GlobalAddr(const AName: string): TMirOperand;
+    { In statements that are no routine's body: whether AName is a
+      handler's variable, which upstream keeps at module level there
+      without the semantic pass saying so. }
+    function SectionGlobal(const AName: string): Boolean;
     function ThreadAddr(const AName: string): TMirOperand;
     function PlaceHolds(AType: TTypeDesc; AIsClassAccess: Boolean): Boolean;
     function FreshString(AReg: Int): TMirOperand;
@@ -226,6 +248,7 @@ type
     function OpenElemReached(AElem: TTypeDesc): Boolean;
   public
     FEnv: TMirEnv;                { not owned; may be nil }
+    FSection: TMirSection;        { not owned; nil for a routine's body }
     FAddrTaken: TStringList;      { not owned: the variables, in lower case,
                                     whose address a call takes }
     constructor Create(ADecl: TMethodDecl);
@@ -1556,7 +1579,7 @@ end;
 { The address of a thread variable, in the thread that runs. }
 function TLowerBase.ThreadAddr(const AName: string): TMirOperand;
 var
-  Lbl: string;
+  Lbl, Node: string;
 begin
   Lbl := '';
   if FEnv <> nil then
@@ -1565,7 +1588,15 @@ begin
     Unsupported('thread variable ' + AName + ' whose label is not certain');
   { one that holds a counted value has a node, which the routine arms on
     entry so that the thread gives the value back when it ends }
-  if FEnv.HasSymbol('_tvn_' + Lbl) and not B.ArmNode('_tvn_' + Lbl) then
+  Node := Lbl;
+  { an interface's two words have labels of their own, and one node }
+  if Copy(Node, Length(Node) - 4, 4) = '_obj' then
+    Node := Copy(Node, 0, Length(Node) - 4)
+  else if Copy(Node, Length(Node) - 5, 5) = '_itab' then
+    Node := Copy(Node, 0, Length(Node) - 5);
+  if not FEnv.HasSymbol('_tvn_' + Node) then
+    Node := Lbl;
+  if FEnv.HasSymbol('_tvn_' + Node) and not B.ArmNode('_tvn_' + Node) then
     Unsupported('thread variable ' + AName + ' that is to be armed');
   Result := B.R(B.TlsAddr(Lbl), mtPtr);
 end;
@@ -1583,6 +1614,21 @@ begin
   if Lbl = '' then
     Unsupported('global variable ' + AName + ' whose label is not certain');
   Result := B.R(B.SymAddr(Lbl), mtPtr);
+end;
+
+function TLowerBase.SectionGlobal(const AName: string): Boolean;
+var
+  I: Int;
+  Known: Boolean;
+begin
+  Result := False;
+  if (FSection = nil) or (FEnv = nil) or (AName = '') or (FindVar(AName) <> nil) then
+    Exit;
+  Known := Copy(AName, 0, 7) = '__excv_';
+  for I := 0 to FSection.HandlerNames.Count - 1 do
+    if FSection.HandlerNames.Strings[I] = AName then
+      Known := True;
+  Result := Known and (FEnv.GlobalLabel(AName, FFunc.Name) <> '');
 end;
 
 { Whether a receiver of type AType (nil for Self) is something a field can
@@ -1603,6 +1649,28 @@ function TLowerBase.FreshString(AReg: Int): TMirOperand;
 begin
   B.Retain(akString, B.R(AReg, mtPtr));
   Result := B.R(AReg, mtPtr);
+end;
+
+constructor TMirSection.Create();
+begin
+  inherited Create();
+  HandlerGlobals := TStringList.Create();
+  HandlerNames := TStringList.Create();
+end;
+
+destructor TMirSection.Destroy;
+begin
+  HandlerGlobals.Free();
+  HandlerNames.Free();
+  inherited Destroy();
+end;
+
+procedure TMirSection.Before(B: TMirBuilder);
+begin
+end;
+
+procedure TMirSection.After(B: TMirBuilder);
+begin
 end;
 
 function TMirEnv.StringLabel(const AValue: string): string;

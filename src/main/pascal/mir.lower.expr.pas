@@ -1035,6 +1035,18 @@ begin
   Result := nil;
   Owned := False;
   Fresh := False;
+  if FSection <> nil then
+  begin
+    { a handler's variable is module-level here }
+    if (AExpr is TIdentExpr) and SectionGlobal(TIdentExpr(AExpr).Name) then
+      TIdentExpr(AExpr).IsGlobal := True
+    else if (AExpr is TFieldAccessExpr) and (TFieldAccessExpr(AExpr).Base = nil) and
+            SectionGlobal(TFieldAccessExpr(AExpr).RecordName) then
+      TFieldAccessExpr(AExpr).IsGlobal := True
+    else if (AExpr is TMethodCallExpr) and (TMethodCallExpr(AExpr).ObjExpr = nil) and
+            SectionGlobal(TMethodCallExpr(AExpr).ObjectName) then
+      TMethodCallExpr(AExpr).IsGlobal := True;
+  end;
   if AExpr is TFloatLiteral then
   begin
     if (AExpr.ResolvedType = nil) or (AExpr.ResolvedType.Kind <> tyDouble) then

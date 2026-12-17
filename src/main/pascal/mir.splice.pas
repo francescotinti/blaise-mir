@@ -82,6 +82,10 @@ type
     { The one symbol starting with APrefix whose address upstream's body of
       the routine AName takes; '' when there is none or more than one. }
     function OnlySymbolIn(const AName, APrefix: string): string;
+    { The module-level places upstream's body of AName loads into the first
+      argument register or takes the address of, in order, each after a
+      space: what a routine that only releases gives up. }
+    function ReleaseTargets(const AName: string): string;
     { Whether upstream's body of the routine AName names the label ALabel:
       the whole name, not part of a longer one. }
     function RoutineNames(const AName, ALabel: string): Boolean;
@@ -235,6 +239,31 @@ begin
       Result := Sym
     else if Result <> Sym then
       Exit('');
+  end;
+end;
+
+function TAsmModule.ReleaseTargets(const AName: string): string;
+var
+  Rt: TAsmRoutine;
+  I, P, E: Int;
+  L: string;
+begin
+  Result := '';
+  Rt := Self.Find(AName);
+  if Rt = nil then
+    Exit;
+  for I := Rt.LabelLine to Rt.LastLine do
+  begin
+    L := FLines.Strings[I];
+    E := Pos('(%rip), %rdi', L);
+    if E < 0 then
+      E := Pos('(%rip), %rbx', L);
+    if E < 0 then
+      Continue;
+    P := Pos('q ', L);
+    if (P < 0) or (P > E) then
+      Continue;
+    Result := Result + ' ' + Copy(L, P + 2, E - P - 2);
   end;
 end;
 
