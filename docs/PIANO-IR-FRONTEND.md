@@ -1226,3 +1226,17 @@ Programmi di prova: `pairresult`, `float32conv`. Catena completa verde (80 progr
 Nelle due suite: 258 routine rimaste a upstream (237 + 21).
 
 Programmi di prova: `openarr7`, `fixedrecarr`. Catena completa verde (82 programmi).
+
+## 62. Interfacce in campi, variabili di modulo e parametri `const` (17 dicembre 2026)
+
+Le due parole di un valore di interfaccia (oggetto, tabella dei metodi) si leggono e si scrivono ovunque stiano, non più solo nelle variabili della routine:
+
+- **Dove stanno.** Una variabile della routine le tiene nel frame; un campo le ha affiancate; una variabile di modulo ha un'etichetta per ciascuna (`<nome>_obj`, `<nome>_itab`).
+- **Chiamata attraverso un campo o una variabile di modulo**: le due parole si leggono dopo gli argomenti e l'oggetto prende un riferimento per la durata della chiamata (la chiamata può dare al posto un altro oggetto). Solo una variabile locale o un parametro per valore ne fanno a meno, perché tengono già il riferimento.
+- **Assegnazione** a un campo o a una variabile di modulo: da `nil`, da un oggetto (con la tabella della sua classe), dal risultato di una chiamata, da un altro valore di interfaccia (l'oggetto prende un riferimento, il posto restituisce il suo, poi si copiano le due parole).
+- **Parametro `const`**: le due parole in un blocco del frame, senza riferimento proprio; una chiamata attraverso di esso lo prende per la sua durata.
+- Passaggio come argomento e confronto con `nil` da campi e variabili di modulo.
+
+Nelle due suite: 179 routine rimaste a upstream (158 + 21).
+
+Programmi di prova: `intfplaces`, `intfglobal`. Catena completa verde (84 programmi); un test di unità aggiornato per la numerazione dei registri.

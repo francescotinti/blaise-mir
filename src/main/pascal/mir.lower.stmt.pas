@@ -19,6 +19,7 @@ type
     procedure LowerSetLength(ACall: TProcCall);
     function IsRecordCall(AExpr: TASTExpr): Boolean;
     function CallAliasesDest(AExpr: TASTExpr; const AName: string; AIsGlobal: Boolean): Boolean;
+    procedure AssignIntf(AObj, ATab: Int; AExpr: TASTExpr; ACallOk: Boolean);
     procedure CallInto(AAddr: TMirOperand; ACall: TASTExpr);
     procedure CallViaTemp(AAddr: TMirOperand; AType: TTypeDesc; ACall: TASTExpr);
     procedure LowerWrite(ACall: TProcCall; ANewline: Boolean);
@@ -139,6 +140,78 @@ begin
     Result := IsIntf(TMethodDecl(TMethodCallExpr(AExpr).ResolvedMethod).ResolvedReturnType);
 end;
 
+{ A value given to an interface's two words, the object's at AObj and the
+  table's at ATab, wherever they are kept: a variable of this routine, a
+  field, a module-level variable.
+    nil: what the place held gives its reference back, and both clear.
+    a call that returns an interface: it writes two words of the frame,
+      which it finds clear and fills with a reference of the caller's; the
+      place gives up what it held and takes them.  The frame does not own
+      them meanwhile: a call that raises leaves them as upstream's does.
+    another interface value: its object gets a reference, what the place
+      held gives its own back, then the two words are copied.
+    an object: the first word takes it as a variable of the object's class
+      would, the second the table of the methods that class answers the
+      interface with. }
+procedure TLowerStmt.AssignIntf(AObj, ATab: Int; AExpr: TASTExpr; ACallOk: Boolean);
+var
+  Sym: string;
+  Mark, SObj, STab, O, T: Int;
+  Value: TMirOperand;
+  Owned, Held: Boolean;
+begin
+  if AExpr is TNilLiteral then
+  begin
+    B.Release(akClass, B.R(B.Load(mtPtr, B.R(AObj, mtPtr)), mtPtr));
+    B.Store(mtPtr, B.Imm(0, mtPtr), B.R(AObj, mtPtr));
+    B.Store(mtPtr, B.Imm(0, mtPtr), B.R(ATab, mtPtr));
+    Exit;
+  end;
+  if IsIntfCall(AExpr) then
+  begin
+    if not ACallOk then
+      Unsupported('interface result given the result of a call');
+    Sym := 'it.' + IntToStr(B.NewReg());
+    B.AddSlot(Sym, 16, 8);
+    Mark := B.SlotAddr(Sym);
+    FIntfDestReg := Mark;
+    Value := LowerExpr(AExpr);
+    if (FIntfDestReg >= 0) or (not Value.IsReg) or (Value.Reg <> Mark) then
+    begin
+      FIntfDestReg := -1;
+      Unsupported('interface variable given a call of a kind not covered');
+    end;
+    B.Release(akClass, B.R(B.Load(mtPtr, B.R(AObj, mtPtr)), mtPtr));
+    B.Store(mtPtr, B.R(B.Load(mtPtr, B.R(Mark, mtPtr)), mtPtr), B.R(AObj, mtPtr));
+    B.Store(mtPtr, B.R(B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(Mark, mtPtr),
+      B.Imm(8, mtPtr)), mtPtr)), mtPtr), B.R(ATab, mtPtr));
+    Exit;
+  end;
+  if IsIntf(AExpr.ResolvedType) then
+  begin
+    IntfWords(AExpr, '', False, nil, 'interface given something', SObj, STab, Held);
+    T := B.Load(mtPtr, B.R(STab, mtPtr));
+    O := B.Load(mtPtr, B.R(SObj, mtPtr));
+    B.Retain(akClass, B.R(O, mtPtr));
+    B.Release(akClass, B.R(B.Load(mtPtr, B.R(AObj, mtPtr)), mtPtr));
+    B.Store(mtPtr, B.R(O, mtPtr), B.R(AObj, mtPtr));
+    B.Store(mtPtr, B.R(T, mtPtr), B.R(ATab, mtPtr));
+    Exit;
+  end;
+  if (AExpr.ResolvedType = nil) or (AExpr.ResolvedType.Kind <> tyClass) then
+    Unsupported('interface variable given something that is not an object');
+  Sym := '';
+  if FEnv <> nil then
+    Sym := FEnv.ItabHook(FFunc.Name);
+  if Sym = '' then
+    Unsupported('interface variable whose table of methods is not certain');
+  Value := LowerExpr(AExpr);
+  Owned := FOwned;
+  StoreAt(B.R(AObj, mtPtr), AExpr.ResolvedType, Value, Owned, False,
+    'assignment to an interface variable');
+  B.Store(mtPtr, B.R(B.SymAddr(Sym), mtPtr), B.R(ATab, mtPtr));
+end;
+
 procedure TLowerStmt.LowerAssignment(AStmt: TAssignment);
 var
   V: TLocal;
@@ -166,6 +239,14 @@ begin
       AssignMethodPtr(FieldAddr(SelfValue(), Field), AStmt.Expr);
       Exit;
     end;
+    if IsIntf(Field.TypeDesc) then
+    begin
+      if Field.IsWeak or Field.IsUnretained then
+        Unsupported('weak field ' + Field.Name);
+      Mark := B.Copy(mtPtr, FieldAddr(SelfValue(), Field));
+      AssignIntf(Mark, B.Binary(moAdd, mtPtr, B.R(Mark, mtPtr), B.Imm(8, mtPtr)), AStmt.Expr, True);
+      Exit;
+    end;
     if Field.IsWeak then
     begin
       if (Field.TypeDesc = nil) or (Field.TypeDesc.Kind <> tyClass) then
@@ -189,6 +270,13 @@ begin
   if AStmt.IsGlobal and (not AStmt.IsThreadVar) and (AStmt.QualifierUnit = '') and
      (not AStmt.IsUnretainedLhs) and (AStmt.ResolvedLhsType <> nil) then
   begin
+    if IsIntf(AStmt.ResolvedLhsType) then
+    begin
+      { a module-level interface: a label for each of its two words }
+      Mark := B.Copy(mtPtr, GlobalAddr(AStmt.Name + '_obj'));
+      AssignIntf(Mark, B.Copy(mtPtr, GlobalAddr(AStmt.Name + '_itab')), AStmt.Expr, True);
+      Exit;
+    end;
     if IsRecordCall(AStmt.Expr) and not CallAliasesDest(AStmt.Expr, AStmt.Name, True) then
     begin
       CallInto(GlobalAddr(AStmt.Name), AStmt.Expr);
@@ -244,57 +332,10 @@ begin
   end;
   if IsIntf(V.Desc) then
   begin
-    { an object given to an interface variable: the first word takes it as
-      a variable of the object's class would, the second the table of the
-      methods that class answers the interface with }
     if not V.ByRef then
       Unsupported('assignment to an interface that is not a variable of this routine');
-    if AStmt.Expr is TNilLiteral then
-    begin
-      B.Release(akClass, B.R(B.Load(mtPtr, B.R(V.Reg, mtPtr)), mtPtr));
-      B.Store(mtPtr, B.Imm(0, mtPtr), B.R(V.Reg, mtPtr));
-      B.Store(mtPtr, B.Imm(0, mtPtr),
-        B.R(B.Binary(moAdd, mtPtr, B.R(V.Reg, mtPtr), B.Imm(8, mtPtr)), mtPtr));
-      Exit;
-    end;
-    if IsIntfCall(AStmt.Expr) then
-    begin
-      { the call writes two words of the frame, which it finds clear and
-        fills with a reference of the caller's; the variable gives up what
-        it held and takes them.  The frame does not own them meanwhile: a
-        call that raises leaves them as upstream's does. }
-      if V.Fields = '' then
-        Unsupported('interface result given the result of a call');
-      Sym := 'it.' + IntToStr(B.NewReg());
-      B.AddSlot(Sym, 16, 8);
-      Mark := B.SlotAddr(Sym);
-      FIntfDestReg := Mark;
-      Value := LowerExpr(AStmt.Expr);
-      if (FIntfDestReg >= 0) or (not Value.IsReg) or (Value.Reg <> Mark) then
-      begin
-        FIntfDestReg := -1;
-        Unsupported('interface variable given a call of a kind not covered');
-      end;
-      B.Release(akClass, B.R(B.Load(mtPtr, B.R(V.Reg, mtPtr)), mtPtr));
-      B.Store(mtPtr, B.R(B.Load(mtPtr, B.R(Mark, mtPtr)), mtPtr), B.R(V.Reg, mtPtr));
-      B.Store(mtPtr, B.R(B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(Mark, mtPtr),
-        B.Imm(8, mtPtr)), mtPtr)), mtPtr),
-        B.R(B.Binary(moAdd, mtPtr, B.R(V.Reg, mtPtr), B.Imm(8, mtPtr)), mtPtr));
-      Exit;
-    end;
-    if (AStmt.Expr.ResolvedType = nil) or (AStmt.Expr.ResolvedType.Kind <> tyClass) then
-      Unsupported('interface variable given something that is not an object');
-    Sym := '';
-    if FEnv <> nil then
-      Sym := FEnv.ItabHook(FFunc.Name);
-    if Sym = '' then
-      Unsupported('interface variable whose table of methods is not certain');
-    Value := LowerExpr(AStmt.Expr);
-    Owned := FOwned;
-    StoreAt(B.R(V.Reg, mtPtr), AStmt.Expr.ResolvedType, Value, Owned, False,
-      'assignment to an interface variable');
-    B.Store(mtPtr, B.R(B.SymAddr(Sym), mtPtr),
-      B.R(B.Binary(moAdd, mtPtr, B.R(V.Reg, mtPtr), B.Imm(8, mtPtr)), mtPtr));
+    AssignIntf(V.Reg, B.Binary(moAdd, mtPtr, B.R(V.Reg, mtPtr), B.Imm(8, mtPtr)), AStmt.Expr,
+      V.Fields <> '');
     Exit;
   end;
   Tail := InPlaceAppendTail(AStmt, FAppendReach);
@@ -1636,10 +1677,14 @@ begin
       Unsupported('method call ' + MS.Name + ' of a kind not covered');
     if (MS.ResolvedClassType <> nil) and (MS.ResolvedClassType.Kind = tyInterface) then
     begin
-      if MS.IsImplicitSelf then
+      if MS.IsImplicitSelf and (MS.ImplicitBaseInfo = nil) then
         Unsupported('interface call on a field');
-      Cond := LowerIntfCall(MS.ObjectName, MS.ObjExpr, MS.IsGlobal or MS.IsVarParam,
-        MS.ResolvedClassType, MS.Name, MS.Args, MS.ResolvedReturnTypeDesc);
+      if MS.IsImplicitSelf then
+        Cond := LowerIntfCall(MS.ObjectName, MS.ObjExpr, MS.IsGlobal or MS.IsVarParam,
+          MS.ResolvedClassType, MS.Name, MS.Args, MS.ResolvedReturnTypeDesc, MS.ImplicitBaseInfo)
+      else
+        Cond := LowerIntfCall(MS.ObjectName, MS.ObjExpr, MS.IsGlobal or MS.IsVarParam,
+          MS.ResolvedClassType, MS.Name, MS.Args, MS.ResolvedReturnTypeDesc);
       { the reference a function returns is dropped }
       if (Cond <> nil) and IsManaged(MS.ResolvedReturnTypeDesc) then
         B.Release(ArcKindOf(MS.ResolvedReturnTypeDesc), Cond);

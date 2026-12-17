@@ -128,8 +128,14 @@ begin
   begin
     if AExpr.PropIndexExpr <> nil then
       Unsupported('indexed interface property');
-    Exit(LowerIntfCall(AExpr.RecordName, AExpr.Base, AExpr.IsGlobal or AExpr.IsVarParam or
-      AExpr.IsImplicitSelf, AExpr.ResolvedClassType, AExpr.FieldName, nil, AExpr.ResolvedType));
+    if AExpr.IsImplicitSelf and (AExpr.ImplicitBaseInfo = nil) then
+      Unsupported('interface call on a field');
+    if AExpr.IsImplicitSelf then
+      Exit(LowerIntfCall(AExpr.RecordName, AExpr.Base, AExpr.IsGlobal or AExpr.IsVarParam,
+        AExpr.ResolvedClassType, AExpr.FieldName, nil, AExpr.ResolvedType,
+        AExpr.ImplicitBaseInfo));
+    Exit(LowerIntfCall(AExpr.RecordName, AExpr.Base, AExpr.IsGlobal or AExpr.IsVarParam,
+      AExpr.ResolvedClassType, AExpr.FieldName, nil, AExpr.ResolvedType));
   end;
   if AExpr.IsClassVarRead and (AExpr.ClassVarEmitName <> '') and (AExpr.ResolvedType <> nil) and
      (FEnv <> nil) and FEnv.HasSymbol(AExpr.ClassVarEmitName) then
@@ -219,6 +225,8 @@ var
   Unsigned: Boolean;
   Mark: Int;
   IV: TLocal;
+  WObj, WTab: Int;
+  WHeld: Boolean;
 begin
   LT := AExpr.Left.ResolvedType;
   RT := AExpr.Right.ResolvedType;
@@ -228,15 +236,15 @@ begin
   begin
     { an interface variable against nil: its first word, the object }
     if AExpr.Right is TNilLiteral then
-      IV := IntfVar(AExpr.Left, '', 'interface compared')
+      IntfWords(AExpr.Left, '', False, nil, 'interface compared', WObj, WTab, WHeld)
     else
-      IV := IntfVar(AExpr.Right, '', 'interface compared');
+      IntfWords(AExpr.Right, '', False, nil, 'interface compared', WObj, WTab, WHeld);
     if AExpr.Op = boEQ then
       Cond := mcEq
     else
       Cond := mcNe;
     FOwned := False;
-    Exit(B.R(B.Compare(moICmp, Cond, B.R(B.Load(mtPtr, B.R(IV.Reg, mtPtr)), mtPtr),
+    Exit(B.R(B.Compare(moICmp, Cond, B.R(B.Load(mtPtr, B.R(WObj, mtPtr)), mtPtr),
       B.Imm(0, mtPtr)), mtI8));
   end;
   if ((LT <> nil) and LT.IsFloat()) or ((RT <> nil) and RT.IsFloat()) then

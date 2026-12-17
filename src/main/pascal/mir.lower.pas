@@ -352,6 +352,20 @@ begin
     for I := 0 to Params - 1 do
     begin
       V := TLocal(FVars.Items[I]);
+      if IsIntf(V.Desc) and TMethodParam(FDecl.Params.Items[I]).IsConstParam then
+      begin
+        { a const one: the two words in a block of the frame, the
+          reference still the caller's }
+        B.AddSlot('i.' + FVarNames.Strings[I], 16, 8);
+        J := B.SlotAddr('i.' + FVarNames.Strings[I]);
+        B.Store(mtPtr, B.R(V.Reg, mtPtr), B.R(J, mtPtr));
+        B.Store(mtPtr, B.R(V.Itab, mtPtr),
+          B.R(B.Binary(moAdd, mtPtr, B.R(J, mtPtr), B.Imm(8, mtPtr)), mtPtr));
+        V.Reg := J;
+        V.ByRef := True;
+        V.IsConst := True;
+        Continue;
+      end;
       if IsIntf(V.Desc) then
       begin
         { the routine keeps the two words in a block of its own, and a

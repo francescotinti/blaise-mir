@@ -1410,7 +1410,7 @@ begin
   AssertContains('retain class %0', T);
   { Grow is the interface's second method: the second entry of the table }
   AssertContains('add ptr %7, 8', T);
-  AssertContains('calli void %9(ptr %5, i64 %2)', T);
+  AssertContains('calli void %9(ptr %6, i64 %2)', T);
   F.Free();
   F := LowerRoutine(A.Routine('None'));
   T := MirFunctionText(F);
