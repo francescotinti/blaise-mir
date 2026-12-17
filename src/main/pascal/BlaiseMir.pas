@@ -1,20 +1,27 @@
 {
-  blaise-mir - mid-level IR experiments on top of the Blaise compiler
+  blaise-mir - an IR-based code generator, assembler and linker for the
+  Blaise compiler
   SPDX-License-Identifier: Apache-2.0 WITH Swift-exception
   Uses the Blaise compiler sources (Copyright (c) 2026 Graeme Geldenhuys and
   contributors) unmodified, as a library.
 }
 program BlaiseMir;
 
-{ Stage-0 driver.  Runs the upstream front-end and native backend through
-  their public units, exposes the generated assembly to mir.splice, then
-  hands the text to the upstream assembler and linker.
+{ The driver.  Runs upstream's unit loader and semantic analysis through
+  their public units, and then one of three things:
+
+    no flag     upstream's backend, assembler and linker: the reference
+    --mir       upstream's module, with the body of every routine the IR
+                covers spliced over upstream's (mir.splice)
+    --mir-own   nothing of upstream's backend: the module is lowered, emitted,
+                assembled (mir.encode.x86_64, mir.obj) and linked
+                (mir.link.elf) here, on a runtime compiled here
 
   It follows the whole-program path of upstream's Blaise.pas (the one
   --no-incremental takes): every unit is analysed and generated into one
-  assembly text.  Not handled yet, and reported as such: a unit as the top
-  source, prebuilt unit objects on the search path, and an
-  implementation-use cycle between units. }
+  module.  Not handled: prebuilt unit objects on the search path, an
+  implementation-use cycle between units, and targets other than
+  Linux x86-64.  See docs/USAGE.md for the options. }
 
 uses
   SysUtils, Classes, contnrs,

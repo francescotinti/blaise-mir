@@ -1,0 +1,48 @@
+# Testing
+
+Upstream is the oracle. A check passes when blaise-mir's result is the same as upstream's: the same output, the same heap behaviour, or the same bytes.
+
+Why heap counts: output alone does not show a reference that is never released, or one released twice that happens not to crash. `tests/heapcount.sh` counts, under gdb, how many times a program enters the runtime's allocation and release routines.
+
+## The chain
+
+Run after every change, in this order. About 40 minutes in all.
+
+| Command | What it proves |
+|---|---|
+| `./build.sh` | builds `target/blaise-mir` with the pinned upstream compiler |
+| `./tests/unit.sh` | unit tests of the IR, the lowering and the splicer |
+| `./tests/encode.sh` | **assembler**: the object written here is byte-identical to the one upstream's assembler writes, for every test program, the compiler, the standard library's tests and each runtime unit; unknown texts are refused |
+| `./tests/link.sh` | **linker**: the executable written here is byte-identical to the one upstream's linker writes from the same objects — static and dynamic — for every test program, the compiler, the standard library's tests and hand-written objects; the programs run as upstream's builds do; the runtime objects define what upstream's define |
+| `./tests/selfhost.sh` | **self-hosting**: blaise-mir built by itself builds itself again to the same bytes; with no upstream binary reachable it builds the runtime, every test program and upstream's compiler, which rebuilds itself identically |
+| `./tests/check.sh --self` | **hybrid mode**: every test program built through the IR prints, allocates and frees as upstream's build does; the upstream compiler built through blaise-mir rebuilds itself byte-identically; frame sizes stay within bounds |
+| `./tests/own.sh` | **independent mode**: the same, with the module written without upstream's code generator |
+| `./tests/data.sh` | **data**: every block of class and interface data is the one upstream's backend writes; the walk meets exactly the routines upstream's text has, bound the same way |
+| `./tests/suite.sh` | upstream's own test suites (standard library and compiler), built by upstream and through the IR, report the same, test by test |
+| `./tests/suite.sh --own` | the same, built without upstream's code generator |
+| `./tests/workloads.sh` | the compiler built with IR routines, run in ways the self-rebuild never does (other targets, incremental builds, dumps, faulty sources), writes the same files, streams and exit codes as upstream's |
+
+The suites reach code the self-rebuild never runs: the arm64 backend, the Mach-O and PE writers, error paths. One compiler test fails for want of its environment; what is required is that it fails the same way in both builds.
+
+## Helpers
+
+| Script | Use |
+|---|---|
+| `tests/heapcount.sh PROGRAM` | prints `small-alloc large-alloc small-free large-free` |
+| `tests/frames.sh UPSTREAM_BIN IR_BIN [LIMIT]` | compares the frame of every routine in two builds; a much larger frame in a recursive routine lowers the recursion depth the stack bears |
+| `tests/ircoverage.sh SYMBOLS PROGRAM` | which of the routines the IR wrote a run really executes (gdb with Python) |
+| `./tests/suite.sh --coverage`, `./tests/workloads.sh --coverage` | the same, over the suites and the workloads |
+
+## Debugger check
+
+When `pdr` (from [opdebugger](https://github.com/graemeg/opdebugger)) is found at `$PDR`, `check.sh` steps through a program built in hybrid mode with `--debug-opdf`.
+
+## Finding the routine behind a difference
+
+In hybrid mode, `--mir-range FROM UPTO` sends only some routines through the IR. Halve the range until one routine is left, then compare its IR (`--emit-mir --mir-only NAME`) and its assembly with upstream's.
+
+## Test sources
+
+- `tests/programs/`: 128 programs, each written for one family of constructs; every check that says "every test program" runs all of them.
+- `tests/broken.pas`, `tests/faulty.pas`: sources with errors, for the checks of how errors are reported.
+- `tests/upstream-bugs/`: see [UPSTREAM.md](UPSTREAM.md).
