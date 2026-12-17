@@ -1465,3 +1465,26 @@ Per scrivere il modulo senza il testo di upstream bisogna sapere, senza guardarl
 Inoltre `main` decide la chiamata a `_UnwindInit` da `GNoUnwindTables` e quella a `_LeakTrackerEnable` dalle opzioni, non più dal testo.
 
 `tests/data.sh` ora esige anche: nessuna routine legata diversamente, nessuna attesa e assente, nessuna etichetta diversa. Su 124 programmi: 35483 routine legate come le lega upstream, 8572 etichette di variabile date dalla regola come nel testo; zero differenze.
+
+## 81. Parte 5: il modulo scritto senza il generatore di upstream (17 dicembre 2026)
+
+Nuova opzione `--mir-own`. Con essa il driver **non chiama il backend di upstream**: né `CreateCodeGen`, né `AppendUnit`/`AppendProgram`/`Generate`. Di upstream restano, usati come libreria: lexer, parser, analisi semantica, caricamento delle unit, e il passo finale di assemblaggio e link (parti 6 e 7).
+
+Come è fatto:
+
+- `TAsmModule.CreateOwn`: un modulo senza testo di partenza. Le routine si dichiarano (`Declare`: simbolo, legatura, posto nella tabella di unwind), poi ricevono il corpo; i dati si aggiungono a blocchi (`AddData`); gli import con `AddImport`.
+- la visita del programma gira due volte: la prima dichiara ogni routine (`MirDeclaring`), così un corpo può nominare una routine che viene dopo; la seconda fa i corpi. È la stessa visita del confronto di §80, quindi le routine sono per costruzione quelle che upstream avrebbe scritto.
+- i dati sono i blocchi di `TDataWriter` (§77–§79), le stringhe il pool proprio (`__ms<n>`), la tabella di unwind è scritta da `mir.unwind` con ancora ed estensione proprie (`.Lmir_text_lo`/`.Lmir_text_hi`), la sezione `.blaise.imports` viene dalle dichiarazioni `external` con libreria.
+- le routine scritte in assembly (`assembler; nostackframe`) sono il testo dei loro `TAsmStmt`, copiato com'è.
+- le etichette di variabili e tabelle di interfaccia vengono dalle regole di §80, non dal testo.
+
+Se una routine è rifiutata dal lowering, `--mir-own` si ferma e la nomina: non c'è più un corpo di upstream a cui ricadere. Limiti dichiarati: solo x86-64, niente informazioni di debug (OPDF).
+
+Verifiche:
+
+- `tests/own.sh` (nuovo): ogni programma di prova costruito così stampa, alloca e libera come la build di upstream (117 programmi; 5 hanno ancora una routine rifiutata, elencati per nome nello script, che fallisce se la lista cambia); il modulo non contiene etichette del backend di upstream; **il compilatore costruito così ricompila il compilatore identico, byte per byte, a quello di upstream**.
+- `tests/suite.sh --own`: le due suite di upstream costruite così riportano gli stessi esiti (libreria: OK 1210 test, 12 ignorati; compilatore: 6369 test, lo stesso unico fallimento).
+- `tests/data.sh`: in più, le routine in assembly sono copiate come le copia upstream (73 nel nuovo programma di prova `asmproc`, che usa `Sync.Atomics`); la sezione degli import è stata confrontata a mano su tre programmi (uguale).
+- lowering: assegnazione a un'interfaccia e a una closure di thread, variabili statiche lette e scritte per nome di classe, array statico come deposito: `threadfini`, `output`, `genstatics` non hanno più routine rifiutate.
+
+Catena completa verde: 122 programmi, compilatore 4375 routine dall'IR e 0 tenute, suite e carichi di lavoro come prima.

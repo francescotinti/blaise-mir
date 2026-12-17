@@ -121,6 +121,7 @@ begin
   { with a base written out, the base says where the object is, whatever
     the first name of the chain is }
   if AExpr.IsGlobal and (AExpr.Base = nil) and (not AExpr.IsClassNameAccess) and
+     (not AExpr.IsClassVarRead) and
      (AExpr.IsMethodCall or (AExpr.PropRead <> nil) or
      (AExpr.FieldInfo = nil) or AExpr.IsImplicitSelf) then
     Unsupported('member ' + AExpr.FieldName + ' of the global variable ' + AExpr.RecordName);
@@ -1556,6 +1557,16 @@ begin
   begin
     AArr := AExpr.ResolvedType;
     Exit(LowerBigSet(AExpr));
+  end;
+  if (AExpr is TFieldAccessExpr) and TFieldAccessExpr(AExpr).IsClassVarRead and
+     (TFieldAccessExpr(AExpr).ClassVarEmitName <> '') and (AExpr.ResolvedType <> nil) and
+     (AExpr.ResolvedType.Kind in [tyDynArray, tyStaticArray]) and
+     (ElemTypeOf(AExpr.ResolvedType) <> nil) and (FEnv <> nil) and
+     FEnv.HasSymbol(TFieldAccessExpr(AExpr).ClassVarEmitName) then
+  begin
+    { a static variable that is an array: a global under its label }
+    AArr := AExpr.ResolvedType;
+    Exit(B.R(B.SymAddr(TFieldAccessExpr(AExpr).ClassVarEmitName), mtPtr));
   end;
   if not IsFieldPlace(AExpr) then
   begin

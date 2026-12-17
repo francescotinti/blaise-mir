@@ -400,8 +400,23 @@ begin
   end;
   if AStmt.IsGlobal and AStmt.IsThreadVar and (AStmt.QualifierUnit = '') and
      (not AStmt.IsUnretainedLhs) and (AStmt.ResolvedLhsType <> nil) and
-     (KindOf(AStmt.ResolvedLhsType) <> vkNone) then
+     ((KindOf(AStmt.ResolvedLhsType) <> vkNone) or IsIntf(AStmt.ResolvedLhsType) or
+      IsRefProc(AStmt.ResolvedLhsType)) then
   begin
+    if IsRefProc(AStmt.ResolvedLhsType) then
+    begin
+      { a thread's closure: its two words }
+      AssignClosure(B.Copy(mtPtr, ThreadAddr(AStmt.Name)), AStmt.Expr, 0);
+      Exit;
+    end;
+    if IsIntf(AStmt.ResolvedLhsType) then
+    begin
+      { a thread's interface: a label for each of its two words }
+      Mark := B.Copy(mtPtr, ThreadAddr(AStmt.Name + '_obj'));
+      AssignIntf(Mark, B.Copy(mtPtr, ThreadAddr(AStmt.Name + '_itab')), AStmt.Expr, True,
+        AStmt.ResolvedLhsType);
+      Exit;
+    end;
     { a thread variable: the value, then the store, with a field's rules }
     Value := LowerValueOf(AStmt.Expr, AStmt.ResolvedLhsType);
     Owned := FOwned;

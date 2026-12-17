@@ -47,6 +47,7 @@ type
     Replaced: Boolean;
     NewBody: TStringList;    { owned; nil unless the body was replaced }
     NewUnwind: TUnwRoutine;  { owned; nil when the new body owns nothing }
+    OwnBind: string;         { in a module of the program's own: '.globl', '.weak' or '' }
     destructor Destroy; override;
   end;
 
@@ -66,11 +67,34 @@ type
     FLabelLine: TDictionary<string, Int>;            { the line of every global label }
     FLabelSec: TDictionary<string, string>;          { and the section it is in }
     FLabelOrder: TStringList;                        { the global labels as they come }
+    FOwn: Boolean;                                   { no text of upstream's: all is declared }
+    FData: TStringList;                              { the data of such a module, sections and all }
+    FCode: TStringList;                              { its code that is no routine }
+    FImports: TStringList;                           { 'symbol<tab>library' }
     procedure Scan;
     procedure WriteUnwind(AOut: TStringList);
+    procedure WriteOwnStrings(AOut: TStringList);
+    function OwnText: string;
   public
     constructor Create(const AText: string);
+    { A module with no text of upstream's.  Its routines are declared, then
+      given their bodies; its data is added block by block.  AUnwind: it
+      has an unwind table. }
+    constructor CreateOwn(AUnwind: Boolean);
     destructor Destroy; override;
+    function IsOwn: Boolean;
+    { A routine of such a module, bound with ABind ('.globl', '.weak', '');
+      AFramed: an unwinding may have to clean its frame. }
+    procedure Declare(const AName, ABind: string; AFramed: Boolean);
+    { A label of its data; AThread for one in a thread's storage. }
+    procedure DeclareLabel(const AName: string; AThread: Boolean);
+    { Lines for the section ASection ('data', 'rodata', 'tbss', 'tdata',
+      or 'text' for code that is no routine). }
+    procedure AddData(const ASection: string; ALines: TStringList);
+    { A routine another library provides. }
+    procedure AddImport(const ASymbol, ALib: string);
+    { The declared routines that have no body yet, each after a space. }
+    function Unfinished: string;
     function RoutineCount: Int;
     function Routine(AIndex: Int): TAsmRoutine;
     function Find(const AName: string): TAsmRoutine;
@@ -119,6 +143,9 @@ type
     { The directive that binds the routine AName in upstream's text:
       '.globl', '.weak', or '' for a routine only this text sees. }
     function HeadOf(const AName: string): string;
+    { The lines of upstream's body of the routine AName, each with a line
+      end after it. }
+    function BodyText(const AName: string): string;
     procedure ReplaceRoutine(const AName: string; ABody: TStringList; AUnwind: TUnwRoutine);
     { A routine upstream's text does not have, put after all of it.  Its
       body owns nothing an unwinding would have to clean. }
@@ -143,6 +170,198 @@ begin
   NewUnwind.Free();
   NewBody.Free();
   inherited Destroy();
+end;
+
+constructor TAsmModule.CreateOwn(AUnwind: Boolean);
+begin
+  FOwn := True;
+  FLines := TStringList.Create();
+  FRoutines := TObjectList.Create(True);
+  FByName := TDictionary<string, TAsmRoutine>.Create();
+  FOldRecord := TDictionary<string, TUnwRoutine>.Create();
+  FLabels := TDictionary<string, Boolean>.Create();
+  FStrings := TDictionary<string, string>.Create();
+  FLabelLine := TDictionary<string, Int>.Create();
+  FLabelSec := TDictionary<string, string>.Create();
+  FLabelOrder := TStringList.Create();
+  FData := TStringList.Create();
+  FCode := TStringList.Create();
+  FImports := TStringList.Create();
+  FImports.CaseSensitive := True;
+  if AUnwind then
+    FUnwind := TUnwBlock.CreateOwn('.Lmir_text_lo', '.Lmir_text_hi - .Lmir_text_lo');
+end;
+
+function TAsmModule.IsOwn: Boolean;
+begin
+  Result := FOwn;
+end;
+
+procedure TAsmModule.Declare(const AName, ABind: string; AFramed: Boolean);
+var
+  R: TAsmRoutine;
+begin
+  if FByName.ContainsKey(AName) then
+    raise ESpliceError.Create('Routine ' + AName + ' declared twice');
+  R := TAsmRoutine.Create();
+  R.Name := AName;
+  R.OwnBind := ABind;
+  R.FirstLine := 0;
+  R.LabelLine := 0;
+  R.LastLine := -1;
+  if AFramed and (FUnwind <> nil) then
+  begin
+    R.StartLbl := '.Lmir_s' + IntToStr(FRoutines.Count);
+    R.EndLbl := '.Lmir_e' + IntToStr(FRoutines.Count);
+  end;
+  FRoutines.Add(R);
+  FByName.Add(AName, R);
+  if not FLabels.ContainsKey(AName) then
+    FLabels.Add(AName, False);
+end;
+
+procedure TAsmModule.DeclareLabel(const AName: string; AThread: Boolean);
+begin
+  if not FLabels.ContainsKey(AName) then
+    FLabels.Add(AName, AThread);
+end;
+
+procedure TAsmModule.AddData(const ASection: string; ALines: TStringList);
+begin
+  if ASection = 'text' then
+  begin
+    FCode.Add('.text');
+    FCode.AddStrings(ALines);
+    Exit;
+  end;
+  if ASection = 'data' then
+    FData.Add('.data')
+  else if ASection = 'rodata' then
+    FData.Add('.section .rodata')
+  else if ASection = 'tbss' then
+    FData.Add('.section .tbss,"awT",@nobits')
+  else if ASection = 'tdata' then
+    FData.Add('.section .tdata,"awT",@progbits')
+  else
+    raise ESpliceError.Create('No section ' + ASection + ' for data');
+  FData.AddStrings(ALines);
+end;
+
+procedure TAsmModule.AddImport(const ASymbol, ALib: string);
+begin
+  if FImports.IndexOf(ASymbol + #9 + ALib) < 0 then
+    FImports.Add(ASymbol + #9 + ALib);
+end;
+
+function TAsmModule.Unfinished: string;
+var
+  I: Int;
+begin
+  Result := '';
+  for I := 0 to FRoutines.Count - 1 do
+    if not TAsmRoutine(FRoutines.Items[I]).Replaced then
+      Result := Result + ' ' + TAsmRoutine(FRoutines.Items[I]).Name;
+end;
+
+{ A string as the operand of an .ascii directive of the imports section. }
+function ImportOperand(const AText: string): string;
+var
+  I: Int;
+begin
+  Result := '';
+  for I := 0 to Length(AText) - 1 do
+  begin
+    if (Copy(AText, I, 1) = '\') or (Copy(AText, I, 1) = '"') then
+      Result := Result + '\';
+    Result := Result + Copy(AText, I, 1);
+  end;
+end;
+
+{ The whole text of a module of the program's own: the routines in the
+  order they were declared, between the two labels the unwind table
+  measures the code by; the data; the string pool; the unwind table; the
+  names of the routines other libraries provide. }
+function TAsmModule.OwnText: string;
+var
+  Fresh: TStringList;
+  K, Tab: Int;
+  R: TAsmRoutine;
+  Pair: string;
+begin
+  Fresh := TStringList.Create();
+  try
+    Fresh.Add('.text');
+    Fresh.Add('.Lmir_text_lo:');
+    for K := 0 to FRoutines.Count - 1 do
+    begin
+      R := TAsmRoutine(FRoutines.Items[K]);
+      if not R.Replaced then
+        raise ESpliceError.Create('Routine ' + R.Name + ' has no body');
+      Fresh.Add('.text');
+      if R.OwnBind <> '' then
+        Fresh.Add(R.OwnBind + ' ' + R.Name);
+      Fresh.Add(R.Name + ':');
+      if R.StartLbl <> '' then
+        Fresh.Add(R.StartLbl + ':');
+      Fresh.AddStrings(R.NewBody);
+      if R.EndLbl <> '' then
+        Fresh.Add(R.EndLbl + ':');
+      Fresh.Add('.type ' + R.Name + ', @function');
+    end;
+    if FAdded <> nil then
+      Fresh.AddStrings(FAdded);
+    Fresh.AddStrings(FCode);
+    Fresh.Add('.text');
+    Fresh.Add('.Lmir_text_hi:');
+    Fresh.Add('.section .note.GNU-stack,"",@progbits');
+    Fresh.AddStrings(FData);
+    WriteOwnStrings(Fresh);
+    if FUnwind <> nil then
+    begin
+      Fresh.Add(#9'.section blaise_unwind,"aw",@progbits');
+      Fresh.Add(#9'.balign 8');
+      WriteUnwind(Fresh);
+    end;
+    Fresh.Add('.text');
+    if FImports.Count > 0 then
+    begin
+      FImports.Sort();
+      Fresh.Add('.section .blaise.imports,"",@progbits');
+      for K := 0 to FImports.Count - 1 do
+      begin
+        Pair := FImports.Strings[K];
+        Tab := Pos(#9, Pair);
+        Fresh.Add(#9'.ascii "' + ImportOperand(Copy(Pair, 0, Tab)) + '"');
+        Fresh.Add(#9'.byte 0');
+        Fresh.Add(#9'.ascii "' + ImportOperand(Copy(Pair, Tab + 1, Length(Pair) - Tab - 1)) + '"');
+        Fresh.Add(#9'.byte 0');
+      end;
+    end;
+    Result := Fresh.Text;
+  finally
+    Fresh.Free();
+  end;
+end;
+
+procedure TAsmModule.WriteOwnStrings(AOut: TStringList);
+var
+  K: Int;
+begin
+  if FOwnStrings = nil then
+    Exit;
+  AOut.Add('.section .rodata');
+  for K := 0 to FOwnStrings.Count - 1 do
+  begin
+    AOut.Add('.balign 8');
+    AOut.Add('__ms' + IntToStr(K) + ':');
+    AOut.Add(#9'.quad ' + IntToStr(Length(FOwnStrings.Strings[K])));
+    AOut.Add(#9'.long 0');
+    AOut.Add(#9'.long -1');
+    AOut.Add(#9'.quad ' + IntToStr(Length(FOwnStrings.Strings[K])));
+    if Length(FOwnStrings.Strings[K]) > 0 then
+      AOut.Add(#9'.ascii "' + AsmEscapeString(FOwnStrings.Strings[K]) + '"');
+    AOut.Add(#9'.byte 0');
+  end;
 end;
 
 constructor TAsmModule.Create(const AText: string);
@@ -746,6 +965,19 @@ begin
   end;
 end;
 
+function TAsmModule.BodyText(const AName: string): string;
+var
+  R: TAsmRoutine;
+  I: Int;
+begin
+  Result := '';
+  R := Find(AName);
+  if R = nil then
+    Exit;
+  for I := R.LabelLine + 1 to R.LastLine - 1 do
+    Result := Result + FLines.Strings[I] + #10;
+end;
+
 function TAsmModule.OtherLabels: TStringList;
 var
   I: Int;
@@ -781,6 +1013,8 @@ var
   end;
 
 begin
+  if FOwn then
+    Exit(OwnText());
   if (FReplaced = 0) and (FAdded = nil) and (FOwnStrings = nil) then
     Exit(FLines.Text);
   Fresh := TStringList.Create();
@@ -809,22 +1043,7 @@ begin
     CopyUpTo(FLines.Count - 1);
     if FAdded <> nil then
       Fresh.AddStrings(FAdded);
-    if FOwnStrings <> nil then
-    begin
-      Fresh.Add('.section .rodata');
-      for K := 0 to FOwnStrings.Count - 1 do
-      begin
-        Fresh.Add('.balign 8');
-        Fresh.Add('__ms' + IntToStr(K) + ':');
-        Fresh.Add(#9'.quad ' + IntToStr(Length(FOwnStrings.Strings[K])));
-        Fresh.Add(#9'.long 0');
-        Fresh.Add(#9'.long -1');
-        Fresh.Add(#9'.quad ' + IntToStr(Length(FOwnStrings.Strings[K])));
-        if Length(FOwnStrings.Strings[K]) > 0 then
-          Fresh.Add(#9'.ascii "' + AsmEscapeString(FOwnStrings.Strings[K]) + '"');
-        Fresh.Add(#9'.byte 0');
-      end;
-    end;
+    WriteOwnStrings(Fresh);
     Result := Fresh.Text;
   finally
     Fresh.Free();
