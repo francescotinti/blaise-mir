@@ -50,8 +50,9 @@ procedure TLowerStmt.LowerFieldAssignment(AStmt: TFieldAssignment);
 var
   Value, Recv: TMirOperand;
   Owned: Boolean;
-  RecvType: TTypeDesc;
+  RecvType, ArrT: TTypeDesc;
   Base: TFieldInfo;
+  ArrR: Int;
 begin
   if AStmt.SetterCall <> nil then
   begin
@@ -90,6 +91,39 @@ begin
     if FOwned or FRecvRecord or not PlaceHolds(RecvType, AStmt.IsClassAccess) then
       Unsupported('assignment to a method pointer of something that is not a borrowed object');
     AssignMethodPtr(FieldAddr(Recv, AStmt.FieldInfo), AStmt.Expr);
+    Exit;
+  end;
+  if IsIntf(AStmt.FieldInfo.TypeDesc) and (not AStmt.FieldInfo.IsWeak) and
+     (not AStmt.FieldInfo.IsUnretained) then
+  begin
+    { an interface field: the place first, then its two words }
+    Base := nil;
+    if AStmt.IsImplicitSelf then
+      Base := AStmt.ImplicitBaseInfo;
+    Recv := LowerReceiver(AStmt.RecordName, AStmt.ObjExpr, Base, RecvType,
+      GlobalKind(AStmt.IsGlobal, AStmt.IsClassAccess));
+    if FOwned or ((not FRecvRecord) and not PlaceHolds(RecvType, AStmt.IsClassAccess)) then
+      Unsupported('assignment to an interface of something that is not a borrowed object');
+    ArrR := B.Copy(mtPtr, FieldAddr(Recv, AStmt.FieldInfo));
+    AssignIntf(ArrR, B.Binary(moAdd, mtPtr, B.R(ArrR, mtPtr), B.Imm(8, mtPtr)), AStmt.Expr, True);
+    Exit;
+  end;
+  if IsPlainStaticArray(AStmt.FieldInfo.TypeDesc) and IsPlainStaticArray(AStmt.Expr.ResolvedType) and
+     (AStmt.Expr.ResolvedType.RawSize() = AStmt.FieldInfo.TypeDesc.RawSize()) and
+     ((AStmt.Expr is TIdentExpr) or (AStmt.Expr is TFieldAccessExpr)) then
+  begin
+    { a whole fixed array given to a field: where the value is, where the
+      field is, then its bytes }
+    Value := ArrayStorage(AStmt.Expr, ArrT);
+    Base := nil;
+    if AStmt.IsImplicitSelf then
+      Base := AStmt.ImplicitBaseInfo;
+    Recv := LowerReceiver(AStmt.RecordName, AStmt.ObjExpr, Base, RecvType,
+      GlobalKind(AStmt.IsGlobal, AStmt.IsClassAccess));
+    if FOwned or ((not FRecvRecord) and not PlaceHolds(RecvType, AStmt.IsClassAccess)) then
+      Unsupported('assignment to an array of something that is not a borrowed object');
+    B.Call('memcpy', mtVoid, [FieldAddr(Recv, AStmt.FieldInfo), Value,
+      B.Imm(AStmt.FieldInfo.TypeDesc.RawSize(), mtI64)]);
     Exit;
   end;
   Value := LowerValueOf(AStmt.Expr, AStmt.FieldInfo.TypeDesc);
@@ -259,6 +293,16 @@ begin
     if IsRecordCall(AStmt.Expr) and not IsPlainRecord(Field.TypeDesc) then
     begin
       CallViaTemp(FieldAddr(SelfValue(), Field), Field.TypeDesc, AStmt.Expr);
+      Exit;
+    end;
+    if IsPlainStaticArray(Field.TypeDesc) and IsPlainStaticArray(AStmt.Expr.ResolvedType) and
+       (AStmt.Expr.ResolvedType.RawSize() = Field.TypeDesc.RawSize()) and
+       ((AStmt.Expr is TIdentExpr) or (AStmt.Expr is TFieldAccessExpr)) then
+    begin
+      { a whole fixed array: its bytes }
+      Value := ArrayStorage(AStmt.Expr, ArrT);
+      B.Call('memcpy', mtVoid, [FieldAddr(SelfValue(), Field), Value,
+        B.Imm(Field.TypeDesc.RawSize(), mtI64)]);
       Exit;
     end;
     Value := LowerValueOf(AStmt.Expr, Field.TypeDesc);
@@ -1669,7 +1713,37 @@ begin
   else if AStmt is TMethodCallStmt then
   begin
     MS := TMethodCallStmt(AStmt);
-    if MS.IsConstructorCall then Unsupported('constructor call');
+    if MS.IsConstructorCall then
+    begin
+      { TFoo.Create(...) with the result dropped.  The semantic pass makes
+        it a construction through the class as a value: the runtime makes
+        the instance with its first reference, the constructor and
+        AfterConstruction go through its table of methods, and the
+        reference is given back. }
+      if (not MS.IsMetaclassDispatch) or MS.IsGlobal or MS.IsVarParam or
+         (MS.ResolvedClassType = nil) or (MS.ResolvedClassType.Kind <> tyClass) then
+        Unsupported('constructor call');
+      if MS.ObjExpr <> nil then
+        Cond := LowerExpr(MS.ObjExpr)
+      else if (FindVar(MS.ObjectName) <> nil) and (FindVar(MS.ObjectName).Desc <> nil) and
+              (FindVar(MS.ObjectName).Desc.Kind = tyMetaClass) then
+        Cond := ReadVar(FindVar(MS.ObjectName))
+      else
+      begin
+        if (FindVar(MS.ObjectName) <> nil) or
+           (not SameText(MS.ObjectName, MS.ResolvedClassType.Name)) or (FEnv = nil) or
+           not FEnv.HasSymbol('typeinfo_' + ClassStem(MS.ResolvedClassType)) then
+          Unsupported('constructor call');
+        FOwned := False;
+        Cond := B.R(B.SymAddr('typeinfo_' + ClassStem(MS.ResolvedClassType)), mtPtr);
+      end;
+      if FOwned or (Cond.Typ <> mtPtr) then
+        Unsupported('constructor call');
+      Cond := LowerConstruct(MS.ResolvedClassType, TMethodDecl(MS.ResolvedMethod), MS.Args,
+        MS.Name, Cond);
+      B.Release(akClass, Cond);
+      Exit;
+    end;
     if MS.IsGlobal and (MS.IsStaticCall or MS.IsImplicitSelf) then
       Unsupported('member of a global variable');
     if (MS.LoweredCall <> nil) or MS.IsBuiltinToString or MS.IsMetaclassDispatch or

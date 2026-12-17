@@ -176,7 +176,10 @@ begin
   if PT.IsReference and (not AGlobal) and (AField = nil) then
     V := FindVar(AName);
   IsClosure := (V <> nil) and IsRefProc(V.Desc) and (not V.ByRef) and (V.Slot = '');
-  if (PT.IsReference and not IsClosure) or (PT.CallingConv <> '') or (PT.IsMethodPtr and AGlobal) or
+  { cdecl is this target's own convention (upstream's ForeignDiffers is
+    False for System V), so such an address is called as any other }
+  if (PT.IsReference and not IsClosure) or
+     ((PT.CallingConv <> '') and (PT.CallingConv <> 'cdecl')) or (PT.IsMethodPtr and AGlobal) or
      ((AField <> nil) and not PT.IsMethodPtr) then
     Unsupported('call through ' + AName + ', which is not a plain routine address');
   if AArgs.Count <> PT.Params.Count then

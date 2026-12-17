@@ -1240,3 +1240,14 @@ Le due parole di un valore di interfaccia (oggetto, tabella dei metodi) si leggo
 Nelle due suite: 179 routine rimaste a upstream (158 + 21).
 
 Programmi di prova: `intfplaces`, `intfglobal`. Catena completa verde (84 programmi); un test di unità aggiornato per la numerazione dei registri.
+
+## 63. Costruttore come istruzione, puntatori `cdecl`, array fissi nei campi (17 dicembre 2026)
+
+- **`TFoo.Create(...)` come istruzione**, con il risultato scartato: l'analisi semantica la rende una costruzione attraverso la classe come valore; il runtime crea l'istanza con il primo riferimento, costruttore e `AfterConstruction` passano dalla tabella dei metodi, e il riferimento viene restituito subito (l'oggetto è distrutto lì).
+- **Chiamata attraverso una variabile di tipo procedurale `cdecl`**: su System V è la convenzione propria del bersaglio (per upstream `ForeignDiffers` è falso), quindi la chiamata è quella ordinaria. Erano i wrapper di OpenSSL della libreria standard (46 routine).
+- **Array fisso intero assegnato a un campo** (di `Self`, di un altro oggetto, di un record): i suoi byte, con `memcpy`, come upstream.
+- Campo di interfaccia di un altro oggetto: assegnazione con le regole della §62.
+
+Nelle due suite: 114 routine rimaste a upstream (93 + 21).
+
+Programmi di prova: `ctorstmt`, `cdeclptr`. Catena completa verde (86 programmi).
