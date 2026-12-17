@@ -1648,13 +1648,28 @@ var
   ElseL, Done, Next, Mid: string;
 begin
   if AStmt.IsStringCase then
-    Unsupported('case over a string');
-  Sel := LowerInt(AStmt.Selector, 'case selector');
-  EndFullExpression();
-  if Sel.IsReg then
-    Sel32 := B.Convert(moTrunc, mtI32, Sel)
+  begin
+    { over a string: each label is compared by the runtime, in order.  The
+      selector is read once and kept as it is: upstream takes no reference
+      on it, and one a call or a concatenation made for the occasion it
+      never gives back, so neither does this }
+    Sel := LowerExpr(AStmt.Selector);
+    if Sel.Typ <> mtPtr then
+      Unsupported('case over a string whose selector is not one');
+    LoseFresh(Sel);
+    FOwned := False;
+    Sel32 := B.Copy(mtPtr, Sel);
+    EndFullExpression();
+  end
   else
-    Sel32 := B.Copy(mtI32, Low32(Sel));
+  begin
+    Sel := LowerInt(AStmt.Selector, 'case selector');
+    EndFullExpression();
+    if Sel.IsReg then
+      Sel32 := B.Convert(moTrunc, mtI32, Sel)
+    else
+      Sel32 := B.Copy(mtI32, Low32(Sel));
+  end;
   ElseL := NewLabel('caseelse');
   Done := NewLabel('caseend');
   Labels := TStringList.Create();
@@ -1668,7 +1683,18 @@ begin
       begin
         Value := TASTExpr(Branch1.Values.Items[J]);
         Next := NewLabel('casenext');
-        if Value is TSetRangeExpr then
+        if AStmt.IsStringCase then
+        begin
+          if Value is TSetRangeExpr then
+            Unsupported('range of strings as a case label');
+          Lo := LowerExpr(Value);
+          if FOwned or (Lo.Typ <> mtPtr) then
+            Unsupported('case label that is not a string constant');
+          C := B.Call('_StringEquals', mtI8, [B.R(Sel32, mtPtr), Lo]);
+          Branch(B.R(B.Compare(moICmp, mcNe, B.R(C, mtI8), B.Imm(0, mtI8)), mtI8),
+            Labels.Strings[I], Next);
+        end
+        else if Value is TSetRangeExpr then
         begin
           Lo := Low32(LowerInt(TSetRangeExpr(Value).LowExpr, 'case label'));
           C := B.Compare(moICmp, mcSLt, B.R(Sel32, mtI32), Lo);
