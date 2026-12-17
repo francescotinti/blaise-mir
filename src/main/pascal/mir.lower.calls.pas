@@ -799,8 +799,7 @@ begin
     if Field.TypeDesc.Kind = tyRecord then
     begin
       { a record goes by its address whatever the mode }
-      if (Field.TypeDesc <> AParam.ResolvedType) or
-         (AParam.IsOutParam and not IsPlainRecord(Field.TypeDesc)) then
+      if Field.TypeDesc <> AParam.ResolvedType then
         Unsupported('argument passed by reference to ' + AName + ' as another type');
     end
     else if (KindOf(Field.TypeDesc) = vkNone) or
@@ -844,8 +843,7 @@ begin
   if (V.Desc = nil) or (AParam.ResolvedType = nil) or
      (V.Desc.Kind <> AParam.ResolvedType.Kind) or
      (ByteSizeOf(V.Desc) <> ByteSizeOf(AParam.ResolvedType)) or
-     ((V.Desc.Kind = tyRecord) and ((V.Desc <> AParam.ResolvedType) or
-      (AParam.IsOutParam and not IsPlainRecord(V.Desc)))) then
+     ((V.Desc.Kind = tyRecord) and (V.Desc <> AParam.ResolvedType)) then
     Unsupported('argument passed by reference to ' + AName + ' as another type');
   if V.IsConst then
     Unsupported('argument passed by reference to ' + AName + ' from a const parameter');
@@ -966,7 +964,8 @@ begin
   if ((ADecl.OwnerTypeName <> '') and (not ADecl.IsStatic)) <>
      ((ASelf <> nil) or (AGlobalSelf <> '')) then
     Unsupported('call to ' + AName + ' with or without a receiver, against its declaration');
-  if AArgs.Count <> ADecl.Params.Count then
+  if (AArgs.Count <> ADecl.Params.Count) and
+     not (ADecl.IsVarArgs and (AArgs.Count > ADecl.Params.Count)) then
     Unsupported('call to ' + AName + ' relying on default arguments');
   RecRet := (ADecl.ResolvedReturnType <> nil) and (ADecl.ResolvedReturnType.Kind = tyRecord);
   RecSret := False;
@@ -1041,6 +1040,19 @@ begin
       Ops.Add(ASelf);
     for I := 0 to AArgs.Count - 1 do
     begin
+      if I >= ADecl.Params.Count then
+      begin
+        { past the declared ones, to a routine of C's taking any number: an
+          integer or an address, at its full width.  A float would need
+          the count of them in a register upstream does not set. }
+        if not (KindOf(TASTExpr(AArgs.Items[I]).ResolvedType) in [vkInt, vkPtr]) then
+          Unsupported('argument of a kind not covered past the declared ones of ' + AName);
+        Op := LowerExpr(TASTExpr(AArgs.Items[I]));
+        if FOwned or not (Op.Typ in [mtI64, mtPtr]) then
+          Unsupported('argument of a kind not covered past the declared ones of ' + AName);
+        Ops.Add(Op);
+        Continue;
+      end;
       if IsPlainStaticArray(TMethodParam(ADecl.Params.Items[I]).ResolvedType) then
       begin
         { a fixed array goes by its address whatever the mode }
@@ -1846,6 +1858,27 @@ begin
     { the runtime clears the sign bit }
     Arg := LowerFloat(TASTExpr(ACall.Args.Items[0]), 'Abs');
     Exit(B.R(B.Call('_BlaiseFabs', mtF64, [Arg]), mtF64));
+  end;
+  if IsBuiltinCall(ACall, 'Sqrt') and (ACall.Args.Count = 1) and
+     (ArgType <> nil) and (ArgType.Kind = tyDouble) then
+  begin
+    { the processor's own instruction }
+    Arg := LowerFloat(TASTExpr(ACall.Args.Items[0]), 'Sqrt');
+    Exit(B.R(B.Convert(moFSqrt, mtF64, Arg), mtF64));
+  end;
+  if (ACall.Args.Count = 1) and (ArgType <> nil) and (ArgType.Kind = tyDouble) and
+     (IsBuiltinCall(ACall, 'Ln') or IsBuiltinCall(ACall, 'Cos') or IsBuiltinCall(ACall, 'Sin') or
+      IsBuiltinCall(ACall, 'Exp')) then
+  begin
+    { the runtime's routine of the name }
+    Arg := LowerFloat(TASTExpr(ACall.Args.Items[0]), ACall.Name);
+    if IsBuiltinCall(ACall, 'Ln') then
+      Exit(B.R(B.Call('_BlaiseLn', mtF64, [Arg]), mtF64));
+    if IsBuiltinCall(ACall, 'Cos') then
+      Exit(B.R(B.Call('_BlaiseCos', mtF64, [Arg]), mtF64));
+    if IsBuiltinCall(ACall, 'Sin') then
+      Exit(B.R(B.Call('_BlaiseSin', mtF64, [Arg]), mtF64));
+    Exit(B.R(B.Call('_BlaiseExp', mtF64, [Arg]), mtF64));
   end;
   if IsBuiltinCall(ACall, 'StrToDouble') and (ACall.Args.Count = 1) and
      (ArgType <> nil) and (ArgType.Kind = tyString) then

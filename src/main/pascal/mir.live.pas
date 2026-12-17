@@ -66,7 +66,7 @@ implementation
 function MirCalls(AInstr: TMirInstr): Boolean;
 begin
   Result := AInstr.Op in [moCall, moCallInd, moRetain, moRelease, moBoundsCheck, moTry,
-    moSIToFP, moFPToSI, moFPRound, moFPExt, moFPTrunc, moFAdd, moFSub, moFMul, moFDiv, moFCmp];
+    moSIToFP, moFPToSI, moFPRound, moFPExt, moFPTrunc, moFSqrt, moFAdd, moFSub, moFMul, moFDiv, moFCmp];
 end;
 
 function Bit(AIndex: Int): Int64;

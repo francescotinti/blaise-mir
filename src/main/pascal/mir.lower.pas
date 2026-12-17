@@ -665,6 +665,7 @@ begin
         Inc(NCapVars);
       end;
     end;
+    B.ArmMark();
     LowerStmts(Body.Stmts);
     Jump('exit');
     StartBlock('exit');

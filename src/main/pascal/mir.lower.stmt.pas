@@ -311,7 +311,12 @@ begin
       Field.IsUnretained, 'field assignment');
     Exit;
   end;
-  if AStmt.IsGlobal and (not AStmt.IsThreadVar) and (AStmt.QualifierUnit = '') and
+  { a thread variable that is a record is reached as a module-level one is,
+    at its place in the running thread }
+  if AStmt.IsGlobal and
+     ((not AStmt.IsThreadVar) or
+      ((AStmt.ResolvedLhsType <> nil) and (AStmt.ResolvedLhsType.Kind = tyRecord))) and
+     (AStmt.QualifierUnit = '') and
      (not AStmt.IsUnretainedLhs) and (AStmt.ResolvedLhsType <> nil) then
   begin
     if IsIntf(AStmt.ResolvedLhsType) then
@@ -351,14 +356,12 @@ begin
   end;
   if AStmt.IsGlobal and AStmt.IsThreadVar and (AStmt.QualifierUnit = '') and
      (not AStmt.IsUnretainedLhs) and (AStmt.ResolvedLhsType <> nil) and
-     (KindOf(AStmt.ResolvedLhsType) <> vkNone) and (AStmt.ResolvedLhsType.Kind <> tyClass) and
-     not IsManaged(AStmt.ResolvedLhsType) then
+     (KindOf(AStmt.ResolvedLhsType) <> vkNone) then
   begin
-    { a thread variable holding a plain value: the value, then the store }
+    { a thread variable: the value, then the store, with a field's rules }
     Value := LowerValueOf(AStmt.Expr, AStmt.ResolvedLhsType);
-    if FOwned then
-      Unsupported('thread variable given a value this routine owns');
-    StoreAt(ThreadAddr(AStmt.Name), AStmt.ResolvedLhsType, Value, False, False,
+    Owned := FOwned;
+    StoreAt(ThreadAddr(AStmt.Name), AStmt.ResolvedLhsType, Value, Owned, False,
       'assignment to a thread variable');
     Exit;
   end;

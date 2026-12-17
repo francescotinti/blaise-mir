@@ -20,6 +20,9 @@ type
   private
     FFunc: TMirFunction;
     FBlock: TMirBlock;
+    FArmBlock: TMirBlock;       { where the calls that arm thread variables go }
+    FArmPos: Int;
+    FArmed: string;             { the nodes armed already, each between ';' }
     function Emit(AOp: TMirOp; ATyp: TMirType; AHasDest: Boolean): TMirInstr;
   public
     constructor Create(AFunc: TMirFunction);
@@ -52,6 +55,12 @@ type
     function SymAddr(const ASym: string): Int;
     { The address, in the running thread, of the thread variable ASym. }
     function TlsAddr(const ASym: string): Int;
+    { ArmMark is called once the routine has set up what it was handed;
+      ArmNode puts there, once for each node, the call that arms a thread
+      variable holding a counted value.  Upstream arms on entry whatever
+      the routine names, on any path. }
+    procedure ArmMark;
+    function ArmNode(const ANode: string): Boolean;
     { The 64-bit float the assembler reads in AText, as upstream hands its
       literals to it: the same text gives the same bits. }
     function FConst(const AText: string): Int;
@@ -270,6 +279,35 @@ begin
   I := Emit(moTlsAddr, mtPtr, True);
   I.Sym := ASym;
   Result := I.Dest;
+end;
+
+procedure TMirBuilder.ArmMark;
+begin
+  FArmBlock := FBlock;
+  FArmPos := FBlock.Instrs.Count;
+end;
+
+function TMirBuilder.ArmNode(const ANode: string): Boolean;
+var
+  A, C: TMirInstr;
+begin
+  if FArmBlock = nil then
+    Exit(False);
+  Result := True;
+  if Pos(';' + ANode + ';', FArmed) >= 0 then
+    Exit;
+  FArmed := FArmed + ';' + ANode + ';';
+  A := TMirInstr.Create(moSymAddr);
+  A.Typ := mtPtr;
+  A.Dest := NewReg();
+  A.Sym := ANode;
+  C := TMirInstr.Create(moCall);
+  C.Typ := mtVoid;
+  C.Sym := '_ThreadVarArm';
+  C.Args.Add(R(A.Dest, mtPtr));
+  FArmBlock.Instrs.Insert(FArmPos, A);
+  FArmBlock.Instrs.Insert(FArmPos + 1, C);
+  FArmPos := FArmPos + 2;
 end;
 
 function TMirBuilder.FConst(const AText: string): Int;
