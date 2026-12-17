@@ -1438,3 +1438,18 @@ per le classi dichiarate (unit e programma), per `TObject` e `TCustomAttribute`,
 Risultato al primo confronto: 4856 blocchi uguali sui 121 programmi, 2880 sulla suite della libreria, 8703 su quella del compilatore, 1150 sul compilatore; nessuno diverso.
 
 Lo scambio (usare i nostri blocchi al posto di quelli di upstream) non avviene qui: essendo identici non cambierebbe nulla. Avviene nella parte 5, quando il testo del modulo non verrà più da upstream.
+
+## 79. Parte 4: variabili globali e costanti (17 dicembre 2026)
+
+`TDataWriter` scrive ora anche:
+
+- le variabili dichiarate da unit e programma (`.data`), con il valore iniziale quando ne hanno uno (record, array, insiemi, stringhe, scalari); l'etichetta è il nome dietro quello della unit, nudo per il programma e per le unit del runtime, `__pv_<nome>` per una variabile del programma che si chiama come una sua routine;
+- le variabili di thread (`.tbss`, `.tdata` se inizializzate) e il nodo `_tvn_<nome>` di quelle che tengono riferimenti;
+- le variabili statiche di classi e record, e quelle delle istanze generiche (deboli);
+- le costanti che occupano memoria: array costanti (di blocco, di routine anche annidate, di classe e record) e gli insiemi grandi.
+
+Un valore che nomina una stringa chiede l'etichetta a un `TDataStrings`: nel confronto è il pool di upstream; quando il modulo sarà nostro sarà il nostro.
+
+Confronto (`tests/data.sh`): 124 programmi (i 121 di prova, le due suite, il compilatore), 19040 blocchi uguali a quelli di upstream, nessuno diverso. Le etichette di upstream che qui nessuno scrive sono solo di quattro famiglie, tutte sue: il suo pool di stringhe (`__s<n>`), le aree di lavoro del suo `main` senza frame (`_exc_frame_<n>`, `_pendrel_<n>`, `_jset_scratch_<n>`, `_sacall_<n>`) e i suoi `__DynElems_<n>`. Nessuna serve al codice generato dall'IR.
+
+Fuori dalle routine e dai blocchi con etichetta, nel testo di upstream restano: la tabella di unwind (già riscritta da noi), le direttive di sezione, `.note.GNU-stack` e la sezione `.blaise.imports`.

@@ -818,17 +818,34 @@ begin
   end;
 end;
 
+type
+  { the pool upstream's text holds, for laying a block beside upstream's }
+  TUpstreamStrings = class(TDataStrings)
+  public
+    Module: TAsmModule;
+    function LabelOf(const AValue: string): string; override;
+  end;
+
+function TUpstreamStrings.LabelOf(const AValue: string): string;
+begin
+  Result := Module.StringLabel(AValue);
+end;
+
 { Write the data of the classes and interfaces from the declarations and lay
   each block beside upstream's: the report says which are the same, which
   differ, and which labels of upstream's text nothing here writes yet. }
 procedure MirDataCheck(AProg: TProgram; AUnits: TObjectList; AModule: TAsmModule);
 var
   W: TDataWriter;
+  Pool: TUpstreamStrings;
   Others: TStringList;
   I, Same, Differ, Absent, Unwritten: Int;
   Theirs: string;
 begin
   W := TDataWriter.Create(AProg.Name, AProg.SymbolTable);
+  Pool := TUpstreamStrings.Create();
+  Pool.Module := AModule;
+  W.Strings := Pool;
   Others := nil;
   try
     try
@@ -884,6 +901,7 @@ begin
   finally
     Others.Free();
     W.Free();
+    Pool.Free();
   end;
 end;
 
