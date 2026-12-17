@@ -1373,3 +1373,20 @@ Il driver le installa (`MirInstall`) per le classi dichiarate, le istanze generi
 **Misura.** Suite della libreria: 541 costruite qui, resta `main`. Suite del compilatore: 637, resta `main`. Ancora di upstream: `main`, inizializzazione e chiusura delle unit, `blaise_program_teardown`, `_tvf_*` (e `__DynElems_*`, `itab_*` dove compaiono).
 
 Programma di prova: `cleanups`. Catena completa verde (114 programmi).
+
+## 74. `main`, teardown, sezioni delle unit, variabili di thread (17 dicembre 2026)
+
+Le istruzioni che non sono il corpo di nessuna routine — quelle del programma, l'`initialization` e la `finalization` di una unit — passano dal lowering normale come corpo di una routine senza parametri né variabili (`LowerSection`), fra un «prima» e un «dopo» che non stanno nelle istruzioni (`TMirSection`, in `mir.synth` la lista di operazioni `TSectionPlan`):
+
+- **`main`**: `_SetArgs` con i due parametri, `_BlaiseInit`, `_UnwindInit`, l'inizializzazione del layout della piattaforma, l'`_init` di ogni unit nell'ordine di caricamento, la registrazione delle variabili statiche delle istanze generiche, `_SetProgramTeardown`; poi le istruzioni; all'uscita `_RunProgramTeardown` e ritorno 0. Upstream non dà a `main` un frame per le variabili: tutto è a livello di modulo. Qui i temporanei stanno nel frame, ma ciò che il teardown deve poter rendere dopo un `Halt` resta dov'è in upstream: la variabile di un gestore (`on E: …`, che la semantica dichiara fra le variabili del programma senza marcarla globale) e le due parole di una closure scritta in `main`.
+- **`blaise_program_teardown`**: variabili di thread del thread principale, variabili del programma nell'ordine di dichiarazione (comprese quelle nascoste), variabili statiche delle classi, `_fini` delle unit in ordine inverso, `_StaticSlotsRelease`. L'elenco dei rilasci è confrontato con quello del corpo di upstream: se differisce la routine resta sua (finché upstream fa da oracolo).
+- **`<Unit>_init` / `<Unit>_fini`**: registrazioni, istruzioni; istruzioni, poi i rilasci delle variabili della unit (interfaccia, poi implementazione), come `EmitUnitGlobalReleases`. Upstream non le mette nella tabella di unwind: anche qui restano fuori.
+- **`_tvf_<variabile>`**: ciò che un thread fa della propria copia quando finisce: prima nil, poi il rilascio (`EmitThreadVarFini`).
+
+Lungo la strada: contatore di `for` che è una variabile di modulo (letta e scritta dov'è a ogni passo); il nodo di una variabile di thread di tipo interfaccia ora viene armato anche in lettura (prima l'ordine dei rilasci a fine thread poteva differire).
+
+**Misura.** Nelle due suite e nel compilatore nessuna routine con `.type` resta di upstream, a parte quelle scritte in assembly: 670 e 887 costruite qui. Nei 117 programmi di prova `main` resta di upstream in 5 (membro di una variabile globale in forme non coperte, `Write` di un `Float64`, un `for … in`).
+
+**Quello che il rapporto non vedeva.** Upstream emette codice anche fuori dalle routine con `.type`: i ganci `__DynElems_<n>` (trattenere o rendere gli elementi di un array di record), i trampolini delle tabelle `itab_*` (tre istruzioni: salto attraverso la vtable), i ganci `.Lunw_agg*` a cui puntano solo i record di unwind delle routine di upstream, e le `<slot>_release` delle variabili statiche generiche. Sono i prossimi passi.
+
+Programmi di prova: `mainbody`, `threadfini`, `unitsect`. Catena completa verde (117 programmi).

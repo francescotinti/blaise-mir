@@ -1452,14 +1452,46 @@ var
   Body, Next, Advance, Last, Done: string;
   Op: TMirOp;
   Cond: TMirCond;
+  GT: TTypeDesc;
+
+  { the counter: a local, or a module-level variable read and written
+    where it is at every step, at its declared width }
+  function Counter(): TMirOperand;
+  begin
+    if V <> nil then
+      Result := ReadVar(V)
+    else
+      Result := LoadAt(GlobalAddr(AStmt.VarName), GT, 'for loop');
+  end;
+
+  procedure SetCounter(AValue: TMirOperand);
+  begin
+    if V <> nil then
+      WriteVar(V, AValue, False, 'for loop')
+    else
+      StoreAt(GlobalAddr(AStmt.VarName), GT, AValue, False, False, 'for loop');
+  end;
+
 begin
   V := FindVar(AStmt.VarName);
-  { a variable reached through its address, because something took it, is
-    read and written there at every step }
-  if AStmt.IsGlobal or (V = nil) or V.IsConst or (KindOf(V.Desc) <> vkInt) then
-    Unsupported('for loop over ' + AStmt.VarName);
-  WriteVar(V, LowerInt(AStmt.StartExpr, 'for loop bound'), False, 'for loop');
-  Limit := B.Copy(mtI64, Narrow(LowerInt(AStmt.EndExpr, 'for loop bound'), V.Desc));
+  if (V = nil) and AStmt.IsGlobal then
+  begin
+    GT := AStmt.VarType;
+    if GT = nil then
+      GT := AStmt.StartExpr.ResolvedType;
+    if KindOf(GT) <> vkInt then
+      Unsupported('for loop over ' + AStmt.VarName);
+  end
+  else
+  begin
+    { a variable reached through its address, because something took it, is
+      read and written there at every step }
+    if AStmt.IsGlobal or (V = nil) or V.IsConst or (KindOf(V.Desc) <> vkInt) then
+      Unsupported('for loop over ' + AStmt.VarName);
+    GT := V.Desc;
+  end;
+  SetCounter(LowerInt(AStmt.StartExpr, 'for loop bound'));
+  Limit := B.Copy(mtI64, Narrow(LowerInt(AStmt.EndExpr, 'for loop bound'), GT));
   EndFullExpression();
   Body := NewLabel('body');
   Next := NewLabel('next');
@@ -1469,14 +1501,14 @@ begin
   if AStmt.IsDownTo then
   begin
     Op := moSub;
-    if IsUnsignedType(V.Desc) then Cond := mcUGe else Cond := mcSGe;
+    if IsUnsignedType(GT) then Cond := mcUGe else Cond := mcSGe;
   end
   else
   begin
     Op := moAdd;
-    if IsUnsignedType(V.Desc) then Cond := mcULe else Cond := mcSLe;
+    if IsUnsignedType(GT) then Cond := mcULe else Cond := mcSLe;
   end;
-  C := B.Compare(moICmp, Cond, ReadVar(V), B.R(Limit, mtI64));
+  C := B.Compare(moICmp, Cond, Counter(), B.R(Limit, mtI64));
   Branch(B.R(C, mtI8), Body, Done);
   StartBlock(Body);
   FBreakTo.Add(Done);
@@ -1487,13 +1519,13 @@ begin
   FContinueTo.Delete(FContinueTo.Count - 1);
   Jump(Next);
   StartBlock(Next);
-  C := B.Compare(moICmp, mcEq, ReadVar(V), B.R(Limit, mtI64));
+  C := B.Compare(moICmp, mcEq, Counter(), B.R(Limit, mtI64));
   Branch(B.R(C, mtI8), Last, Advance);
   StartBlock(Advance);
-  WriteVar(V, B.R(B.Binary(Op, mtI64, ReadVar(V), B.Imm(1, mtI64)), mtI64), False, 'for loop');
+  SetCounter(B.R(B.Binary(Op, mtI64, Counter(), B.Imm(1, mtI64)), mtI64));
   Jump(Body);
   StartBlock(Last);
-  WriteVar(V, B.R(B.Binary(Op, mtI64, ReadVar(V), B.Imm(1, mtI64)), mtI64), False, 'for loop');
+  SetCounter(B.R(B.Binary(Op, mtI64, Counter(), B.Imm(1, mtI64)), mtI64));
   Jump(Done);
   StartBlock(Done);
 end;
@@ -1756,9 +1788,21 @@ begin
       { the reference in flight moves into the handler's variable, a local
         of the routine; what an earlier handler left there goes first }
       V := FindVar(H.VarName);
-      if (V = nil) or (V.Slot = '') or V.ByRef or (V.Desc = nil) or (V.Desc.Kind <> tyClass) then
-        Unsupported('handler variable ' + H.VarName + ' that is not a class local');
-      Addr := B.R(B.SlotAddr(V.Slot), mtPtr);
+      if (V = nil) and (FSection <> nil) then
+      begin
+        { no routine to own it: upstream keeps it at module level, and the
+          program's teardown gives it up if the program halts in the handler }
+        Addr := GlobalAddr(H.VarName);
+        if FSection.HandlerGlobals.IndexOf(FEnv.GlobalLabel(H.VarName, FFunc.Name)) < 0 then
+          FSection.HandlerGlobals.Add(FEnv.GlobalLabel(H.VarName, FFunc.Name));
+        FSection.HandlerNames.Add(H.VarName);
+      end
+      else
+      begin
+        if (V = nil) or (V.Slot = '') or V.ByRef or (V.Desc = nil) or (V.Desc.Kind <> tyClass) then
+          Unsupported('handler variable ' + H.VarName + ' that is not a class local');
+        Addr := B.R(B.SlotAddr(V.Slot), mtPtr);
+      end;
       T := B.Load(mtPtr, Addr);
       B.Release(akClass, B.R(T, mtPtr));
       B.Store(mtPtr, B.R(E, mtPtr), Dup(Addr));
@@ -1767,7 +1811,16 @@ begin
     LowerStmts(H.Body.Stmts);
     FHandlerVars.Delete(FHandlerVars.Count - 1);
     if H.VarName = '' then
-      B.Release(akClass, B.R(E, mtPtr));
+      B.Release(akClass, B.R(E, mtPtr))
+    else if (FSection <> nil) and (FindVar(H.VarName) = nil) then
+    begin
+      { at module level the variable gives the exception up as the handler
+        ends, as upstream's does }
+      Addr := GlobalAddr(H.VarName);
+      T := B.Load(mtPtr, Addr);
+      B.Release(akClass, B.R(T, mtPtr));
+      B.Store(mtPtr, B.Imm(0, mtPtr), Dup(Addr));
+    end;
     Jump(Done);
     StartBlock(Next);
   end;
@@ -1908,6 +1961,7 @@ var
   V: TLocal;
   Cur: Int;
   Fetch, Send: string;
+  GAddr: Int;
 begin
   if AStmt.Expr = nil then
   begin
@@ -1915,13 +1969,28 @@ begin
       owns it, so the reference moves back out of the variable; one the
       body set to nil falls back to the runtime's current exception. }
     V := nil;
+    GAddr := -1;
     if (FHandlerVars.Count > 0) and (FHandlerVars.Strings[FHandlerVars.Count - 1] <> '') then
     begin
       V := FindVar(FHandlerVars.Strings[FHandlerVars.Count - 1]);
-      if (V = nil) or (V.Slot = '') then
+      if (V = nil) and (FSection <> nil) then
+        GAddr := B.Copy(mtPtr, GlobalAddr(FHandlerVars.Strings[FHandlerVars.Count - 1]))
+      else if (V = nil) or (V.Slot = '') then
         Unsupported('raise in a handler whose variable is not a local');
     end;
-    if V = nil then
+    if GAddr >= 0 then
+    begin
+      Cur := B.Copy(mtPtr, B.R(B.Load(mtPtr, B.R(GAddr, mtPtr)), mtPtr));
+      Fetch := NewLabel('rrcur');
+      Send := NewLabel('rrsend');
+      Branch(B.R(B.Compare(moICmp, mcNe, B.R(Cur, mtPtr), B.Imm(0, mtPtr)), mtI8), Send, Fetch);
+      StartBlock(Fetch);
+      B.CopyTo(Cur, mtPtr, B.R(B.CallList('_CurrentException', mtPtr, FNoArgs), mtPtr));
+      Jump(Send);
+      StartBlock(Send);
+      B.Store(mtPtr, B.Imm(0, mtPtr), B.R(GAddr, mtPtr));
+    end
+    else if V = nil then
       Cur := B.CallList('_CurrentException', mtPtr, FNoArgs)
     else
     begin
@@ -1989,6 +2058,17 @@ var
 begin
   if AStmt = nil then
     Exit;
+  if FSection <> nil then
+  begin
+    { a handler's variable is module-level here }
+    if (AStmt is TAssignment) and SectionGlobal(TAssignment(AStmt).Name) then
+      TAssignment(AStmt).IsGlobal := True
+    else if (AStmt is TFieldAssignment) and SectionGlobal(TFieldAssignment(AStmt).RecordName) then
+      TFieldAssignment(AStmt).IsGlobal := True
+    else if (AStmt is TMethodCallStmt) and (TMethodCallStmt(AStmt).ObjExpr = nil) and
+            SectionGlobal(TMethodCallStmt(AStmt).ObjectName) then
+      TMethodCallStmt(AStmt).IsGlobal := True;
+  end;
   if not FOpen then
     StartBlock(NewLabel('dead'));
   if (FEnv <> nil) and FEnv.WantLines and (AStmt.Line > 0) and

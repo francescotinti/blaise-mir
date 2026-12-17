@@ -634,6 +634,7 @@ function TLowerCalls.ClosureArgument(AExpr: TASTExpr; const AName: string): TMir
 var
   AME: TAnonMethodExpr;
   V: TLocal;
+  Slot: Int;
 begin
   if AExpr is TNilLiteral then
   begin
@@ -662,6 +663,13 @@ begin
   if AME.ValueSlotName = '' then
     Unsupported('closure argument to ' + AName + ' of a kind not covered');
   V := FindVar(AME.ValueSlotName);
+  if (V = nil) and (FSection <> nil) then
+  begin
+    { no routine to keep the two words: upstream has them at module level }
+    Slot := B.Copy(mtPtr, GlobalAddr(AME.ValueSlotName));
+    FillClosure(Slot, AME, AName);
+    Exit(B.R(Slot, mtPtr));
+  end;
   if (V = nil) or (not IsRefProc(V.Desc)) or (not V.ByRef) or (V.Fields = '') then
     Unsupported('closure argument to ' + AName + ' of a kind not covered');
   FillClosure(V.Reg, AME, AName);

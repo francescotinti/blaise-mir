@@ -87,6 +87,10 @@ uses
   routine that needs a literal or a type's symbol is refused. }
 function LowerRoutine(ADecl: TMethodDecl; AEnv: TMirEnv = nil): TMirFunction;
 
+{ The same for statements that are no routine's body: AStmts (nil for none)
+  between what ASection does before and after. }
+function LowerSection(AStmts: TObjectList; ASection: TMirSection; AEnv: TMirEnv): TMirFunction;
+
 implementation
 
 type
@@ -170,9 +174,19 @@ begin
   FRecLive.Clear();
   FRecLate := '';
   FRecAll.Clear();
-  FFunc := TMirFunction.Create(MirRoutineSymbol(FDecl), Ret);
+  if (FSection <> nil) and FSection.IsMain then
+    FFunc := TMirFunction.Create(FSection.Name, mtI64)
+  else if FSection <> nil then
+    FFunc := TMirFunction.Create(FSection.Name, mtVoid)
+  else
+    FFunc := TMirFunction.Create(MirRoutineSymbol(FDecl), Ret);
   try
     B := TMirBuilder.Create(FFunc);
+    if (FSection <> nil) and FSection.IsMain then
+    begin
+      FSection.Arg0 := B.AddParam(mtI64);
+      FSection.Arg1 := B.AddParam(mtPtr);
+    end;
     { the caller's buffer for a record result comes first of all }
     if RecSret or IntfRet then
       SretReg := B.AddParam(mtPtr);
@@ -726,6 +740,8 @@ begin
         V.Reg := B.Copy(mtPtr, B.Imm(0, mtPtr));
         V.ByRef := True;
       end;
+    if FSection <> nil then
+      FSection.Before(B);
     B.ArmMark();
     LowerStmts(Body.Stmts);
     Jump('exit');
@@ -772,6 +788,14 @@ begin
     end
     else if RecRet and not RecSret then
       B.Ret(mtI64, B.R(B.Load(mtI64, B.R(FindVar('Result').Reg, mtPtr)), mtI64))
+    else if FSection <> nil then
+    begin
+      FSection.After(B);
+      if FSection.IsMain then
+        B.Ret(mtI64, B.Imm(0, mtI64))
+      else
+        B.RetVoid();
+    end
     else if Ret = mtVoid then
       B.RetVoid()
     else
@@ -813,5 +837,45 @@ begin
   end;
 end;
 
+
+function LowerSection(AStmts: TObjectList; ASection: TMirSection; AEnv: TMirEnv): TMirFunction;
+var
+  L: TLowering;
+  Taken: TStringList;
+  Done: Boolean;
+  D: TMethodDecl;
+begin
+  Result := nil;
+  { a routine with nothing of its own but the statements }
+  D := TMethodDecl.Create();
+  D.Name := ASection.Name;
+  D.Body := TBlock.Create();
+  if AStmts <> nil then
+    D.Body.Stmts := AStmts;
+  Taken := TStringList.Create();
+  try
+    repeat
+      Done := True;
+      ASection.HandlerGlobals.Clear();
+      ASection.HandlerNames.Clear();
+      L := TLowering.Create(D);
+      L.FEnv := AEnv;
+      L.FSection := ASection;
+      L.FAddrTaken := Taken;
+      try
+        try
+          Result := L.Run();
+        except
+          on E: EMirAddressTaken do
+            Done := False;
+        end;
+      finally
+        L.Free();
+      end;
+    until Done;
+  finally
+    Taken.Free();
+  end;
+end;
 
 end.

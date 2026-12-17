@@ -273,9 +273,10 @@ end;
   function is freed here. }
 procedure MirInstall(Fn: TMirFunction; AModule: TAsmModule; ACPU: TTargetCPU);
 var
-  Errs, Body: TStringList;
+  Errs, Body, Marks: TStringList;
   Unw: TUnwRoutine;
   Why, Name: string;
+  K: Int;
 begin
   Why := '';
   Name := Fn.Name;
@@ -288,13 +289,34 @@ begin
         Fail('the making of ' + Name + ' produced invalid IR:' + LineEnding +
           Errs.Text + MirFunctionText(Fn));
       Errs.Free();
-      if ACPU <> cpuX86_64 then
+      MirDropDeadArc(Fn);
+      MirDropDeadCopies(Fn);
+      if AModule.Find(Name) = nil then
+        Why := 'no routine ' + Name + ' in the upstream assembly'
+      else if ACPU <> cpuX86_64 then
         Why := 'no emitter for this CPU yet'
       else
       begin
         Unw := TUnwRoutine.Create();
-        EmitX86_64(Fn, 1000000 + MirMade, Body, Unw);
-        AModule.ReplaceRoutine(Name, Body, Unw);
+        Marks := TStringList.Create();
+        try
+          if MirDebugLines <> nil then
+            EmitX86_64(Fn, 1000000 + MirMade, Body, Unw, Marks)
+          else
+            EmitX86_64(Fn, 1000000 + MirMade, Body, Unw);
+          { upstream's has no frame and no place in the unwind table: an
+            exception that crosses it cleans nothing there either }
+          if AModule.Find(Name).StartLbl = '' then
+          begin
+            Unw.Free();
+            Unw := nil;
+          end;
+          AModule.ReplaceRoutine(Name, Body, Unw);
+          for K := 0 to Marks.Count - 1 do
+            MirDebugLines.Add(Name + '|' + Marks.Strings[K]);
+        finally
+          Marks.Free();
+        end;
         if EmitMir then
           WriteLn(MirFunctionText(Fn));
       end;
@@ -357,6 +379,333 @@ begin
   end;
   if (Result = '') or (AModule.Find('_FieldCleanup_' + Result) = nil) then
     Result := CodegenMangle(AType.Name);
+end;
+
+procedure MirLeft(const AName, AWhy: string);
+begin
+  Inc(MirMadeKept);
+  if MirReport then
+    WriteLn(StdErr, 'keepm ', AName, ': ', AWhy);
+end;
+
+{ Statements that are no routine's body, between what APlan does before and
+  after, take the place of upstream's routine APlan names.  False when the
+  routine stays upstream's. }
+function MirSectionBody(APlan: TSectionPlan; AStmts: TObjectList; AModule: TAsmModule;
+  ACPU: TTargetCPU): Boolean;
+var
+  Env: TAsmEnv;
+  Fn: TMirFunction;
+  Why: string;
+begin
+  Result := False;
+  if AModule.Find(APlan.Name) = nil then
+    Exit;
+  MirWalked.Add(APlan.Name);
+  Why := '';
+  Fn := nil;
+  Env := TAsmEnv.Create();
+  Env.Module := AModule;
+  Env.WantLines := MirDebugLines <> nil;
+  try
+    try
+      Fn := LowerSection(AStmts, APlan, Env);
+    except
+      on E: EMirUnsupported do
+        Why := E.Message;
+    end;
+  finally
+    Env.Free();
+  end;
+  if Why <> '' then
+  begin
+    MirLeft(APlan.Name, Why);
+    Exit;
+  end;
+  MirInstall(Fn, AModule, ACPU);
+  Result := AModule.Find(APlan.Name).Replaced;
+end;
+
+function UnitSymbol(const AUnit: string): string;
+begin
+  Result := CodegenMangle(AUnit);
+end;
+
+{ The static variables of generic instances a unit, or the program, has to
+  tell the runtime of before its own code runs (upstream's
+  EmitGenStaticRegistrations). }
+procedure PlanStaticRegistrations(APlan: TSectionPlan; AInstances, ARecInstances: TObjectList);
+
+  procedure Fields(AFields: TObjectList);
+  var
+    J: Int;
+    F: TFieldDecl;
+    Slot: string;
+  begin
+    if AFields = nil then
+      Exit;
+    for J := 0 to AFields.Count - 1 do
+    begin
+      F := TFieldDecl(AFields.Items[J]);
+      if not GenericStaticNeedsRelease(F) then
+        Continue;
+      Slot := F.ClassVarEmitName;
+      if F.ResolvedType.Kind = tyInterface then
+        Slot := Slot + '_obj';
+      APlan.AddCallSyms(APlan.Pre, '_StaticSlotRegister', Slot, F.ClassVarEmitName + '_release');
+    end;
+  end;
+
+var
+  I: Int;
+begin
+  if AInstances <> nil then
+    for I := 0 to AInstances.Count - 1 do
+      if TGenericInstance(AInstances.Items[I]).ClassDef <> nil then
+        Fields(TGenericInstance(AInstances.Items[I]).ClassDef.Fields);
+  if ARecInstances <> nil then
+    for I := 0 to ARecInstances.Count - 1 do
+      if TGenericRecordInstance(ARecInstances.Items[I]).RecordDef <> nil then
+        Fields(TGenericRecordInstance(ARecInstances.Items[I]).RecordDef.Fields);
+end;
+
+{ The releases of the module-level variables ABlock declares, as the routine
+  ARoutine does them at the program's end.  False when a label is not
+  certain. }
+function PlanBlockReleases(APlan: TSectionPlan; ABlock: TBlock; const ARoutine: string;
+  AUnit: Boolean; AModule: TAsmModule): Boolean;
+var
+  I, J: Int;
+  VD: TVarDecl;
+  Env: TAsmEnv;
+  Lbl, N: string;
+begin
+  Result := True;
+  if ABlock = nil then
+    Exit;
+  Env := TAsmEnv.Create();
+  Env.Module := AModule;
+  try
+    for I := 0 to ABlock.Decls.Count - 1 do
+    begin
+      VD := TVarDecl(ABlock.Decls.Items[I]);
+      if (VD.ResolvedType = nil) or VD.IsThreadVar then
+        Continue;
+      { a unit leaves alone what it does not retain; the program's walk
+        does not ask }
+      if AUnit and VD.IsUnretained then
+        Continue;
+      if ArcScopeExitReleaseKind(VD.ResolvedType) = arkNone then
+        Continue;
+      for J := 0 to VD.Names.Count - 1 do
+      begin
+        N := VD.Names.Strings[J];
+        if VD.ResolvedType.Kind = tyInterface then
+          N := N + '_obj';
+        Lbl := Env.GlobalLabel(N, ARoutine);
+        if Lbl = '' then
+          Exit(False);
+        APlan.AddGlobalRelease(APlan.Post, Lbl, VD.ResolvedType, VD.IsWeak);
+      end;
+    end;
+  finally
+    Env.Free();
+  end;
+end;
+
+{ The same for the static variables of the classes and records ABlock
+  declares, which the program's teardown gives up. }
+procedure PlanClassVarReleases(APlan: TSectionPlan; ABlock: TBlock);
+var
+  I, J: Int;
+  TD: TTypeDecl;
+  Fields: TObjectList;
+  F: TFieldDecl;
+  Lbl: string;
+begin
+  if ABlock = nil then
+    Exit;
+  for I := 0 to ABlock.TypeDecls.Count - 1 do
+  begin
+    TD := TTypeDecl(ABlock.TypeDecls.Items[I]);
+    Fields := nil;
+    if TD.Def is TClassTypeDef then
+      Fields := TClassTypeDef(TD.Def).Fields
+    else if TD.Def is TRecordTypeDef then
+      Fields := TRecordTypeDef(TD.Def).Fields;
+    if Fields = nil then
+      Continue;
+    for J := 0 to Fields.Count - 1 do
+    begin
+      F := TFieldDecl(Fields.Items[J]);
+      if (not F.IsClassVar) or (F.ClassVarEmitName = '') or (F.ResolvedType = nil) then
+        Continue;
+      Lbl := F.ClassVarEmitName;
+      if F.ResolvedType.Kind = tyInterface then
+        Lbl := Lbl + '_obj';
+      APlan.AddGlobalRelease(APlan.Post, Lbl, F.ResolvedType, False);
+    end;
+  end;
+end;
+
+{ The routines that give up a thread's copy of the thread variables ABlock
+  declares, for those upstream emitted one for. }
+procedure MirThreadFinis(ABlock: TBlock; const AUnit: string; AModule: TAsmModule;
+  ACPU: TTargetCPU);
+var
+  I, J, K: Int;
+  VD: TVarDecl;
+  Cand: array[0..1] of string;
+  Lbl: string;
+begin
+  if (ABlock = nil) or (not MirMakes) or (MirOnly <> '') then
+    Exit;
+  for I := 0 to ABlock.Decls.Count - 1 do
+  begin
+    VD := TVarDecl(ABlock.Decls.Items[I]);
+    if (not VD.IsThreadVar) or (VD.ResolvedType = nil) or
+       (ArcScopeExitReleaseKind(VD.ResolvedType) = arkNone) then
+      Continue;
+    for J := 0 to VD.Names.Count - 1 do
+    begin
+      { the label upstream gave the variable: behind its unit's name, or
+        bare for the program's and the runtime's }
+      if AUnit <> '' then
+      begin
+        Cand[0] := MangleUnitPrefix(AUnit) + VD.Names.Strings[J];
+        Cand[1] := VD.Names.Strings[J];
+      end
+      else
+      begin
+        Cand[0] := VD.Names.Strings[J];
+        Cand[1] := '__pv_' + VD.Names.Strings[J];
+      end;
+      for K := 0 to 1 do
+        if (AModule.Find('_tvf_' + Cand[K]) <> nil) and
+           (MirWalked.IndexOf('_tvf_' + Cand[K]) < 0) then
+        begin
+          MirWalked.Add('_tvf_' + Cand[K]);
+          Lbl := Cand[K];
+          if VD.ResolvedType.Kind = tyInterface then
+            Lbl := Lbl + '_obj';
+          MirInstall(SynthThreadFini('_tvf_' + Cand[K], Lbl, VD.ResolvedType, VD.IsWeak,
+            VD.IsUnretained), AModule, ACPU);
+          Break;
+        end;
+    end;
+  end;
+end;
+
+{ The routines that are sections: each unit's initialization and
+  finalization, the program's main and its teardown. }
+procedure MirSections(AProg: TProgram; AUnits: TObjectList; AModule: TAsmModule;
+  const ATarget: TTargetDesc);
+var
+  I: Int;
+  U: TUnit;
+  Plan, Tear: TSectionPlan;
+  Inits, Finis: TStringList;
+  MainOurs: Boolean;
+begin
+  if (not MirMakes) or (MirOnly <> '') then
+    Exit;
+  Inits := TStringList.Create();
+  Finis := TStringList.Create();
+  try
+    if AUnits <> nil then
+      for I := 0 to AUnits.Count - 1 do
+      begin
+        U := TUnit(AUnits.Items[I]);
+        if UnitNeedsInit(U) then
+        begin
+          Inits.Add(UnitSymbol(U.Name) + '_init');
+          Plan := TSectionPlan.Create(UnitSymbol(U.Name) + '_init', False);
+          try
+            PlanStaticRegistrations(Plan, U.GenericInstances, U.GenericRecordInstances);
+            MirSectionBody(Plan, U.InitStmts, AModule, ATarget.CPU);
+          finally
+            Plan.Free();
+          end;
+        end;
+        if UnitNeedsFini(U) then
+        begin
+          Finis.Add(UnitSymbol(U.Name) + '_fini');
+          Plan := TSectionPlan.Create(UnitSymbol(U.Name) + '_fini', False);
+          try
+            if PlanBlockReleases(Plan, U.IntfBlock, Plan.Name, True, AModule) and
+               PlanBlockReleases(Plan, U.ImplBlock, Plan.Name, True, AModule) then
+              MirSectionBody(Plan, U.FinalStmts, AModule, ATarget.CPU)
+            else if AModule.Find(Plan.Name) <> nil then
+              MirLeft(Plan.Name, 'a variable whose label is not certain');
+          finally
+            Plan.Free();
+          end;
+        end;
+      end;
+
+    { main: the runtime is set up, every unit initialised in order, the
+      teardown handed over; then the program's statements }
+    Plan := TSectionPlan.Create('main', True);
+    Tear := TSectionPlan.Create('blaise_program_teardown', False);
+    try
+      Plan.AddCallArgs(Plan.Pre, '_SetArgs');
+      Plan.AddCall(Plan.Pre, '_BlaiseInit');
+      if AModule.RoutineNames('main', '_UnwindInit') then
+        Plan.AddCallSyms(Plan.Pre, '_UnwindInit', '__start_blaise_unwind', '__stop_blaise_unwind');
+      Plan.AddCall(Plan.Pre, PlatformLayoutInitSym(ATarget));
+      for I := 0 to Inits.Count - 1 do
+        Plan.AddCall(Plan.Pre, Inits.Strings[I]);
+      PlanStaticRegistrations(Plan, AProg.GenericInstances, AProg.GenericRecordInstances);
+      Plan.AddCallSyms(Plan.Pre, '_SetProgramTeardown', Tear.Name, '');
+      if AModule.RoutineNames('main', '_LeakTrackerEnable') then
+        Plan.AddCall(Plan.Pre, '_LeakTrackerEnable');
+      Plan.AddCall(Plan.Post, '_RunProgramTeardown');
+      MainOurs := MirSectionBody(Plan, AProg.Block.Stmts, AModule, ATarget.CPU);
+
+      { the teardown: the main thread's thread variables, the program's
+        own variables, each unit's end last initialised first, the static
+        variables of generic instances }
+      if AModule.Find(Tear.Name) <> nil then
+      begin
+        MirWalked.Add(Tear.Name);
+        Tear.AddCall(Tear.Pre, '_ThreadVarsRelease');
+        { the static variables of the units' classes: no unit's end gives
+          them up, and upstream met them before the program's variables }
+        if AUnits <> nil then
+          for I := 0 to AUnits.Count - 1 do
+          begin
+            PlanClassVarReleases(Tear, TUnit(AUnits.Items[I]).IntfBlock);
+            PlanClassVarReleases(Tear, TUnit(AUnits.Items[I]).ImplBlock);
+          end;
+        if not PlanBlockReleases(Tear, AProg.Block, Tear.Name, False, AModule) then
+          MirLeft(Tear.Name, 'a variable whose label is not certain')
+        else
+        begin
+          { the static variables of the program's classes come after its
+            variables: upstream registers them later }
+          PlanClassVarReleases(Tear, AProg.Block);
+          if Tear.ReleaseLabels(Tear.Post) <> AModule.ReleaseTargets(Tear.Name) then
+            MirLeft(Tear.Name, 'releases' + Tear.ReleaseLabels(Tear.Post) + ' where upstream has' +
+              AModule.ReleaseTargets(Tear.Name))
+          else if not MainOurs then
+            MirLeft(Tear.Name, 'main is upstream''s')
+          else
+          begin
+            for I := Finis.Count - 1 downto 0 do
+              Tear.AddCall(Tear.Post, Finis.Strings[I]);
+            Tear.AddCall(Tear.Post, '_StaticSlotsRelease');
+            MirInstall(SynthPlain(Tear), AModule, ATarget.CPU);
+          end;
+        end;
+      end;
+    finally
+      Plan.Free();
+      Tear.Free();
+    end;
+  finally
+    Inits.Free();
+    Finis.Free();
+  end;
 end;
 
 procedure MirRoutine(ADecl: TMethodDecl; AModule: TAsmModule; ACPU: TTargetCPU);
@@ -808,6 +1157,16 @@ begin
     MirBlock(Prog.Block, Module, Opts.Target.CPU);
     MirInstances(Prog.GenericInstances, Prog.GenericRecordInstances,
       Prog.GenericMethodInstances, Module, Opts.Target.CPU);
+    MirSections(Prog, Units, Module, Opts.Target);
+    if Units <> nil then
+      for I := 0 to Units.Count - 1 do
+      begin
+        MirThreadFinis(TUnit(Units.Items[I]).IntfBlock, TUnit(Units.Items[I]).Name, Module,
+          Opts.Target.CPU);
+        MirThreadFinis(TUnit(Units.Items[I]).ImplBlock, TUnit(Units.Items[I]).Name, Module,
+          Opts.Target.CPU);
+      end;
+    MirThreadFinis(Prog.Block, '', Module, Opts.Target.CPU);
     { the two classes every program has, which have nothing to clean }
     MirCleanup('TObject', nil, Module, Opts.Target.CPU);
     MirCleanup('TCustomAttribute', nil, Module, Opts.Target.CPU);
@@ -834,7 +1193,7 @@ begin
             WriteLn(StdErr, 'unmet ', Rec);
           end;
         end;
-      WriteLn(StdErr, Module.RoutineCount(), ' routine(s) in the assembly: ', K,
+      WriteLn(StdErr, Module.RoutineCount(), ' routine(s) in the assembly: ', K + MirMadeKept,
         ' made by the backend and left, ', MirMade, ' made here, ', MirHandAsm, ' written in assembly, ', J,
         ' others the walk did not meet');
       WriteLn(StdErr, MirDone, ' routine(s) through the IR, ', MirSkipped, ' kept from upstream');

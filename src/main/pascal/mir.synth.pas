@@ -6,7 +6,58 @@ interface
 
 uses
   Classes, SysUtils, contnrs, uAST, uSymbolTable, blaise.codegen, blaise.codegen.arcshapes,
-  mir.types, mir.instr, mir.build;
+  mir.types, mir.instr, mir.build, mir.lower.base;
+
+type
+  { One thing a section does before or after its statements. }
+  TSectionOpKind = (sokCall,      { Sym() }
+                    sokCallArgs,  { Sym(main's two parameters) }
+                    sokCallSyms,  { Sym(the address of A [, of B]) }
+                    sokRelease,   { the word at A + Off is given up }
+                    sokWeakClear, { _WeakClear(the address of A) }
+                    sokAggregate);{ what the value of type Ty at A holds is given up }
+
+  TSectionOp = class
+  public
+    Kind: TSectionOpKind;
+    Sym, A, B: string;
+    Off: Int;
+    Arc: TMirArcKind;
+    Ty: TTypeDesc;
+  end;
+
+  { A section whose before and after are lists of such things. }
+  TSectionPlan = class(TMirSection)
+  public
+    Pre, Post: TObjectList;
+    constructor Create(const AName: string; AIsMain: Boolean);
+    destructor Destroy; override;
+    procedure Before(B: TMirBuilder); override;
+    procedure After(B: TMirBuilder); override;
+    procedure Run(B: TMirBuilder; AOps: TObjectList);
+    procedure AddCall(AOps: TObjectList; const ASym: string);
+    procedure AddCallArgs(AOps: TObjectList; const ASym: string);
+    procedure AddCallSyms(AOps: TObjectList; const ASym, AA, AB: string);
+    { What the program's end does to a module-level variable of AType at
+      ALabel (upstream's EmitGlobalReleaseOne).  An interface's label is its
+      object word's. }
+    procedure AddGlobalRelease(AOps: TObjectList; const ALabel: string; AType: TTypeDesc;
+      AWeak: Boolean);
+    { A module-level variable that holds an object, at ALabel. }
+    procedure AddClassRelease(AOps: TObjectList; const ALabel: string);
+    { The targets of the releases in AOps, in order: for checking against
+      upstream's. }
+    function ReleaseLabels(AOps: TObjectList): string;
+  end;
+
+{ A routine that is all section and no statements. }
+function SynthPlain(APlan: TSectionPlan): TMirFunction;
+
+{ What a thread does as it ends with its copy of a thread variable of AType
+  at ALabel (an interface's: its object word's): the copy is nil first,
+  then what it held is given up (upstream's EmitThreadVarFini). }
+function SynthThreadFini(const ASymbol, ALabel: string; AType: TTypeDesc;
+  AWeak, AUnretained: Boolean): TMirFunction;
 
 { The routine the runtime calls when the last reference to an instance of
   AType goes: the destructor the class has, nearest first, then every
@@ -27,6 +78,7 @@ type
   public
     B: TMirBuilder;
     Base: Int;
+    NilFirst: Boolean;   { the word is nil before what it held is given up }
     function Place(AOffset: Int): Int;
     procedure ReleaseAt(AOffset: Int; AKind: TMirArcKind);
     procedure WalkRecord(AType: TRecordTypeDesc; AOffset: Int);
@@ -57,9 +109,16 @@ end;
 { what the word holds is given up, and the word is nil afterwards }
 procedure TCleanupWalk.ReleaseAt(AOffset: Int; AKind: TMirArcKind);
 var
-  A: Int;
+  A, V: Int;
 begin
   A := Place(AOffset);
+  if NilFirst then
+  begin
+    V := B.Load(mtPtr, B.R(A, mtPtr));
+    B.Store(mtPtr, B.Imm(0, mtPtr), B.R(A, mtPtr));
+    B.Release(AKind, B.R(V, mtPtr));
+    Exit;
+  end;
   B.Release(AKind, B.R(B.Load(mtPtr, B.R(A, mtPtr)), mtPtr));
   B.Store(mtPtr, B.Imm(0, mtPtr), B.R(A, mtPtr));
 end;
@@ -135,6 +194,270 @@ begin
   Size := AType.ElementType.RawSize();
   for I := 0 to AType.HighBound - AType.LowBound do
     WalkManaged(AType.ElementType, AOffset + I * Size);
+end;
+
+constructor TSectionPlan.Create(const AName: string; AIsMain: Boolean);
+begin
+  inherited Create();
+  Name := AName;
+  IsMain := AIsMain;
+  Pre := TObjectList.Create(True);
+  Post := TObjectList.Create(True);
+end;
+
+destructor TSectionPlan.Destroy;
+begin
+  Pre.Free();
+  Post.Free();
+  inherited Destroy();
+end;
+
+procedure TSectionPlan.AddCall(AOps: TObjectList; const ASym: string);
+var
+  Op: TSectionOp;
+begin
+  Op := TSectionOp.Create();
+  Op.Kind := sokCall;
+  Op.Sym := ASym;
+  AOps.Add(Op);
+end;
+
+procedure TSectionPlan.AddCallArgs(AOps: TObjectList; const ASym: string);
+var
+  Op: TSectionOp;
+begin
+  Op := TSectionOp.Create();
+  Op.Kind := sokCallArgs;
+  Op.Sym := ASym;
+  AOps.Add(Op);
+end;
+
+procedure TSectionPlan.AddCallSyms(AOps: TObjectList; const ASym, AA, AB: string);
+var
+  Op: TSectionOp;
+begin
+  Op := TSectionOp.Create();
+  Op.Kind := sokCallSyms;
+  Op.Sym := ASym;
+  Op.A := AA;
+  Op.B := AB;
+  AOps.Add(Op);
+end;
+
+procedure TSectionPlan.AddGlobalRelease(AOps: TObjectList; const ALabel: string;
+  AType: TTypeDesc; AWeak: Boolean);
+var
+  Op: TSectionOp;
+  K: TArcReleaseKind;
+begin
+  K := ArcScopeExitReleaseKind(AType);
+  if K = arkNone then
+    Exit;
+  Op := TSectionOp.Create();
+  Op.Kind := sokRelease;
+  Op.A := ALabel;
+  Op.Off := 0;
+  Op.Arc := akClass;
+  Op.Ty := AType;
+  if K = arkString then
+    Op.Arc := akString
+  else if K = arkDynArray then
+    Op.Arc := akDynArray
+  else if (K = arkClass) or (K = arkIntf) then
+  begin
+    if AWeak then
+      Op.Kind := sokWeakClear;
+  end
+  else if K = arkRefEnv then
+    Op.Off := 8
+  else
+    Op.Kind := sokAggregate;
+  AOps.Add(Op);
+end;
+
+procedure TSectionPlan.AddClassRelease(AOps: TObjectList; const ALabel: string);
+var
+  Op: TSectionOp;
+begin
+  Op := TSectionOp.Create();
+  Op.Kind := sokRelease;
+  Op.A := ALabel;
+  Op.Arc := akClass;
+  AOps.Add(Op);
+end;
+
+function TSectionPlan.ReleaseLabels(AOps: TObjectList): string;
+var
+  I: Int;
+  Op: TSectionOp;
+begin
+  Result := '';
+  for I := 0 to AOps.Count - 1 do
+  begin
+    Op := TSectionOp(AOps.Items[I]);
+    if Op.Kind in [sokRelease, sokWeakClear, sokAggregate] then
+    begin
+      Result := Result + ' ' + Op.A;
+      if Op.Off <> 0 then
+        Result := Result + '+' + IntToStr(Op.Off);
+    end;
+  end;
+end;
+
+procedure TSectionPlan.Run(B: TMirBuilder; AOps: TObjectList);
+var
+  I, A: Int;
+  Op: TSectionOp;
+  W: TCleanupWalk;
+  None: TObjectList;
+begin
+  None := TObjectList.Create(False);
+  for I := 0 to AOps.Count - 1 do
+  begin
+    Op := TSectionOp(AOps.Items[I]);
+    case Op.Kind of
+      sokCall:
+        B.CallList(Op.Sym, mtVoid, None);
+      sokCallArgs:
+        B.Call(Op.Sym, mtVoid, [B.R(Arg0, mtI64), B.R(Arg1, mtPtr)]);
+      sokCallSyms:
+        if Op.B = '' then
+          B.Call(Op.Sym, mtVoid, [B.R(B.SymAddr(Op.A), mtPtr)])
+        else
+          B.Call(Op.Sym, mtVoid, [B.R(B.SymAddr(Op.A), mtPtr), B.R(B.SymAddr(Op.B), mtPtr)]);
+      sokRelease:
+        begin
+          A := B.SymAddr(Op.A);
+          if Op.Off <> 0 then
+            A := B.Binary(moAdd, mtPtr, B.R(A, mtPtr), B.Imm(Op.Off, mtPtr));
+          B.Release(Op.Arc, B.R(B.Load(mtPtr, B.R(A, mtPtr)), mtPtr));
+        end;
+      sokWeakClear:
+        B.Call('_WeakClear', mtVoid, [B.R(B.SymAddr(Op.A), mtPtr)]);
+      sokAggregate:
+        begin
+          W := TCleanupWalk.Create();
+          try
+            W.B := B;
+            W.Base := B.SymAddr(Op.A);
+            W.WalkManaged(Op.Ty, 0);
+          finally
+            W.Free();
+          end;
+        end;
+    end;
+  end;
+  None.Free();
+end;
+
+procedure TSectionPlan.Before(B: TMirBuilder);
+begin
+  Self.Run(B, Pre);
+end;
+
+procedure TSectionPlan.After(B: TMirBuilder);
+begin
+  Self.Run(B, Post);
+end;
+
+function SynthPlain(APlan: TSectionPlan): TMirFunction;
+var
+  B: TMirBuilder;
+begin
+  Result := TMirFunction.Create(APlan.Name, mtVoid);
+  B := TMirBuilder.Create(Result);
+  try
+    B.StartBlock('entry');
+    APlan.Run(B, APlan.Pre);
+    APlan.Run(B, APlan.Post);
+    B.Br('exit');
+    B.StartBlock('exit');
+    B.RetVoid();
+  finally
+    B.Free();
+  end;
+end;
+
+function SynthThreadFini(const ASymbol, ALabel: string; AType: TTypeDesc;
+  AWeak, AUnretained: Boolean): TMirFunction;
+var
+  B: TMirBuilder;
+  A, A8, V: Int;
+  K: TArcReleaseKind;
+  Arc: TMirArcKind;
+  W: TCleanupWalk;
+begin
+  Result := TMirFunction.Create(ASymbol, mtVoid);
+  B := TMirBuilder.Create(Result);
+  try
+    B.StartBlock('entry');
+    A := B.TlsAddr(ALabel);
+    K := ArcScopeExitReleaseKind(AType);
+    if (K = arkString) or (K = arkDynArray) or (K = arkClass) then
+    begin
+      Arc := akClass;
+      if AType.IsString() then
+        Arc := akString
+      else if AType.Kind = tyDynArray then
+        Arc := akDynArray;
+      if AWeak then
+        B.Call('_WeakClear', mtVoid, [B.R(A, mtPtr)])
+      else if AUnretained then
+        B.Store(mtPtr, B.Imm(0, mtPtr), B.R(A, mtPtr))
+      else
+      begin
+        V := B.Load(mtPtr, B.R(A, mtPtr));
+        B.Store(mtPtr, B.Imm(0, mtPtr), B.R(A, mtPtr));
+        B.Release(Arc, B.R(V, mtPtr));
+      end;
+    end
+    else if K = arkIntf then
+    begin
+      A8 := B.Binary(moAdd, mtPtr, B.R(A, mtPtr), B.Imm(8, mtPtr));
+      if AWeak then
+      begin
+        B.Call('_WeakClear', mtVoid, [B.R(A, mtPtr)]);
+        B.Store(mtPtr, B.Imm(0, mtPtr), B.R(A8, mtPtr));
+      end
+      else if AUnretained then
+      begin
+        B.Store(mtPtr, B.Imm(0, mtPtr), B.R(A, mtPtr));
+        B.Store(mtPtr, B.Imm(0, mtPtr), B.R(A8, mtPtr));
+      end
+      else
+      begin
+        V := B.Load(mtPtr, B.R(A, mtPtr));
+        B.Store(mtPtr, B.Imm(0, mtPtr), B.R(A, mtPtr));
+        B.Store(mtPtr, B.Imm(0, mtPtr), B.R(A8, mtPtr));
+        B.Release(akClass, B.R(V, mtPtr));
+      end;
+    end
+    else if K = arkRefEnv then
+    begin
+      A8 := B.Binary(moAdd, mtPtr, B.R(A, mtPtr), B.Imm(8, mtPtr));
+      V := B.Load(mtPtr, B.R(A8, mtPtr));
+      B.Store(mtPtr, B.Imm(0, mtPtr), B.R(A, mtPtr));
+      B.Store(mtPtr, B.Imm(0, mtPtr), B.R(A8, mtPtr));
+      B.Release(akClass, B.R(V, mtPtr));
+    end
+    else if K = arkAggregate then
+    begin
+      W := TCleanupWalk.Create();
+      try
+        W.B := B;
+        W.Base := A;
+        W.NilFirst := True;
+        W.WalkManaged(AType, 0);
+      finally
+        W.Free();
+      end;
+    end;
+    B.Br('exit');
+    B.StartBlock('exit');
+    B.RetVoid();
+  finally
+    B.Free();
+  end;
 end;
 
 function CleanupDestroySymbol(AType: TRecordTypeDesc): string;
