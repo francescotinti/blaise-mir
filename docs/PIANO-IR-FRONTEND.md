@@ -1528,3 +1528,38 @@ Programmi nuovi: `holdends` (18 casi con oggetti: cicli, salti, eccezioni nei ra
 ### Differenza aperta, non corretta
 
 Quando una **routine di runtime solleva un'eccezione** mentre il chiamante le passa una stringa temporanea (`StrToInt(F())`, `WriteFile(Percorso, F())`), upstream perde la stringa e l'IR la rilascia tramite la tabella di unwind. In `EmitBuiltinStrCall2` solo il primo argomento ha un intervallo di unwind; in `EmitBuiltinStrCall1` nessuno. Misurato: `WriteFile('/inesistente/f', F())` 12 allocazioni / 9 rilasci in upstream, 12 / 10 con l'IR; lo stesso scarto di uno per `StrToInt(F())`. Si vede anche nel compilatore: compilando verso un percorso non scrivibile, quello costruito dall'IR libera un blocco grande in più (491 contro 490). Per allinearlo serve un censimento degli emettitori delle funzioni di runtime di upstream (una decina di punti): da fare come incremento a sé. Fino ad allora l'IR, **solo su questi percorsi d'errore**, perde meno di upstream.
+
+## 83. Parte 6: il codificatore x86-64 e lo scrittore di oggetti propri (17 dicembre 2026)
+
+Due unit nuove, che non usano nulla del backend di upstream:
+
+- `mir.encode.x86_64` — l'assemblatore: dal testo del modulo (sintassi AT&T: ciò che scrivono l'emettitore dell'IR, lo scrittore dei dati e le routine in assembly della libreria) a un oggetto. Tabella dei mnemonici (169 nomi in 24 famiglie), lettura degli operandi, direttive dei dati, etichette e riferimenti.
+- `mir.obj` — l'oggetto: sezioni, simboli, rilocazioni, e il file ELF rilocabile che li contiene.
+
+Scelte:
+
+- **una sola passata.** Nessuna istruzione cambia dimensione (salti e chiamate hanno sempre lo spostamento a 32 bit, come in upstream), quindi basta annotare ogni riferimento a un'etichetta e sistemarlo alla fine: dentro la stessa sezione lo spostamento è scritto sul posto, altrimenti resta una rilocazione per il linker. Upstream fa due passate sull'intero testo.
+- **stessa codifica di upstream, verificata e non presunta.** Per ogni forma: la stessa scelta fra immediato corto e lungo, gli stessi prefissi, lo stesso ordine di simboli e rilocazioni, lo stesso layout del file. Così il confronto è il più severo possibile: i due file oggetto devono essere **gli stessi byte**.
+- **ciò che non è conosciuto è un errore con il numero di riga**, mai una codifica tentata. Dove l'assemblatore di upstream accetta in silenzio qualcosa di dubbio (un operando in più ignorato, un numero mancante letto come zero, `imulq $n, %a, %b` codificato come se i due registri fossero lo stesso) questo rifiuta.
+
+Opzioni nuove del driver: `--mir-check-asm` (assembla il modulo con entrambi gli assemblatori e fallisce se gli oggetti differiscono, lasciandoli su disco) e `--mir-assemble <file.s>` (lo stesso per un testo qualsiasi).
+
+Nota: `asm` è una parola riservata e non può comparire nel nome di una unit; da qui `mir.encode`.
+
+### Verifica (`tests/encode.sh`, nuovo)
+
+Oggetto identico byte per byte a quello dell'assemblatore di upstream per:
+
+- i 126 programmi di prova, modulo scritto senza il generatore di upstream;
+- il compilatore: 15,2 MB di oggetto col modulo proprio, 12,2 MB col testo di upstream (che usa forme diverse dalle nostre);
+- i test della libreria standard (11,1 MB; portano le routine vettoriali, AES, CRC-32C, `pclmulqdq`);
+- i test del compilatore (33,4 MB col modulo proprio, 27,7 MB col testo di upstream) — misurati a mano, non nello script per durata;
+- un testo scritto apposta con 70 forme di istruzione (registri alti, byte bassi `sil`/`dil`, indice e scala, TLS, `lock`, mnemonici senza suffisso, salti indiretti) e tutte le direttive dei dati.
+
+Nove testi sbagliati sono rifiutati con il messaggio atteso.
+
+Al primo confronto i tre programmi provati erano già identici; le sole aggiunte successive sono state `.float` e le istruzioni delle routine crittografiche.
+
+### Cosa resta di upstream nel percorso `--mir-own`
+
+L'oggetto del modulo è ancora scritto, nel percorso normale, dall'assemblatore di upstream (ora dimostrato equivalente); il collegamento e gli oggetti del runtime sono di upstream. Sono la parte 7.
