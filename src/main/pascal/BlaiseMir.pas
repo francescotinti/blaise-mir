@@ -4,6 +4,14 @@
   SPDX-License-Identifier: Apache-2.0 WITH Swift-exception
   Uses the Blaise compiler sources (Copyright (c) 2026 Graeme Geldenhuys and
   contributors) unmodified, as a library.
+
+  Parts of this file are taken from the Blaise compiler's own driver,
+  compiler/src/main/pascal/Blaise.pas, Copyright (c) 2026 Graeme Geldenhuys,
+  licensed under the Apache License v2.0 with Runtime Library Exception
+  (upstream/LICENSE, upstream/NOTICE).  That file is a program, so what it
+  declares cannot be used from here, and it is repeated instead, changed as
+  the comment at each place says: IndexOfUnit, UsesReady,
+  AnalyseUnitsInPhases and IsRTLOwnedUnit.
 }
 program BlaiseMir;
 
@@ -19,8 +27,8 @@ program BlaiseMir;
 
   It follows the whole-program path of upstream's Blaise.pas (the one
   --no-incremental takes): every unit is analysed and generated into one
-  module.  Not handled: prebuilt unit objects on the search path, an
-  implementation-use cycle between units, and targets other than
+  module.  Not handled: prebuilt unit objects on the search path and
+  targets other than
   Linux x86-64.  See docs/USAGE.md for the options. }
 
 uses
@@ -495,9 +503,132 @@ begin
   end;
 end;
 
+{ Position of the unit named AName in AList, or -1.
+  From upstream's Blaise.pas (Copyright (c) 2026 Graeme Geldenhuys,
+  Apache-2.0 WITH Swift-exception), unchanged. }
+function IndexOfUnit(AList: TObjectList; const AName: string): Int;
+var
+  I: Int;
+begin
+  for I := 0 to AList.Count - 1 do
+    if SameText(TUnit(AList.Items[I]).Name, AName) then
+      Exit(I);
+  Result := -1;
+end;
+
+{ True when every unit of AUses that is in AList is marked in ADone.
+  From upstream's Blaise.pas (same copyright and licence), unchanged. }
+function UsesReady(AUses: TStringList; AList: TObjectList; ADone: TList<Boolean>): Boolean;
+var
+  I, Idx: Int;
+begin
+  Result := False;
+  for I := 0 to AUses.Count - 1 do
+  begin
+    Idx := IndexOfUnit(AList, AUses.Strings[I]);
+    if (Idx >= 0) and not ADone[Idx] then
+      Exit;
+  end;
+  Result := True;
+end;
+
+{ The units of a list OrderValid rejects, analysed in phases as upstream's
+  driver analyses them (Blaise.pas, AnalyseUnitsInPhases, of which this is
+  the part a program needs): a unit's interface once every unit its
+  interface uses has had its interface analysed, its implementation once
+  every unit its implementation uses has.  The interfaces are exported when
+  every unit is analysed, in the order they were analysed; until then each
+  is known through a stub, which AStubs keeps alive.  AUnitIfaces receives
+  the interfaces in the order of AUnits.
+
+  From upstream's Blaise.pas, Copyright (c) 2026 Graeme Geldenhuys,
+  Apache-2.0 WITH Swift-exception.  Changed: the top-level unit, the
+  prebuilt objects' hashes and the writing of interface files are left out,
+  and the error raised is a plain Exception. }
+procedure AnalyseUnitsInPhases(ASemantic: TSemanticAnalyser; AUnits: TObjectList;
+  AUnitIfaces: TObjectList; AStubs: TObjectList);
+var
+  IntfDone, ImplDone: TList<Boolean>;
+  IntfOrder: TList<Int>;
+  GenSrc, ByIndex, Built: TObjectList;
+  Stub, Iface: TUnitInterface;
+  U: TUnit;
+  I, K: Int;
+  Progress: Boolean;
+begin
+  IntfDone := TList<Boolean>.Create();
+  ImplDone := TList<Boolean>.Create();
+  IntfOrder := TList<Int>.Create();
+  GenSrc := TObjectList.Create(True);
+  ByIndex := TObjectList.Create(False);
+  Built := TObjectList.Create(False);
+  try
+    for I := 0 to AUnits.Count - 1 do
+    begin
+      IntfDone.Add(False);
+      ImplDone.Add(False);
+      GenSrc.Add(TStringList.Create());
+      ByIndex.Add(nil);
+    end;
+    repeat
+      Progress := False;
+      for I := 0 to AUnits.Count - 1 do
+      begin
+        U := TUnit(AUnits.Items[I]);
+        if (not IntfDone[I]) and UsesReady(U.UsedUnits, AUnits, IntfDone) then
+        begin
+          ASemantic.AnalyseUnitInterface(U);
+          TStringList(GenSrc.Items[I]).AddStrings(ASemantic.GenericSourceUnits());
+          Stub := TUnitInterface.Create(U.Name);
+          Stub.UsedUnits.AddStrings(U.UsedUnits);
+          Stub.ImplUsedUnits.AddStrings(U.ImplUsedUnits);
+          AStubs.Add(Stub);
+          ASemantic.RegisterUnitIface(Stub);
+          IntfDone[I] := True;
+          IntfOrder.Add(I);
+          Progress := True;
+          Break;
+        end;
+        if IntfDone[I] and (not ImplDone[I]) and UsesReady(U.ImplUsedUnits, AUnits, IntfDone) then
+        begin
+          ASemantic.GenericSourceUnits().Clear();
+          ASemantic.AnalyseUnitImplementation(U);
+          TStringList(GenSrc.Items[I]).AddStrings(ASemantic.GenericSourceUnits());
+          ImplDone[I] := True;
+          Progress := True;
+          Break;
+        end;
+      end;
+    until not Progress;
+    for I := 0 to AUnits.Count - 1 do
+      if not ImplDone[I] then
+        raise Exception.Create('Circular unit dependency: ''' + TUnit(AUnits.Items[I]).Name + '''');
+    for K := 0 to IntfOrder.Count - 1 do
+    begin
+      I := IntfOrder[K];
+      U := TUnit(AUnits.Items[I]);
+      Iface := ExportUnitInterface(U, Built, ASemantic.GetSymbolTable());
+      RecordGenericDepNames(Iface, TStringList(GenSrc.Items[I]));
+      ASemantic.RegisterUnitIface(Iface);
+      ByIndex.Items[I] := Iface;
+      Built.Add(Iface);
+    end;
+    for I := 0 to AUnits.Count - 1 do
+      AUnitIfaces.Add(ByIndex.Items[I]);
+  finally
+    Built.Free();
+    ByIndex.Free();
+    GenSrc.Free();
+    IntfOrder.Free();
+    ImplDone.Free();
+    IntfDone.Free();
+  end;
+end;
+
 { A library bound by a runtime.* or rtl.* unit does not count as a user
   library: the freestanding kernel leaf replaces it, so it must not force a
-  dynamic link (upstream Blaise.pas, IsRTLOwnedUnit). }
+  dynamic link.  From upstream's Blaise.pas, IsRTLOwnedUnit (Copyright (c)
+  2026 Graeme Geldenhuys, Apache-2.0 WITH Swift-exception). }
 function IsRTLOwnedUnit(const AName: string): Boolean;
 begin
   Result := (Copy(LowerCase(AName), 0, 8) = 'runtime.') or
@@ -2053,7 +2184,7 @@ var
   Prog: TProgram;
   Semantic: TSemanticAnalyser;
   Loader: TUnitLoader;
-  Units, UnitIfaces: TObjectList;
+  Units, UnitIfaces, PhaseStubs: TObjectList;
   CG: ICodeGen;
   Module: TAsmModule;
   AsmText, AsmFile, Err, Arg, CfgRtlSrc, CfgRtlCache, SrcDir, RTLSrc, DebugText: string;
@@ -2318,7 +2449,12 @@ begin
       if Loader.PrebuiltIfaces.Count > 0 then
         Fail('prebuilt unit objects on the search path are not handled yet');
       if not OrderValid(Units) then
-        Fail('an implementation-use cycle between units is not handled yet');
+      begin
+        { the stubs live as long as the analyser, which keeps references }
+        PhaseStubs := TObjectList.Create(True);
+        AnalyseUnitsInPhases(Semantic, Units, UnitIfaces, PhaseStubs);
+      end
+      else
       for I := 0 to Units.Count - 1 do
       begin
         Semantic.AnalyseUnitForExport(TUnit(Units.Items[I]));

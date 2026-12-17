@@ -1897,3 +1897,14 @@ With the two corrected all 23 test runners report what upstream's builds report 
 
 Only the database library builds with `--mir-own`. In the other three about 2,200 routines of 14,800 use forms the lowering refuses; the largest groups are a record of floats returned in registers (`TRectF`, `TPointF`, `TColor`, `TSizeF`: about 750 routines), a routine whose locals a closure captures (about 200), user-defined operators (about 100), arithmetic on floats in forms not covered, arguments of an interface call of kinds not covered, and the unit cycle above. Not covered in this increment.
 
+## 95. Units that use each other (18 December 2026)
+
+First step of the plan that follows §94. The build tool among the four projects did not build in either mode: the driver stopped at "an implementation-use cycle between units is not handled yet". One unit's implementation uses a second unit whose interface uses the first; the loader lists the second before the first, and no order lets each be analysed whole.
+
+Upstream's driver handles it by phases (`Blaise.pas`, `AnalyseUnitsInPhases`): the interface of a unit as soon as the units its interface uses have had theirs analysed, its implementation as soon as the units its implementation uses have; each analysed interface is known to the others through a stub until all are done, and the real interfaces are exported at the end in the order they were analysed. The routine is in upstream's program file, not in a unit, so it cannot be called: the part a program needs is repeated in `BlaiseMir.pas` (no top-level unit, no interface files written, no prebuilt objects). Nothing changes for a list of units with no cycle, which is still analysed one whole unit at a time.
+
+Code generation needed nothing: units are still appended in the loader's order.
+
+- Test: `tests/units/` (two units and a program), built by upstream, with `--mir` and with `--mir-own`; `own.sh` compares what the three print. With the previous driver the build stops at the message above.
+- The build tool: builds in hybrid mode, and its 637 tests report the same built by upstream and built here. In `--mir-own` mode 9 routines of the program and 33 of its tests are refused, for four reasons: `SetCurrentDir`, a `for-in` not covered, `Assigned` of a call's result, assignment to a `const` parameter.
+
