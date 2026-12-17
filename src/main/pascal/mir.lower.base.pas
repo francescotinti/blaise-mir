@@ -124,6 +124,10 @@ type
     FRecTemps: Int;
     FCastOwned: Boolean;          { the cast just lowered carries the
                                     reference its operand's call handed over }
+    FRecLate: string;             { those of them a call with no receiver
+                                    written filled: upstream keeps what is
+                                    read from such a record to the end of
+                                    the statement, each between ';' }
     FRecLive: TStringList;        { the blocks of the frame that hold a record
                                     a call returned and the statement being
                                     lowered uses, as 'slot|size|fields' }

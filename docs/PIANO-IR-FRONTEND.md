@@ -1262,3 +1262,14 @@ Programmi di prova: `ctorstmt`, `cdeclptr`. Catena completa verde (86 programmi)
 Nelle due suite: 95 routine rimaste a upstream (74 + 21).
 
 Programmi di prova: `threadobj`, `threadrec`, `mathcalls`. Catena completa verde (89 programmi).
+
+## 65. RTTI degli attributi, condizioni che tengono un record, indirizzi (17 dicembre 2026)
+
+- **Attributi**: `HasClassAttribute`, `GetClassAttribute`, `HasMethodAttribute`, `GetMethodAttribute`, `MethodAttributeCount`, `GetMethodAttributeAt` chiamano la routine omonima del runtime con la classe come valore, poi la classe dell'attributo o il nome del metodo, poi un indice. L'attributo restituito è preso in prestito.
+- **`MethodAddress`** (nome non letterale), **`GetTempFileName`**, **`Exec`**.
+- **Condizione di un `if` che legge un campo del record restituito da una chiamata**. Upstream si comporta in due modi, verificati sull'assembly: con un ricevitore scritto (`K.Give().Oid`, `Items[I].Oid`, una proprietà) restituisce ciò che ha letto subito dopo il confronto, prima del salto; senza ricevitore scritto (`Make().Name`, `Give().Oid` dentro un metodo) lo tiene fino alla fine dell'istruzione, e un `Exit`/`Break`/`Continue` nel ramo lo perde. L'IR svuota i blocchi della condizione prima del salto nel primo caso (le routine passano all'IR anche con un salto nel ramo); nel secondo la routine con il salto resta a upstream, con la sua perdita (`mrecords`, `condrecord2`). Un primo tentativo che svuotava sempre è stato fermato dalla catena: `mrecords` liberava un blocco in più.
+- **`@`**: record che è un campo (anche dietro un puntatore), record di modulo, record locale con campi contati, carattere di una variabile stringa (indice, `_StringUnique` rimesso nella variabile, controllo sulla lunghezza, come upstream).
+
+Nelle due suite: 68 routine rimaste a upstream (54 + 14).
+
+Programmi di prova: `attrrtti`, `condrecord`, `condrecord2`, `addrplaces`. Catena completa verde (93 programmi).

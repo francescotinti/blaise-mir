@@ -1276,6 +1276,8 @@ end;
 function TLowerCalls.LowerFuncCall(ACall: TFuncCallExpr): TMirOperand;
 var
   Fresh: Boolean;
+  RA, RB, RC: TMirOperand;
+  RMark: Int;
 begin
   FCallFresh := False;
   Result := nil;
@@ -1289,6 +1291,68 @@ begin
     FCallFresh := False;
     if Result = nil then
       Unsupported('procedure ' + ACall.Name + ' used as a value');
+    Exit;
+  end;
+  if (ACall.IsBuiltinHasClassAttr and (ACall.Args.Count = 2)) or
+     ((ACall.AttrRTTIBuiltin <> '') and (ACall.Args.Count in [2, 3])) then
+  begin
+    { what the attributes of a class or of a published method say, asked
+      of the runtime: the class as a value, then an attribute's class or a
+      method's name, then an index.  An attribute comes back borrowed. }
+    RMark := FHeld.Count;
+    RA := LowerExpr(TASTExpr(ACall.Args.Items[0]));
+    if FOwned or (RA.Typ <> mtPtr) then
+      Unsupported('indirect call ' + ACall.Name);
+    if (TASTExpr(ACall.Args.Items[1]).ResolvedType <> nil) and
+       (TASTExpr(ACall.Args.Items[1]).ResolvedType.Kind = tyString) then
+      RB := StringOperand(TASTExpr(ACall.Args.Items[1]))
+    else
+    begin
+      RB := LowerExpr(TASTExpr(ACall.Args.Items[1]));
+      if FOwned or (RB.Typ <> mtPtr) then
+        Unsupported('indirect call ' + ACall.Name);
+    end;
+    if ACall.Args.Count = 3 then
+    begin
+      if KindOf(TASTExpr(ACall.Args.Items[2]).ResolvedType) = vkInt then
+        RC := LowerInt(TASTExpr(ACall.Args.Items[2]), ACall.Name)
+      else
+      begin
+        { an attribute's class }
+        RC := LowerExpr(TASTExpr(ACall.Args.Items[2]));
+        if FOwned or (RC.Typ <> mtPtr) then
+          Unsupported('indirect call ' + ACall.Name);
+      end;
+    end;
+    if ACall.IsBuiltinHasClassAttr then
+      Result := B.R(B.Call('_HasClassAttribute', mtI8, [RA, RB]), mtI8)
+    else if SameText(ACall.AttrRTTIBuiltin, 'HasMethodAttribute') then
+    begin
+      if ACall.Args.Count = 3 then
+        Result := B.R(B.Call('_HasMethodAttribute', mtI8, [RA, RB, RC]), mtI8)
+      else
+        Result := B.R(B.Call('_HasMethodAttribute', mtI8, [RA, RB]), mtI8);
+    end
+    else if SameText(ACall.AttrRTTIBuiltin, 'MethodAttributeCount') then
+    begin
+      if (ACall.Args.Count <> 2) or (KindOf(ACall.ResolvedType) <> vkInt) or
+         (ByteSizeOf(ACall.ResolvedType) <> 4) then
+        Unsupported('indirect call ' + ACall.Name);
+      Result := Narrow(B.R(B.Call('_MethodAttributeCount', mtI64, [RA, RB]), mtI64),
+        ACall.ResolvedType);
+    end
+    else
+    begin
+      if (ACall.ResolvedType = nil) or (ACall.ResolvedType.Kind <> tyClass) then
+        Unsupported('indirect call ' + ACall.Name);
+      if ACall.Args.Count = 3 then
+        Result := B.R(B.Call('_' + ACall.AttrRTTIBuiltin, mtPtr, [RA, RB, RC]), mtPtr)
+      else
+        Result := B.R(B.Call('_' + ACall.AttrRTTIBuiltin, mtPtr, [RA, RB]), mtPtr);
+    end;
+    DropTemps(RMark);
+    FCallOwned := False;
+    FCallFresh := False;
     Exit;
   end;
   if (ACall.LoweredCall <> nil) or
@@ -1306,11 +1370,17 @@ begin
   end;
   if ACall.ResolvedDecl <> nil then
   begin
+    RMark := FRecLive.Count;
     if ACall.IsImplicitSelfMethod then
       Result := LowerCall(TMethodDecl(ACall.ResolvedDecl), ACall.Args, ACall.Name,
         SelfValue(), TMethodDecl(ACall.ResolvedDecl).VTableSlot >= 0)
     else
       Result := LowerCall(TMethodDecl(ACall.ResolvedDecl), ACall.Args, ACall.Name);
+    while RMark < FRecLive.Count do
+    begin
+      FRecLate := FRecLate + ';' + FRecLive.Strings[RMark] + ';';
+      Inc(RMark);
+    end;
     { an argument may have been a string the runtime made: the result is not }
     FCallFresh := False;
     if Result = nil then
@@ -1821,6 +1891,44 @@ begin
     DropTemps(Mark);
     Result := FreshString(Result.Reg);
     AFresh := True;
+    Exit;
+  end;
+  if IsBuiltinCall(ACall, 'GetTempFileName') and (ACall.Args.Count = 2) and
+     (ArgType <> nil) and (ArgType.Kind = tyString) and
+     (TASTExpr(ACall.Args.Items[1]).ResolvedType <> nil) and
+     (TASTExpr(ACall.Args.Items[1]).ResolvedType.Kind = tyString) then
+  begin
+    Arg := StringOperand(TASTExpr(ACall.Args.Items[0]));
+    Arg2 := StringOperand(TASTExpr(ACall.Args.Items[1]));
+    Result := B.R(B.Call('_GetTempFileName', mtPtr, [Arg, Arg2]), mtPtr);
+    DropTemps(Mark);
+    Result := FreshString(Result.Reg);
+    AFresh := True;
+    Exit;
+  end;
+  if IsBuiltinCall(ACall, 'Exec') and (ACall.Args.Count = 1) and
+     (ArgType <> nil) and (ArgType.Kind = tyString) then
+  begin
+    { the command's exit code, at full width }
+    Arg := StringOperand(TASTExpr(ACall.Args.Items[0]));
+    Result := B.R(B.Call('_Exec', mtI64, [Arg]), mtI64);
+    DropTemps(Mark);
+    Exit;
+  end;
+  if IsBuiltinCall(ACall, 'MethodAddress') and (ACall.Args.Count = 2) and
+     (ArgType <> nil) and (ArgType.Kind = tyClass) and
+     (not (TASTExpr(ACall.Args.Items[1]) is TStringLiteral)) and
+     (TASTExpr(ACall.Args.Items[1]).ResolvedType <> nil) and
+     (TASTExpr(ACall.Args.Items[1]).ResolvedType.Kind = tyString) then
+  begin
+    { the code of a published method, by name.  A name written in the
+      program is one of upstream's own labels, and is left to it. }
+    Arg := LowerExpr(TASTExpr(ACall.Args.Items[0]));
+    if FOwned or (Arg.Typ <> mtPtr) then
+      Unsupported('MethodAddress of an object a call returned');
+    Arg2 := StringOperand(TASTExpr(ACall.Args.Items[1]));
+    Result := B.R(B.Call('_MethodAddress', mtPtr, [Arg, Arg2]), mtPtr);
+    DropTemps(Mark);
     Exit;
   end;
   if IsBuiltinCall(ACall, 'ReallocMem') and (ACall.Args.Count = 2) and
