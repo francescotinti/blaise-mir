@@ -182,7 +182,7 @@ begin
     for I := 0 to FDecl.Params.Count - 1 do
     begin
       P := TMethodParam(FDecl.Params.Items[I]);
-      if P.IsVarParam or P.IsOutParam then
+      if (P.IsVarParam or P.IsOutParam) and not P.IsOpenArray then
         AddVar(P.ParamName, B.AddParam(mtPtr), P.ResolvedType, True)
       else if IsMethodPtr(P.ResolvedType) or IsRefProc(P.ResolvedType) then
         { the address of the caller's two words }

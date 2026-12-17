@@ -371,18 +371,20 @@ var
   Slot: string;
   Op, P: TMirOperand;
   V: TLocal;
+  ArrT: TTypeDesc;
 begin
   if not (AParam.ResolvedType is TOpenArrayTypeDesc) then
     Unsupported('open-array argument to ' + AName + ' of a kind not covered');
   Elem := TOpenArrayTypeDesc(AParam.ResolvedType).ElementType;
-  if not (OpenElemCovered(Elem) or (KindOf(Elem) = vkPtr)) then
+  if not OpenElemReached(Elem) then
     Unsupported('open-array argument to ' + AName + ' of a kind not covered');
   if AExpr is TArrayLiteralExpr then
   begin
     Lit := TArrayLiteralExpr(AExpr);
     { a list of objects or pointers written at the call is not covered:
       only one received or held in a dynamic array is passed on }
-    if Lit.IsConstArray or not (OpenElemCovered(Elem) or (Elem.Kind = tyClass)) then
+    if Lit.IsConstArray or
+       not (OpenElemCovered(Elem) or (Elem.Kind = tyClass) or (KindOf(Elem) = vkFloat)) then
       Unsupported('open-array argument to ' + AName + ' of a kind not covered');
     Size := Elem.RawSize();
     Inc(FRecTemps);
@@ -435,6 +437,20 @@ begin
     AData := P;
     AHigh := B.R(B.Binary(moSub, mtI64,
       B.R(B.Call('_DynArrayLength', mtI64, [Dup(P)]), mtI64), B.Imm(1, mtI64)), mtI64);
+    Exit;
+  end;
+  if (AExpr.ResolvedType <> nil) and (AExpr.ResolvedType.Kind = tyStaticArray) and
+     (ElemTypeOf(AExpr.ResolvedType) = Elem) and
+     ((AExpr is TIdentExpr) or (AExpr is TFieldAccessExpr)) then
+  begin
+    { an array of fixed size: where it is, and its last index counted
+      from nought }
+    P := ArrayStorage(AExpr, ArrT);
+    if (ArrT = nil) or (ArrT.Kind <> tyStaticArray) or (ElemTypeOf(ArrT) <> Elem) then
+      Unsupported('open-array argument to ' + AName + ' of a kind not covered');
+    AData := P;
+    AHigh := B.Imm(TStaticArrayTypeDesc(ArrT).HighBound - TStaticArrayTypeDesc(ArrT).LowBound,
+      mtI64);
     Exit;
   end;
   Unsupported('open-array argument to ' + AName + ' of a kind not covered');
@@ -943,8 +959,9 @@ begin
           TMethodParam(ADecl.Params.Items[I]), AName));
         Continue;
       end;
-      if TMethodParam(ADecl.Params.Items[I]).IsVarParam or
-         TMethodParam(ADecl.Params.Items[I]).IsOutParam then
+      if (TMethodParam(ADecl.Params.Items[I]).IsVarParam or
+          TMethodParam(ADecl.Params.Items[I]).IsOutParam) and
+         not TMethodParam(ADecl.Params.Items[I]).IsOpenArray then
       begin
         Ops.Add(AddressArgument(TASTExpr(AArgs.Items[I]),
           TMethodParam(ADecl.Params.Items[I]), AName));
@@ -1837,6 +1854,22 @@ begin
         B.Imm(TIntLiteral(ACall.Args.Items[1]).Value, mtI64)), mtI64),
       B.Imm(TIntLiteral(ACall.Args.Items[2]).Value - TIntLiteral(ACall.Args.Items[1]).Value,
         mtI64)), mtI8), Name, Rtl);
+    StartBlock(Rtl);
+    B.CallList('_Raise_RangeError', mtVoid, FNoArgs);
+    Jump(Name);
+    StartBlock(Name);
+    Exit(Dup(Arg));
+  end;
+  if IsIndexCheck(ACall) and (ACall.Args.Count = 2) then
+  begin
+    { the index of an open array, checked against the last one the caller
+      handed over: unsigned, below the last plus one }
+    Arg := LowerInt(TASTExpr(ACall.Args.Items[0]), 'array index');
+    Arg2 := LowerInt(TASTExpr(ACall.Args.Items[1]), 'last index');
+    Rtl := NewLabel('rngfail');
+    Name := NewLabel('rngok');
+    Branch(B.R(B.Compare(moICmp, mcULt, Dup(Arg),
+      B.R(B.Binary(moAdd, mtI64, Arg2, B.Imm(1, mtI64)), mtI64)), mtI8), Name, Rtl);
     StartBlock(Rtl);
     B.CallList('_Raise_RangeError', mtVoid, FNoArgs);
     Jump(Name);
