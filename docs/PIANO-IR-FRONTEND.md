@@ -1205,3 +1205,12 @@ Programmi di prova: `smallsets`, `metacreate`. Catena completa verde (75 program
 Nelle due suite: 337 routine rimaste a upstream (314 + 23).
 
 Programmi di prova: `closureenv`, `closureenv2`, `arrayaddr`. Catena completa verde (78 programmi).
+
+## 60. Risultati in due registri, valori a 32 bit in virgola mobile (17 dicembre 2026)
+
+- **Record di 16 byte fatti di interi** (`TUuid`, coppie di `Int64`): tornano in `rax:rdx`. L'IR ha per questo un `ret` a due valori e `callhi`, che legge la seconda parola subito dopo una chiamata (il verificatore esige che la segua). Upstream sposta sempre sedici byte, anche per un record di 9–15: quelli restano a upstream, come i record di 1, 2 o 4 byte.
+- **Un valore messo in un posto `Float32`** che non è già a 32 bit (un `Float64`, un intero, un letterale): calcolato a 64 bit e ristretto dove viene scritto.
+
+Nelle due suite: 300 routine rimaste a upstream (277 + 23).
+
+Programmi di prova: `pairresult`, `float32conv`. Catena completa verde (80 programmi).

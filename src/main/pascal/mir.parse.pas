@@ -431,7 +431,14 @@ begin
           I.Typ := ParseType();
           if I.Typ <> mtVoid then
             I.Args.Add(ParseOperand(I.Typ));
+          if (I.Typ = mtI64) and (not AtEnd()) and (Peek() = ',') then
+          begin
+            Next();
+            I.Args.Add(ParseOperand(I.Typ));
+          end;
         end;
+      moCallHi:
+        I.Typ := mtI64;
     else
       ;  { unreachable: nothing follows }
     end;

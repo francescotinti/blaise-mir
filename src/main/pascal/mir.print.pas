@@ -100,7 +100,11 @@ begin
         if AInstr.Args.Count = 0 then
           Result := Head + ' void'
         else
+        begin
           Result := Head + ' ' + T + ' ' + MirOperandText(AInstr.Arg(0));
+          if AInstr.Args.Count = 2 then
+            Result := Result + ', ' + MirOperandText(AInstr.Arg(1));
+        end;
     else
       Result := Head;
     end;
