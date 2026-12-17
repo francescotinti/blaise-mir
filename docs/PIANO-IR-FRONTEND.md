@@ -1282,3 +1282,19 @@ Programmi di prova: `attrrtti`, `condrecord`, `condrecord2`, `addrplaces`. Caten
 Nelle due suite: 63 routine rimaste a upstream (52 + 11).
 
 Programma di prova: `ascastenum`. Catena completa verde (94 programmi).
+
+## 67. Closure come valori (17 dicembre 2026)
+
+Una closure sono due parole: la routine e l'ambiente (a +8), che è un oggetto contato.
+
+- **Dove stanno**: una variabile della routine, la copia di un parametro ricevuto, un campo (di `Self` o di un altro oggetto), una variabile di modulo. `ClosurePlace` ne dà l'indirizzo.
+- **Assegnazione** (`AssignClosure`): da un altro posto, l'ambiente della sorgente prende un riferimento, quello della destinazione lo rende, poi le due parole; `nil` rende l'ambiente e azzera; una closure scritta sul posto va diretta nella variabile (locale o di modulo) e, per un campo, prima nelle due parole che il front-end le riserva e da lì copiata. Come upstream.
+- **Chiamata** attraverso un campo di `Self`, una variabile di modulo o una locale: argomenti, poi l'ambiente con un riferimento tenuto fino a fine istruzione, poi la routine. Anche come istruzione (`FProc()`).
+- **`Assigned(F)`**: la prima parola.
+- **Argomento**: l'indirizzo delle due parole di qualunque posto, non solo di un parametro ricevuto.
+
+Restano fuori: il risultato di tipo closure, `nil` come argomento, il confronto con `nil`, la chiamata `Obj.Campo()`.
+
+Nelle due suite: 53 routine rimaste a upstream (42 + 11).
+
+Programmi di prova: `closureval`, `closureval2`. Catena completa verde (96 programmi).
