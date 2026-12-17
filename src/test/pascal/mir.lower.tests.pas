@@ -921,15 +921,23 @@ procedure TMirLowerTests.TestVirtualMethodIsCalledThroughTheVTable;
 begin
   AssertEquals(Trim('''
     func @TBox_NextSize(%0: ptr): i64 {
+      slot $tmp1 8 8 managed class
     entry:
       %1 = copy i64 0
       %2 = add ptr %0, 16
       %3 = load ptr, %2
-      %4 = load ptr, %3
-      %5 = add ptr %4, 32
-      %6 = load ptr, %5
-      %7 = calli i64 %6(ptr %3)
-      %1 = copy i64 %7
+      retain class %3
+      %4 = slotaddr $tmp1
+      store ptr %3, %4
+      %5 = load ptr, %3
+      %6 = add ptr %5, 32
+      %7 = load ptr, %6
+      %8 = calli i64 %7(ptr %3)
+      %1 = copy i64 %8
+      %9 = slotaddr $tmp1
+      %10 = load ptr, %9
+      store ptr 0, %9
+      release class %10
       br exit
     exit:
       ret i64 %1

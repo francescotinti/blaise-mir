@@ -1309,3 +1309,18 @@ Programmi di prova: `closureval`, `closureval2`. Catena completa verde (96 progr
 Nelle due suite: 41 routine rimaste a upstream (30 + 11).
 
 Programmi di prova: `closureret`, `closurenil`, `closurefld`, `stringpin`, `fieldcalls`, `intfpin`. Catena completa verde (102 programmi).
+
+## 69. Riceventi tenuti vivi, e altri casi singoli (17 dicembre 2026)
+
+- **Ricevente tenuto vivo per l'istruzione** (correzione, non copertura). Un metodo può far cadere l'ultimo riferimento all'oggetto su cui gira (`Holder.Close()` che fa `Holder := nil`). Upstream dà quindi al ricevente un riferimento fino a fine istruzione, salvo quando la routine lo tiene già vivo da sé: `Self`, `Result`, una locale forte, un parametro per valore. Un campo, una variabile di modulo, un elemento, ciò che un parametro `var` o `const` nomina, una variabile condivisa con una routine annidata sono trattenuti. L'IR lo faceva solo per le variabili di modulo e per le interfacce. Ora `LowerMemberCall` segue `CallRecvHolds`/`RecvNameIsHeld` di upstream (`RecvHeld`, `RecvNameHeld`); niente trattenuta dentro l'operando di un `raise`, come upstream. Verificato su sedici forme, con gli stessi conteggi di AddRef/Release dei due eseguibili.
+- Restano note, non ripassate: l'ordine fra lettura del ricevente e argomenti quando un argomento cambia il campo da cui il ricevente è letto; le trattenute di upstream attorno a builtin che non eseguono codice dell'utente (senza effetto osservabile); `:= nil` su un campo closure o un elemento, dove upstream chiama AddRef su nil.
+- **Record per riferimento**: un record di modulo e un elemento record di un array passati a un parametro `var`/`out`.
+- **`Pointer(chiamata())`** con un oggetto: il riferimento non è reso (perdita di upstream, riprodotta). **`Length(chiamata())`** su un array dinamico: misurato, poi reso.
+- **Record di due parole preso come puntatore a metodo** (`TRunMethod(M)`): le due parole.
+- **Carattere scritto in un campo stringa** (`FS[I] := B`, `Obj.FS[I] := B`): indice, byte, poi `_StringUnique` sul campo.
+- **Array fisso restituito da una chiamata e dato a un campo**: blocco del frame azzerato, chiamata, poi i byte nel campo.
+- **Membro indicizzato di un membro di una variabile di modulo** (`GW.Tasks[I]`).
+
+Nelle due suite: 30 routine rimaste a upstream (20 + 10).
+
+Programmi di prova: `refargs2`, `strfieldchar`, `recvhold`. Catena completa verde (105 programmi); un'attesa dei test d'unità aggiornata.

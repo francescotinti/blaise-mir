@@ -117,8 +117,10 @@ begin
     end;
     Exit;
   end;
-  if AExpr.IsGlobal and (AExpr.IsMethodCall or (AExpr.PropRead <> nil) or
-     (AExpr.FieldInfo = nil) or AExpr.IsImplicitSelf or (AExpr.Base <> nil)) then
+  { with a base written out, the base says where the object is, whatever
+    the first name of the chain is }
+  if AExpr.IsGlobal and (AExpr.Base = nil) and (AExpr.IsMethodCall or (AExpr.PropRead <> nil) or
+     (AExpr.FieldInfo = nil) or AExpr.IsImplicitSelf) then
     Unsupported('member of a global variable');
   if (AExpr.PropIndexExpr <> nil) and
      ((AExpr.PropRead = nil) or (AExpr.PropReadDecl = nil) or AExpr.IsCharAccess or

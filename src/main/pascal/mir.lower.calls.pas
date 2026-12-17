@@ -144,7 +144,18 @@ begin
   if (RecvType <> nil) and (RecvType.Kind <> tyClass) then
     Unsupported('method call on a value of type ' + RecvType.Name);
   if FOwned then
+    HoldForStatement(Recv, RecvType)
+  else if (not FNoRecvHold) and (RecvType <> nil) and (RecvType.Kind = tyClass) and
+          (not ADecl.IsRecordMethod) and (not ADecl.IsStatic) and (not ADecl.IsConstructor) and
+          (not SameText(ADecl.Name, 'Destroy')) and (Recv.Typ = mtPtr) and
+          not RecvHeld(AName, AExpr, AImplicitBase) then
+  begin
+    { a method can drop the last reference to the object it runs on: one
+      the routine does not keep alive itself gets a reference until the
+      statement ends, as upstream has it }
+    B.Retain(akClass, Dup(Recv));
     HoldForStatement(Recv, RecvType);
+  end;
   Result := LowerCall(ADecl, AArgs, AMember, Recv, ADecl.VTableSlot >= 0);
 end;
 
@@ -902,13 +913,31 @@ end;
   words; @Obj.Method writes the object, borrowed, and the routine. }
 procedure TLowerCalls.AssignMethodPtr(ADest: TMirOperand; AExpr: TASTExpr);
 var
-  A: Int;
+  A, S: Int;
 begin
   if AExpr is TNilLiteral then
   begin
     A := B.Copy(mtPtr, ADest);
     B.Store(mtPtr, B.Imm(0, mtPtr), B.R(A, mtPtr));
     B.Store(mtPtr, B.Imm(0, mtPtr),
+      B.R(B.Binary(moAdd, mtPtr, B.R(A, mtPtr), B.Imm(8, mtPtr)), mtPtr));
+    Exit;
+  end;
+  if (AExpr is TFuncCallExpr) and TFuncCallExpr(AExpr).IsTypeCast and
+     (TFuncCallExpr(AExpr).Args.Count = 1) and
+     (TASTExpr(TFuncCallExpr(AExpr).Args.Items[0]).ResolvedType <> nil) and
+     (TASTExpr(TFuncCallExpr(AExpr).Args.Items[0]).ResolvedType.Kind = tyRecord) and
+     IsPlainRecord(TASTExpr(TFuncCallExpr(AExpr).Args.Items[0]).ResolvedType) and
+     (TASTExpr(TFuncCallExpr(AExpr).Args.Items[0]).ResolvedType.RawSize() = 16) and
+     ((TFuncCallExpr(AExpr).Args.Items[0] is TIdentExpr) or
+      (TFuncCallExpr(AExpr).Args.Items[0] is TFieldAccessExpr)) then
+  begin
+    { a record of two words taken as a method pointer: its two words }
+    A := B.Copy(mtPtr, ADest);
+    S := B.Copy(mtPtr, LowerExpr(TASTExpr(TFuncCallExpr(AExpr).Args.Items[0])));
+    B.Store(mtPtr, B.R(B.Load(mtPtr, B.R(S, mtPtr)), mtPtr), B.R(A, mtPtr));
+    B.Store(mtPtr, B.R(B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(S, mtPtr),
+      B.Imm(8, mtPtr)), mtPtr)), mtPtr),
       B.R(B.Binary(moAdd, mtPtr, B.R(A, mtPtr), B.Imm(8, mtPtr)), mtPtr));
     Exit;
   end;
@@ -1053,6 +1082,10 @@ begin
   end;
   if IsGlobalPlace(AExpr) then
   begin
+    { a record goes by its address whatever the mode }
+    if (AParam.ResolvedType <> nil) and (AExpr.ResolvedType.Kind = tyRecord) and
+       (AExpr.ResolvedType = AParam.ResolvedType) then
+      Exit(GlobalAddr(TIdentExpr(AExpr).Name));
     if (AParam.ResolvedType = nil) or (AExpr.ResolvedType.Kind <> AParam.ResolvedType.Kind) or
        (KindOf(AExpr.ResolvedType) = vkNone) or
        (ByteSizeOf(AExpr.ResolvedType) <> ByteSizeOf(AParam.ResolvedType)) then
@@ -1067,7 +1100,13 @@ begin
     { an element of an array of plain values: its address, the index
       checked as for a read }
     ElT := ElemTypeOf(TStringSubscriptExpr(AExpr).StrExpr.ResolvedType);
-    if (ElT = nil) or (AParam.ResolvedType = nil) or IsManaged(ElT) or
+    if (ElT <> nil) and (ElT.Kind = tyRecord) then
+    begin
+      { a record of the array: where it is }
+      if ElT <> AParam.ResolvedType then
+        Unsupported('argument passed by reference to ' + AName + ' as another type');
+    end
+    else if (ElT = nil) or (AParam.ResolvedType = nil) or IsManaged(ElT) or
        (KindOf(ElT) = vkNone) or (ElT.Kind <> AParam.ResolvedType.Kind) or
        (ByteSizeOf(ElT) <> ByteSizeOf(AParam.ResolvedType)) then
       Unsupported('argument passed by reference to ' + AName + ' as another type');
@@ -2427,6 +2466,20 @@ begin
     end;
     if Name = 'low' then
       Exit(B.Imm(0, mtI64));
+    if ((ACall.Args.Items[0] is TFuncCallExpr) or (ACall.Args.Items[0] is TMethodCallExpr)) and
+       (ArgType.Kind = tyDynArray) then
+    begin
+      { an array a call returned: measured, then given back }
+      Arg := LowerExpr(TASTExpr(ACall.Args.Items[0]));
+      if (not FOwned) or (Arg.Typ <> mtPtr) then
+        Unsupported('Length of an array of a kind not covered');
+      Result := B.R(B.Call('_DynArrayLength', mtI64, [Dup(Arg)]), mtI64);
+      B.Release(akDynArray, Arg);
+      FOwned := False;
+      if Name = 'high' then
+        Result := B.R(B.Binary(moSub, mtI64, Result, B.Imm(1, mtI64)), mtI64);
+      Exit;
+    end;
     Arg := ArrayStorage(TASTExpr(ACall.Args.Items[0]), ArrType);
     Result := B.R(B.Call('_DynArrayLength', mtI64, [B.R(B.Load(mtPtr, Arg), mtPtr)]), mtI64);
     if Name = 'high' then
@@ -2662,8 +2715,12 @@ begin
             (TAddrOfExpr(ACall.Args.Items[0]).ResolvedFreeRoutine <> nil))) then
   begin
     Result := LowerExpr(TASTExpr(ACall.Args.Items[0]));
-    if FOwned then
+    { an object a call returned is never given back by upstream when it is
+      taken as an address, and the same is done here }
+    if FOwned and not ((ArgType <> nil) and (ArgType.Kind = tyClass)) then
       Unsupported('cast of a call''s result to Pointer');
+    FCallOwned := False;
+    FOwned := False;
   end
   else if SameText(ACall.Name, 'Ord') and (ACall.Args.Items[0] is TStringLiteral) and
           (Length(TStringLiteral(ACall.Args.Items[0]).Value) = 1) then
