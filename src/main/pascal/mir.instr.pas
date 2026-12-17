@@ -63,7 +63,7 @@ type
     moICmp, moFCmp,
     moSExt, moZExt, moTrunc, moSIToFP, moFPToSI, moFPRound, moFPExt, moFPTrunc, moBitcast,
     moLoad, moStore, moSlotAddr, moSymAddr, moTlsAddr, moFConst,
-    moCall, moCallInd,
+    moCall, moCallInd, moCallHi,
     moRetain, moRelease, moBoundsCheck, moLine,
     moBr, moCondBr, moTry, moRet, moUnreachable);
 
@@ -207,6 +207,7 @@ begin
     moFConst: Result := 'fconst';
     moCall: Result := 'call';
     moCallInd: Result := 'calli';
+    moCallHi: Result := 'callhi';
     moRetain: Result := 'retain';
     moRelease: Result := 'release';
     moBoundsCheck: Result := 'boundscheck';

@@ -902,6 +902,14 @@ begin
         EmitCompare(AInstr);
       moCall, moCallInd:
         EmitCall(AInstr);
+      moCallHi:
+        begin
+          { the call before it left the first word at home, which moved
+            nothing else }
+          Ins('movq %rdx, %rax');
+          FInRax := -1;
+          StoreDest(AInstr);
+        end;
       moRetain, moRelease:
         EmitArc(AInstr);
       moLine:
@@ -995,6 +1003,8 @@ begin
         end;
       moRet:
         begin
+          if AInstr.Args.Count = 2 then
+            LoadTo(AInstr.Arg(1), '%rdx');
           if AInstr.Args.Count > 0 then
           begin
             LoadTo(AInstr.Arg(0), '%rax');
@@ -1019,7 +1029,7 @@ begin
           (AInstr.Op in [moFCmp, moSIToFP, moFPToSI, moFPRound, moFPTrunc, moFPExt, moFConst]) or
           (AInstr.Op in [moCopy, moSExt, moZExt, moTrunc, moBitcast, moICmp, moLine,
                          moSlotAddr, moSymAddr, moTlsAddr, moLoad, moStore, moCondBr, moCall, moCallInd,
-                         moRetain, moRelease])) then
+                         moCallHi, moRetain, moRelease])) then
     FInRax := -1;
 end;
 

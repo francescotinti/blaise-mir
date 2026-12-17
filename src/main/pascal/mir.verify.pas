@@ -334,8 +334,21 @@ begin
               MirTypeName(FFunc.RetType))
           else if T = mtVoid then
             ArgCount(AInstr, 0)
+          else if (T = mtI64) and (AInstr.Args.Count = 2) then
+          begin
+            { a result of two words, in two registers }
+            CheckUse(AInstr.Arg(0), T);
+            CheckUse(AInstr.Arg(1), T);
+          end
           else if ArgCount(AInstr, 1) then
             CheckUse(AInstr.Arg(0), T);
+        end;
+      moCallHi:
+        begin
+          NeedDest(AInstr, True);
+          if T <> mtI64 then
+            Err('callhi yields i64');
+          ArgCount(AInstr, 0);
         end;
     else
       NeedDest(AInstr, False);
@@ -366,7 +379,14 @@ begin
           Err(MirOpName(B.Instr(J).Op) + ' is not the last instruction');
     end;
     for J := 0 to B.Instrs.Count - 1 do
+    begin
       CheckInstr(B.Instr(J));
+      { the second word is in its register only until something else runs }
+      if (B.Instr(J).Op = moCallHi) and
+         ((J = 0) or (not (B.Instr(J - 1).Op in [moCall, moCallInd])) or
+          (B.Instr(J - 1).Typ <> mtI64)) then
+        Err('callhi does not follow a call that returns i64');
+    end;
   end;
   FBlockName := '';
 end;

@@ -461,9 +461,12 @@ begin
         begin
           { eight bytes of the frame, clear, that go back in the result
             register }
-          B.AddSlot('r.result', 8, 8);
+          B.AddSlot('r.result', FDecl.ResolvedReturnType.RawSize(), 8);
           V.Reg := B.SlotAddr('r.result');
           B.Store(mtI64, B.Imm(0, mtI64), B.R(V.Reg, mtPtr));
+          if FDecl.ResolvedReturnType.RawSize() = 16 then
+            B.Store(mtI64, B.Imm(0, mtI64),
+              B.R(B.Binary(moAdd, mtPtr, B.R(V.Reg, mtPtr), B.Imm(8, mtPtr)), mtPtr));
         end;
         Continue;
       end;
@@ -672,7 +675,14 @@ begin
     { what a statement that jumped away left in the blocks it filled }
     for I := 0 to FRecAll.Count - 1 do
       DropRecordTemp(FRecAll.Strings[I]);
-    if RecRet and not RecSret then
+    if RecRet and (not RecSret) and (FDecl.ResolvedReturnType.RawSize() = 16) then
+    begin
+      K := B.Load(mtI64, B.R(FindVar('Result').Reg, mtPtr));
+      EnvA := B.Load(mtI64, B.R(B.Binary(moAdd, mtPtr, B.R(FindVar('Result').Reg, mtPtr),
+        B.Imm(8, mtPtr)), mtPtr));
+      B.Ret2(B.R(K, mtI64), B.R(EnvA, mtI64));
+    end
+    else if RecRet and not RecSret then
       B.Ret(mtI64, B.R(B.Load(mtI64, B.R(FindVar('Result').Reg, mtPtr)), mtI64))
     else if Ret = mtVoid then
       B.RetVoid()

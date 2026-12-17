@@ -71,6 +71,10 @@ type
     procedure TryBegin(const ASlot, ABody, AHandler: string);
     procedure CondBr(ACond: TMirOperand; const ATarget, AElse: string);
     procedure Ret(ATyp: TMirType; AValue: TMirOperand);
+    { the two words of a result that comes back in two registers }
+    procedure Ret2(ALo, AHi: TMirOperand);
+    { the second word of the result of the call just made }
+    function CallHi: Int;
     procedure RetVoid;
     procedure Unreachable;
     procedure Line(ALine: Int);
@@ -390,6 +394,20 @@ var
 begin
   I := Emit(moRet, ATyp, False);
   I.Args.Add(AValue);
+end;
+
+procedure TMirBuilder.Ret2(ALo, AHi: TMirOperand);
+var
+  I: TMirInstr;
+begin
+  I := Emit(moRet, mtI64, False);
+  I.Args.Add(ALo);
+  I.Args.Add(AHi);
+end;
+
+function TMirBuilder.CallHi: Int;
+begin
+  Result := Emit(moCallHi, mtI64, True).Dest;
 end;
 
 procedure TMirBuilder.RetVoid;

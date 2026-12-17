@@ -1013,7 +1013,14 @@ begin
     end
     else
       Reg := B.CallList(MirRoutineSymbol(ADecl), Ret, Ops);
-    if RecRet and not RecSret then
+    if RecRet and (not RecSret) and (ADecl.ResolvedReturnType.RawSize() = 16) then
+    begin
+      VT := B.CallHi();
+      B.Store(mtI64, B.R(Reg, mtI64), B.R(Dest, mtPtr));
+      B.Store(mtI64, B.R(VT, mtI64),
+        B.R(B.Binary(moAdd, mtPtr, B.R(Dest, mtPtr), B.Imm(8, mtPtr)), mtPtr));
+    end
+    else if RecRet and not RecSret then
       B.Store(mtI64, B.R(Reg, mtI64), B.R(Dest, mtPtr));
     FlushRecordTemps(RMark);
     DropTemps(Mark);

@@ -950,6 +950,10 @@ begin
     Exit(True);
   if (C = rcInt1) and (AType.RawSize() = 8) then
     Exit(False);
+  { two words in two registers.  Upstream moves sixteen bytes whatever the
+    record's size, so only one that fills them }
+  if (C = rcInt2) and (AType.RawSize() = 16) then
+    Exit(False);
   Unsupported('result of record type ' + AType.Name + ', returned in registers');
 end;
 

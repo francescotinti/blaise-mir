@@ -1275,7 +1275,13 @@ begin
     { only a value that is already 32 bits wide: narrowing one is the
       cast's work }
     if (AExpr.ResolvedType = nil) or (AExpr.ResolvedType.Kind <> tySingle) then
-      Unsupported('value of a 32-bit float from another type');
+    begin
+      { a wider float, or an integer: worked out at 64 bits and narrowed
+        where it is stored, as upstream has it }
+      Result := B.R(B.Convert(moFPTrunc, mtF32, LowerFloat(AExpr, 'value of a float')), mtF32);
+      FOwned := False;
+      Exit;
+    end;
     Result := LowerExpr(AExpr);
     if FOwned or (Result.Typ <> mtF32) then
       Unsupported('value of a 32-bit float from another type');
