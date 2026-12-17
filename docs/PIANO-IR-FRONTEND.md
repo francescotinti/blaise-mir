@@ -1410,3 +1410,13 @@ Programma di prova: `elemhooks`. Catena completa verde (118 programmi).
 **Stato della parte 3.** Tutto il codice con `.type` che upstream inventa è ora costruito qui: pulizia dei campi, `main`, teardown, `_init`/`_fini`, `_tvf_*`, `<slot>_release`; i ganci degli elementi sono nostri sotto nome nostro. Nei 120 programmi di prova `main` resta di upstream in uno solo (`genrecs`: un `for … in` non coperto). Restano di upstream, come codice: le routine scritte in assembly (copiate per decisione); i trampolini `itab_*_ivt<n>` (tre istruzioni ciascuno, nominati solo dalle tabelle `itab_*`, che sono dati: vanno con la parte 4); i ganci `.Lunw_agg*` e i `__DynElems_*`, che nessuna routine nostra nomina più e spariscono quando il testo di upstream non viene più copiato (parte 5).
 
 Programmi di prova: `genstatics`, `writefloats`. Catena completa verde (120 programmi).
+
+## 77. Parte 4, primo passo: il pool dei letterali stringa (17 dicembre 2026)
+
+Un letterale stringa è un blocco immortale in `.rodata`: intestazione di 24 byte (capacità, conteggio dei riferimenti −1, lunghezza), i byte, uno zero; il valore punta dopo l'intestazione. Finora il lowering cercava nel testo di upstream l'etichetta `__s<n>` del letterale con quel valore, e rifiutava la routine se upstream non l'aveva messo nel pool.
+
+Ora il modulo ha un pool suo (`TAsmModule.OwnString`): un'etichetta `__ms<n>` per valore, la prima volta che viene chiesto, scritto dopo tutto il testo di upstream nello stesso formato. Nessuna routine nostra nomina più `__s<n>`; il rifiuto «letterale che upstream non ha messo nel pool» non può più capitare.
+
+**Come procede la parte 4.** Le stringhe potevano convivere con quelle di upstream perché hanno etichette nostre. Il resto dei dati no: variabili globali, `typeinfo_*`, `vtable_*`, `itab_*` hanno nomi che il runtime e le routine in assembly conoscono, e due definizioni non si collegano. Quindi: gli emettitori dei dati si scrivono uno alla volta e si verificano **confrontando il loro testo con quello di upstream**, etichetta per etichetta; lo scambio vero avviene tutto insieme nella parte 5, quando il modulo viene scritto da capo senza chiamare il generatore di upstream. Primo traguardo dello scambio: i programmi senza unit (`TObject` e le classi del programma soltanto).
+
+Programma di prova: `ownstrings`. Catena completa verde (121 programmi).

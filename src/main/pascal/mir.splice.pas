@@ -61,6 +61,8 @@ type
     FStrings: TDictionary<string, string>;           { pool label by escaped text }
     FReplaced: Int;
     FAdded: TStringList;                             { the lines of the routines added }
+    FOwnStrings: TStringList;                        { the pool's values, in the order asked for }
+    FOwnIndex: TDictionary<string, Int>;             { a value's place in it }
     procedure Scan;
     procedure WriteUnwind(AOut: TStringList);
   public
@@ -99,6 +101,12 @@ type
     function ElemHookWithShape(const AName, AShape: string): string;
     { The pool label of the string literal AValue; '' when upstream emitted none. }
     function StringLabel(const AValue: string): string;
+    { The label of a literal of the program's own pool for AValue, which
+      gets one the first time it is asked for.  The pool goes after all of
+      upstream's text, in upstream's layout: a header a string's routines
+      read (capacity, a reference count that says immortal, length), the
+      bytes, a zero. }
+    function OwnString(const AValue: string): string;
     procedure ReplaceRoutine(const AName: string; ABody: TStringList; AUnwind: TUnwRoutine);
     { A routine upstream's text does not have, put after all of it.  Its
       body owns nothing an unwinding would have to clean. }
@@ -405,6 +413,24 @@ begin
   end;
 end;
 
+function TAsmModule.OwnString(const AValue: string): string;
+var
+  I: Int;
+begin
+  if FOwnStrings = nil then
+  begin
+    FOwnStrings := TStringList.Create();
+    FOwnIndex := TDictionary<string, Int>.Create();
+  end;
+  if not FOwnIndex.TryGetValue(AValue, I) then
+  begin
+    I := FOwnStrings.Count;
+    FOwnStrings.Add(AValue);
+    FOwnIndex.Add(AValue, I);
+  end;
+  Result := '__ms' + IntToStr(I);
+end;
+
 function TAsmModule.StringLabel(const AValue: string): string;
 begin
   Result := '';
@@ -654,7 +680,7 @@ var
   end;
 
 begin
-  if (FReplaced = 0) and (FAdded = nil) then
+  if (FReplaced = 0) and (FAdded = nil) and (FOwnStrings = nil) then
     Exit(FLines.Text);
   Fresh := TStringList.Create();
   try
@@ -682,6 +708,22 @@ begin
     CopyUpTo(FLines.Count - 1);
     if FAdded <> nil then
       Fresh.AddStrings(FAdded);
+    if FOwnStrings <> nil then
+    begin
+      Fresh.Add('.section .rodata');
+      for K := 0 to FOwnStrings.Count - 1 do
+      begin
+        Fresh.Add('.balign 8');
+        Fresh.Add('__ms' + IntToStr(K) + ':');
+        Fresh.Add(#9'.quad ' + IntToStr(Length(FOwnStrings.Strings[K])));
+        Fresh.Add(#9'.long 0');
+        Fresh.Add(#9'.long -1');
+        Fresh.Add(#9'.quad ' + IntToStr(Length(FOwnStrings.Strings[K])));
+        if Length(FOwnStrings.Strings[K]) > 0 then
+          Fresh.Add(#9'.ascii "' + AsmEscapeString(FOwnStrings.Strings[K]) + '"');
+        Fresh.Add(#9'.byte 0');
+      end;
+    end;
     Result := Fresh.Text;
   finally
     Fresh.Free();

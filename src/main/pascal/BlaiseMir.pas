@@ -177,9 +177,14 @@ var
   MirUnitNames: TStringList;        { the units of the program, for the labels
                                       of their variables }
 
+{ A literal of the program's own pool; upstream's when the routines no
+  declaration stands for are left to it. }
 function TAsmEnv.StringLabel(const AValue: string): string;
 begin
-  Result := Module.StringLabel(AValue);
+  if MirOwnHooks then
+    Result := Module.OwnString(AValue)
+  else
+    Result := Module.StringLabel(AValue);
 end;
 
 { Upstream gives a module-level variable its bare name, its name behind its
