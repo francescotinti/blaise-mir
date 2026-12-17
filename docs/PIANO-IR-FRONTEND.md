@@ -1360,3 +1360,16 @@ Le ultime tredici:
 **Misura.** Suite della libreria standard: 5362 routine dall'IR, 0 lasciate. Suite del compilatore: 11710, 0 lasciate. Compilatore: 4375, 0 lasciate. Restano di upstream, in ogni programma: le routine scritte in assembly (82 nella suite della libreria, copiate come sono per decisione), e quelle che il backend inventa — `_FieldCleanup_*`, `__DynElems_*`, `itab_*`, `main`, inizializzazione e chiusura delle unit, `blaise_program_teardown`, `_tvf_*` — che sono la parte 3.
 
 Programmi di prova: `closurerec`, `blockvars`, `nesteddeep`. Catena completa verde (113 programmi).
+
+## 73. Parte 3, primo passo: le routine di pulizia dei campi (17 dicembre 2026)
+
+Prima routine che nessuna dichiarazione rappresenta: `_FieldCleanup_<T>`, che il runtime chiama quando l'ultimo riferimento a un'istanza se ne va. Nuova unità `mir.synth.pas`: costruisce la funzione direttamente nell'IR dalla forma del tipo, seguendo il percorso di upstream (`EmitFieldCleanupFn`, `EmitRecordFieldReleases`):
+
+- prima il distruttore, quello della classe o del più vicino antenato che ne dichiara uno, con chiamata diretta;
+- poi i campi nell'ordine del tipo (ereditati compresi): stringa, array dinamico, oggetto, interfaccia (la parola dell'oggetto), closure (l'ambiente, seconda parola), record annidato campo per campo, array fisso elemento per elemento; ogni parola è resa e poi messa a zero; campo `weak` → `_WeakClear`; campo non trattenuto saltato.
+
+Il driver le installa (`MirInstall`) per le classi dichiarate, le istanze generiche, gli ambienti delle closure (di routine e di blocco) e per `TObject` e `TCustomAttribute`. Opzione `--mir-no-made` per lasciarle a upstream quando si cerca un guasto. Il rapporto distingue «made here» da «made by the backend and left» ed elenca queste ultime (`upstr`).
+
+**Misura.** Suite della libreria: 541 costruite qui, resta `main`. Suite del compilatore: 637, resta `main`. Ancora di upstream: `main`, inizializzazione e chiusura delle unit, `blaise_program_teardown`, `_tvf_*` (e `__DynElems_*`, `itab_*` dove compaiono).
+
+Programma di prova: `cleanups`. Catena completa verde (114 programmi).
