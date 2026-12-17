@@ -46,7 +46,11 @@ type
     procedure PadTo(ALen: Int);
     procedure Str(const AStr: string);
     procedure Buf(ASrc: TObjBytes);
+    { over what is there, from AOffset on }
+    procedure PutAt(AOffset: Int; ASrc: TObjBytes);
+    procedure Patch16(AOffset: Int; AVal: Int64);
     procedure Patch32(AOffset: Int; AVal: Int64);
+    procedure Patch64(AOffset: Int; AVal: Int64);
     procedure InsertAt(AOffset: Int; AVal: Int64);
     function AsString(): string;
   end;
@@ -251,6 +255,29 @@ begin
   Need(ASrc.Count);
   _mo_memcpy(@Bytes[Count], @ASrc.Bytes[0], ASrc.Count);
   Count := Count + ASrc.Count;
+end;
+
+procedure TObjBytes.PutAt(AOffset: Int; ASrc: TObjBytes);
+begin
+  if ASrc.Count = 0 then
+    Exit;
+  if (AOffset < 0) or (AOffset + ASrc.Count > Count) then
+    raise EMirObject.Create('bytes placed outside the image');
+  _mo_memcpy(@Bytes[AOffset], @ASrc.Bytes[0], ASrc.Count);
+end;
+
+procedure TObjBytes.Patch16(AOffset: Int; AVal: Int64);
+begin
+  if (AOffset < 0) or (AOffset + 2 > Count) then
+    raise EMirObject.Create('patch outside the section');
+  Bytes[AOffset] := Int(AVal and $FF);
+  Bytes[AOffset + 1] := Int((AVal shr 8) and $FF);
+end;
+
+procedure TObjBytes.Patch64(AOffset: Int; AVal: Int64);
+begin
+  Patch32(AOffset, AVal and $FFFFFFFF);
+  Patch32(AOffset + 4, (AVal shr 32) and $FFFFFFFF);
 end;
 
 procedure TObjBytes.Patch32(AOffset: Int; AVal: Int64);

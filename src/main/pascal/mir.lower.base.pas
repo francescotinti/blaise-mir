@@ -254,6 +254,7 @@ type
     function LowerExpr(AExpr: TASTExpr): TMirOperand; virtual; abstract;
     function IsFieldPlace(AExpr: TASTExpr): Boolean; virtual; abstract;
     function IsGlobalPlace(AExpr: TASTExpr): Boolean; virtual; abstract;
+    function IsThreadPlace(AExpr: TASTExpr): Boolean; virtual; abstract;
     function FieldPlace(AExpr: TASTExpr; const AWhat: string; out AField: TFieldInfo; AIndexed: Boolean = False): TMirOperand; virtual; abstract;
     function StringOperand(AExpr: TASTExpr): TMirOperand; virtual; abstract;
     function LowerInt(AExpr: TASTExpr; const AWhat: string): TMirOperand; virtual; abstract;

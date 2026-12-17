@@ -24,12 +24,246 @@ uses
   uUnitLoader, uUnitInterface, uUnitInterfaceIO, uSemanticExport,
   uConfig, uToolchain, uDebugOPDF, uDebugFacts, uUnwindFacts,
   mir.splice, mir.unwind, mir.data, mir.instr, mir.print, mir.verify, mir.lower.base, mir.lower, mir.synth, mir.homes, mir.live, mir.arc, mir.emit.x86_64,
-  mir.obj, mir.encode.x86_64, blaise.assembler.x86_64;
+  mir.obj, mir.encode.x86_64, mir.link.elf,
+  blaise.assembler.x86_64, blaise.elfreader, blaise.linker.elf;
 
 procedure Fail(const AMsg: string);
 begin
   WriteLn(StdErr, 'blaise-mir: ', AMsg);
   Halt(1);
+end;
+
+{ The runtime's objects, each unit compiled here (--mir-unit) and kept:
+  beside the compiler, under the target, the compiler's identity and the
+  sources' content, as upstream keeps its own.  An object older than the
+  compiler or than the sources is made again.  Each is built in a directory
+  of this process and moved into place whole, so that compilers running
+  side by side never read a half-written one.  '' when all are there, else
+  what went wrong. }
+function OwnRuntime(AOpts: TBackendOpts; AObjects: TStringList): string;
+var
+  Units, Args: TStringList;
+  SrcDir, Root, Dir, Build, Src, Obj, Tmp, Msg: string;
+  Newest, Mine: Int64;
+  I, Code: Int;
+begin
+  Result := '';
+  if AOpts.RTLSrcDir <> '' then
+    SrcDir := ExpandFileName(AOpts.RTLSrcDir)
+  else
+  begin
+    SrcDir := GetEnvironmentVariable('BLAISE_RTL_SRC');
+    if SrcDir = '' then
+      SrcDir := ExpandFileName(RTLSourceDir());
+  end;
+  if not DirectoryExists(SrcDir) then
+    Exit('the runtime''s sources are not at ' + SrcDir + '; pass --rtl-src');
+  Root := AOpts.RTLCacheDir;
+  if Root = '' then
+    Root := GetEnvironmentVariable('BLAISE_RTL_CACHE');
+  if Root = '' then
+    Root := ExtractFilePath(ExecutablePath()) + 'rtl';
+  { apart from upstream's objects, which the other modes link }
+  Root := IncludeTrailingPathDelimiter(ExpandFileName(Root)) + 'mir';
+  Units := BuildRTLUnitList(True, AOpts.Target.OS, AOpts.Target.CPU);
+  try
+    Dir := IncludeTrailingPathDelimiter(RTLObjectCacheDir(AOpts.Target,
+      RTLSourceKey(SrcDir, Units), Root));
+    ForceDirectories(Dir);
+    if not DirectoryExists(Dir) then
+      Exit('cannot create the directory for the runtime''s objects, ' + Dir);
+    Build := Dir + 'build-' + IntToStr(GetProcessID());
+    Newest := NewestRTLSourceAge(SrcDir, Units);
+    Mine := FileAge(ExecutablePath());
+    if Mine > Newest then
+      Newest := Mine;
+    for I := 0 to Units.Count - 1 do
+    begin
+      Src := IncludeTrailingPathDelimiter(SrcDir) + Units.Strings[I] + '.pas';
+      Obj := Dir + Units.Strings[I] + '.o';
+      if not FileExists(Src) then
+        Exit('a unit of the runtime has no source: ' + Src);
+      if (not FileExists(Obj)) or (FileAge(Obj) < Newest) then
+      begin
+        ForceDirectories(Build);
+        Tmp := IncludeTrailingPathDelimiter(Build) + Units.Strings[I] + '.o';
+        Args := TStringList.Create();
+        try
+          Args.Add('--mir-unit');
+          Args.Add('--source');
+          Args.Add(Src);
+          Args.Add('--unit-path');
+          Args.Add(SrcDir);
+          Args.Add('--output');
+          Args.Add(Tmp);
+          Code := RunProcess(ExecutablePath(), Args, Msg);
+        finally
+          Args.Free();
+        end;
+        if Code <> 0 then
+          Exit('the runtime''s unit ' + Units.Strings[I] + ' could not be compiled: ' + Msg);
+        if not RenameFile(Tmp, Obj) then
+          Exit('the runtime''s object ' + Obj + ' could not be put in place');
+      end;
+      AObjects.Add(Obj);
+    end;
+    if DirectoryExists(Build) then
+      RemoveDir(Build);
+  finally
+    Units.Free();
+  end;
+end;
+
+{ The program linked here, from the module's own object and the runtime's
+  own objects: an executable that stands on its own.  False when it cannot be one -- it
+  binds a C library, or needs a symbol the runtime does not define, or asks
+  for the leak report -- and the caller links it the old way.
+  With ACheck the same objects go through upstream's linker too, and the
+  two images must be the same bytes. }
+function LinkHere(const AText, AOutput: string; AOpts: TBackendOpts;
+  ACheck: Boolean): Boolean;
+var
+  Obj: TMirObject;
+  Module, Mine, Theirs, Err: string;
+  Paths, Missing: TStringList;
+  L: TMirLinker;
+  U: TLinker;
+  I, N: Int;
+begin
+  Result := False;
+  if (AOpts.Target.OS <> osLinux) or (AOpts.Target.CPU <> cpuX86_64) or
+     AOpts.DebugMode or (AOpts.LinkMode = lmDynamic) or
+     ((AOpts.UserLinkLibs <> nil) and (AOpts.UserLinkLibs.Count > 0)) then
+    Exit;
+  Obj := nil;
+  try
+    Obj := MirAssemble(AText);
+    Module := Obj.ElfBytes();
+  except
+    on E: Exception do
+      Fail('assembler: ' + E.Message);
+  end;
+  Obj.Free();
+  Paths := TStringList.Create();
+  Missing := TStringList.Create();
+  L := TMirLinker.Create();
+  try
+    Err := OwnRuntime(AOpts, Paths);
+    if Err <> '' then
+      Fail(Err);
+    try
+      L.Add(TInObject.Create(AOutput + '.o', Module));
+      for I := 0 to Paths.Count - 1 do
+        L.AddFile(Paths.Strings[I]);
+      if L.Unresolved(Missing) > 0 then
+        Exit;
+      Mine := L.Link('_start');
+    except
+      on E: Exception do
+        Fail('linker: ' + E.Message);
+    end;
+    if ACheck then
+    begin
+      U := TLinker.Create();
+      try
+        U.AddOwnedObject(ParseElfObject(Module, AOutput + '.o'));
+        for I := 0 to Paths.Count - 1 do
+          U.AddOwnedObject(ReadElfObjectFile(Paths.Strings[I]));
+        Theirs := U.LinkToBytes('_start');
+      finally
+        U.Free();
+      end;
+      if Mine = Theirs then
+        WriteLn(StdErr, 'link: the program is the one upstream''s linker writes, ',
+          Length(Mine), ' bytes')
+      else
+      begin
+        N := Length(Mine);
+        if Length(Theirs) < N then
+          N := Length(Theirs);
+        I := 0;
+        while (I < N) and (Mine[I] = Theirs[I]) do
+          I := I + 1;
+        MirWriteProgram(AOutput + '.mine', Mine);
+        MirWriteProgram(AOutput + '.up', Theirs);
+        Fail('linker: the program differs from upstream''s at byte ' + IntToStr(I) +
+          ' (' + IntToStr(Length(Mine)) + ' bytes against ' + IntToStr(Length(Theirs)) +
+          '); both are left as ' + AOutput + '.mine and ' + AOutput + '.up');
+      end;
+    end;
+    MirWriteProgram(AOutput, Mine);
+    Result := True;
+  finally
+    L.Free();
+    Missing.Free();
+    Paths.Free();
+  end;
+end;
+
+procedure WriteObject(const AText, APath: string);
+var
+  Obj: TMirObject;
+begin
+  Obj := MirAssemble(AText);
+  try
+    MirWriteProgram(APath, Obj.ElfBytes());
+  finally
+    Obj.Free();
+  end;
+end;
+
+{ Objects on their own: linked here and by upstream's linker, the two
+  programs compared, the one written. }
+procedure LinkFiles();
+var
+  L: TMirLinker;
+  U: TLinker;
+  Missing: TStringList;
+  Mine, Theirs, Err: string;
+  I: Int;
+begin
+  L := TMirLinker.Create();
+  U := TLinker.Create();
+  Missing := TStringList.Create();
+  Mine := '';
+  Theirs := '';
+  Err := '';
+  try
+    try
+      for I := 3 to ParamCount() do
+        L.AddFile(ParamStr(I));
+      if L.Unresolved(Missing) > 0 then
+        Fail('linker: no object defines ' + Missing.Strings[0]);
+      Mine := L.Link('_start');
+    except
+      on E: Exception do
+        Fail('linker: ' + E.Message);
+    end;
+    try
+      for I := 3 to ParamCount() do
+        U.AddOwnedObject(ReadElfObjectFile(ParamStr(I)));
+      Theirs := U.LinkToBytes('_start');
+    except
+      on E: Exception do
+        Err := E.Message;
+    end;
+    if Err <> '' then
+      Fail('linker: upstream''s refuses what is linked here: ' + Err);
+    if Mine <> Theirs then
+    begin
+      MirWriteProgram(ParamStr(2) + '.mine', Mine);
+      MirWriteProgram(ParamStr(2) + '.up', Theirs);
+      Fail('linker: the program differs from upstream''s; both are left as ' +
+        ParamStr(2) + '.mine and ' + ParamStr(2) + '.up');
+    end;
+    MirWriteProgram(ParamStr(2), Mine);
+    WriteLn(StdErr, 'link: the program is the one upstream''s linker writes, ',
+      Length(Mine), ' bytes');
+  finally
+    Missing.Free();
+    U.Free();
+    L.Free();
+  end;
 end;
 
 { The module assembled here and by upstream's assembler: the two objects
@@ -183,6 +417,7 @@ var
   MirProgramName: string;
   MirHeadSame, MirExtra, MirHeadDiff: Int;
   MirOwn: Boolean;                { --mir-own: the module is written without upstream's backend }
+  MirRootUnit: string;            { --mir-unit: the one unit whose object is written; the others are met at the link }
   MirDeclaring: Boolean;          { its first walk: routines are declared, nothing is lowered }
   MirAsmSame, MirAsmDiff: Int;    { routines written in assembly: as upstream copies them, or not }
   MirDebugMode: Boolean;          { the option that turns leak tracking on }
@@ -197,6 +432,8 @@ var
   MirPool: TUpstreamStrings;   { routines expected that upstream's text lacks; bound differently }
   MirDataShow: Boolean;   { --mir-data: the report names the data labels and shows the differences }
   MirCheckAsm: Boolean;   { --mir-check-asm: the module's own object is compared with upstream's assembler's }
+  MirCheckLink: Boolean;  { --mir-check-link: the program linked here is compared with upstream's linker's }
+  MirRootLo: Int;         { under --mir-unit, the first block of data that is the unit's own }
   MirMakes: Boolean;                { build the routines no declaration stands for }
   MirOnly: string;
   MirFrom, MirUpTo, MirSeen: Int;   { --mir-range: the routines, counted in
@@ -246,12 +483,16 @@ type
   public
     Module: TAsmModule;
     Own: Boolean;       { the module has a pool of its own, and no other }
+    Sink: Boolean;      { the data being laid out is not written }
     function LabelOf(const AValue: string): string; override;
   end;
 
 function TUpstreamStrings.LabelOf(const AValue: string): string;
 begin
-  if Own then
+  if Sink then
+    { data that is laid out and not written: its strings are not pooled }
+    Result := '__mir_unwritten'
+  else if Own then
     Result := Module.OwnString(AValue)
   else
     Result := Module.StringLabel(AValue);
@@ -729,6 +970,14 @@ begin
   Result := AModule.Find(APlan.Name).Replaced;
 end;
 
+{ Whether the unit's code and data are written into this module.  Under
+  --mir-unit only the unit asked for is; the units it uses are objects of
+  their own. }
+function UnitIsOurs(const AUnit: string): Boolean;
+begin
+  Result := (MirRootUnit = '') or SameText(MirRootUnit, AUnit);
+end;
+
 function UnitBind(const AUnit: string): string;
 begin
   if IsUnmangledUnit(AUnit) then
@@ -993,11 +1242,13 @@ begin
       for I := 0 to AUnits.Count - 1 do
       begin
         U := TUnit(AUnits.Items[I]);
+        if not UnitIsOurs(U.Name) then
+          Continue;
         MirCurUnit := U.Name;
         if MirDeclaring then
         begin
           if UnitNeedsInit(U) then
-            MirHave(AModule, UnitSymbol(U.Name) + '_init', UnitBind(U.Name), False);
+            MirHave(AModule, UnitSymbol(U.Name) + '_init', '.globl', False);
           if UnitNeedsFini(U) then
             MirHave(AModule, UnitSymbol(U.Name) + '_fini', UnitBind(U.Name), False);
           Continue;
@@ -1008,7 +1259,8 @@ begin
           Plan := TSectionPlan.Create(UnitSymbol(U.Name) + '_init', False);
           try
             PlanStaticRegistrations(Plan, U.GenericInstances, U.GenericRecordInstances);
-            MirSectionBody(Plan, U.InitStmts, AModule, ATarget.CPU, UnitBind(U.Name));
+            { a unit's start is always strong, whatever its routines are }
+            MirSectionBody(Plan, U.InitStmts, AModule, ATarget.CPU, '.globl');
           finally
             Plan.Free();
           end;
@@ -1029,6 +1281,9 @@ begin
         end;
       end;
 
+    { a unit on its own has no main: the program that is linked with it has }
+    if MirRootUnit <> '' then
+      Exit;
     { main: the runtime is set up, every unit initialised in order, the
       teardown handed over; then the program's statements }
     MirCurUnit := AProg.Name;
@@ -1457,30 +1712,42 @@ begin
     for I := 0 to AUnits.Count - 1 do
     begin
       U := TUnit(AUnits.Items[I]);
+      if not UnitIsOurs(U.Name) then
+        Continue;
       MirCurUnit := U.Name;
       MirBlock(U.IntfBlock, AModule, ATarget.CPU, nil, IsUnmangledUnit(U.Name));
       MirBlock(U.ImplBlock, AModule, ATarget.CPU, U.IntfBlock, IsUnmangledUnit(U.Name));
       MirInstances(U.GenericInstances, U.GenericRecordInstances, U.GenericMethodInstances,
         AModule, ATarget.CPU);
     end;
-  MirCurUnit := AProg.Name;
-  MirBlock(AProg.Block, AModule, ATarget.CPU, nil, False);
-  MirInstances(AProg.GenericInstances, AProg.GenericRecordInstances,
-    AProg.GenericMethodInstances, AModule, ATarget.CPU);
+  if MirRootUnit = '' then
+  begin
+    MirCurUnit := AProg.Name;
+    MirBlock(AProg.Block, AModule, ATarget.CPU, nil, False);
+    MirInstances(AProg.GenericInstances, AProg.GenericRecordInstances,
+      AProg.GenericMethodInstances, AModule, ATarget.CPU);
+  end;
   MirSections(AProg, AUnits, AModule, ATarget);
   if AUnits <> nil then
     for I := 0 to AUnits.Count - 1 do
     begin
       U := TUnit(AUnits.Items[I]);
+      if not UnitIsOurs(U.Name) then
+        Continue;
       MirThreadFinis(U.IntfBlock, U.Name, AModule, ATarget.CPU);
       MirThreadFinis(U.ImplBlock, U.Name, AModule, ATarget.CPU);
     end;
-  MirThreadFinis(AProg.Block, '', AModule, ATarget.CPU);
+  if MirRootUnit = '' then
+    MirThreadFinis(AProg.Block, '', AModule, ATarget.CPU);
   if AUnits <> nil then
     for I := 0 to AUnits.Count - 1 do
-      MirStaticReleases(TUnit(AUnits.Items[I]).GenericInstances,
-        TUnit(AUnits.Items[I]).GenericRecordInstances, AModule, ATarget.CPU);
+      if UnitIsOurs(TUnit(AUnits.Items[I]).Name) then
+        MirStaticReleases(TUnit(AUnits.Items[I]).GenericInstances,
+          TUnit(AUnits.Items[I]).GenericRecordInstances, AModule, ATarget.CPU);
+  if MirRootUnit <> '' then
+    Exit;
   MirStaticReleases(AProg.GenericInstances, AProg.GenericRecordInstances, AModule, ATarget.CPU);
+  { the two classes every program has are the program's to write }
   MirCleanup('TObject', nil, AModule, ATarget.CPU, False);
   MirCleanup('TCustomAttribute', nil, AModule, ATarget.CPU, False);
 end;
@@ -1508,16 +1775,27 @@ var
   Facts: TDbgFacts;
   OE: TOPDFEmitter;
 begin
-  if (ParamCount() = 2) and (ParamStr(1) = '--mir-assemble') then
+  if ((ParamCount() = 2) or (ParamCount() = 3)) and (ParamStr(1) = '--mir-assemble') then
   begin
-    { a text on its own: assembled here and by upstream, the two compared }
+    { a text on its own: assembled here and by upstream, the two compared;
+      with a second name the object is written there }
     if not FileExists(ParamStr(2)) then
       Fail('file not found: ' + ParamStr(2));
     CheckAssembler(ReadFile(ParamStr(2)), ParamStr(2));
+    if ParamCount() = 3 then
+      WriteObject(ReadFile(ParamStr(2)), ParamStr(3));
+    Halt(0);
+  end;
+  if (ParamCount() >= 3) and (ParamStr(1) = '--mir-link') then
+  begin
+    { --mir-link <program> <object>...: objects on their own }
+    LinkFiles();
     Halt(0);
   end;
   if (ParamCount() > 0) and (ParamStr(1) = '--backend') then
     DelegateToUpstream();
+  MirCheckLink := False;
+  MirRootUnit := '';
   MirEnabled := False;
   MirMakes := True;
   EmitMir := False;
@@ -1597,8 +1875,17 @@ begin
       MirEnabled := True;
       MirOwn := True;
     end
+    else if Arg = '--mir-unit' then
+    begin
+      { the source is a unit: its object is written, nothing is linked }
+      MirEnabled := True;
+      MirOwn := True;
+      MirRootUnit := '?';
+    end
     else if Arg = '--mir-check-asm' then
       MirCheckAsm := True
+    else if Arg = '--mir-check-link' then
+      MirCheckLink := True
     else if Arg = '--mir-data' then
     begin
       MirEnabled := True;
@@ -1692,7 +1979,17 @@ begin
   end;
 
   Source := TStringList.Create();
-  Source.LoadFromFile(SourceFile);
+  if MirRootUnit <> '' then
+  begin
+    { the unit is reached as the one unit of a program that does nothing:
+      the analysis is the one a program's units get, and only what is the
+      unit's own is written }
+    MirRootUnit := ChangeFileExt(ExtractFileName(SourceFile), '');
+    Source.Text := 'program mir_unit_root;' + LineEnding + 'uses ' + MirRootUnit + ';' +
+      LineEnding + 'begin' + LineEnding + 'end.' + LineEnding;
+  end
+  else
+    Source.LoadFromFile(SourceFile);
   Units := nil;
   Loader := nil;
   UnitIfaces := TObjectList.Create(True);
@@ -1780,11 +2077,30 @@ begin
       MirPool.Module := Module;
       MirPool.Own := MirOwn;
       MirData.Strings := MirPool;
+      MirRootLo := 0;
       try
-        if Units <> nil then
+        if MirRootUnit <> '' then
+        begin
+          { the other units' data is laid out only so that its labels are
+            known: it is theirs to write, and so are TObject's tables, which
+            the program writes }
+          MirData.SkipSystem();
           for I := 0 to Units.Count - 1 do
+          begin
+            MirPool.Sink := not UnitIsOurs(TUnit(Units.Items[I]).Name);
+            if not MirPool.Sink then
+              MirRootLo := MirData.Count();
             MirData.AddUnit(TUnit(Units.Items[I]));
-        MirData.AddProgram(Prog);
+          end;
+          MirPool.Sink := False;
+        end
+        else
+        begin
+          if Units <> nil then
+            for I := 0 to Units.Count - 1 do
+              MirData.AddUnit(TUnit(Units.Items[I]));
+          MirData.AddProgram(Prog);
+        end;
       except
         on E: Exception do
         begin
@@ -1843,15 +2159,17 @@ begin
         Module, Opts.Target.CPU, True);
     if MirOwn then
     begin
-      for I := 0 to MirData.Count() - 1 do
+      for I := MirRootLo to MirData.Count() - 1 do
         Module.AddData(MirData.Block(I).Section, MirData.Block(I).Lines);
       if Units <> nil then
         for I := 0 to Units.Count - 1 do
-        begin
-          MirImports(TUnit(Units.Items[I]).IntfBlock, Module);
-          MirImports(TUnit(Units.Items[I]).ImplBlock, Module);
-        end;
-      MirImports(Prog.Block, Module);
+          if UnitIsOurs(TUnit(Units.Items[I]).Name) then
+          begin
+            MirImports(TUnit(Units.Items[I]).IntfBlock, Module);
+            MirImports(TUnit(Units.Items[I]).ImplBlock, Module);
+          end;
+      if MirRootUnit = '' then
+        MirImports(Prog.Block, Module);
       if Module.Unfinished() <> '' then
         Fail('--mir-own: routines left without a body:' + Module.Unfinished());
     end;
@@ -1967,6 +2285,21 @@ begin
     Write(AsmText);
   if MirCheckAsm then
     CheckAssembler(AsmText, OutputFile);
+  if MirRootUnit <> '' then
+  begin
+    if OutputFile <> '' then
+      try
+        WriteObject(AsmText, OutputFile);
+      except
+        on E: Exception do
+          Fail('assembler: ' + E.Message);
+      end;
+    Halt(0);
+  end;
+  if (OutputFile <> '') and MirOwn and LinkHere(AsmText, OutputFile, Opts, MirCheckLink) then
+    Halt(0);
+  if MirCheckLink then
+    WriteLn(StdErr, 'link: left to upstream''s linker (the program does not stand on its own)');
   if OutputFile <> '' then
   begin
     AsmFile := ChangeFileExt(OutputFile, Driver.IRFileExt());

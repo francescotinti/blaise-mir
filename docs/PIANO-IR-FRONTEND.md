@@ -1563,3 +1563,93 @@ Al primo confronto i tre programmi provati erano già identici; le sole aggiunte
 ### Cosa resta di upstream nel percorso `--mir-own`
 
 L'oggetto del modulo è ancora scritto, nel percorso normale, dall'assemblatore di upstream (ora dimostrato equivalente); il collegamento e gli oggetti del runtime sono di upstream. Sono la parte 7.
+
+## 84. Parte 7a: il linker proprio (17 dicembre 2026)
+
+Unit nuova: `mir.link.elf` (circa 900 righe). Da oggetti rilocabili (quello del modulo e quelli del runtime) a un eseguibile ELF che sta in piedi da solo: indirizzo fisso (`0x400000`), nessun caricatore dinamico, nessuna libreria C. È il caso che upstream chiama "statico" ed è il suo predefinito per un programma che non lega librerie C.
+
+Che cosa fa, nell'ordine:
+
+1. legge ogni oggetto (intestazioni delle sezioni, simboli, rilocazioni);
+2. unisce le sezioni dello stesso nome nell'ordine degli oggetti, rispettando l'allineamento di ogni contributo;
+3. dispone le sezioni: codice e dati di sola lettura in un primo tratto insieme alle intestazioni, poi su una pagina nuova i dati scritti, l'immagine dei dati di thread (`.tdata`, `.tbss`) e i dati a zero;
+4. costruisce la tabella dei simboli globali (la prima definizione forte, o la prima debole se non ce n'è una forte) e aggiunge quelli che dà il linker (`_end`, `__bss_start`, e `__start_X`/`__stop_X` per ogni sezione dal nome valido come identificatore: le tabelle di unwind si trovano così);
+5. applica le rilocazioni (relative al contatore, assolute a 32 e 64 bit, spostamento dal puntatore di thread);
+6. scrive il file: intestazioni, sezioni, tabella dei simboli per gli strumenti, intestazioni delle sezioni.
+
+Il layout è quello del linker di upstream (`blaise.linker.elf`, modalità statica), letto prima di scrivere: così il confronto è di nuovo **byte per byte**, sugli stessi oggetti in ingresso.
+
+Opzioni nuove del driver: `--mir-check-link` (collega anche con il linker di upstream e fallisce se i due eseguibili differiscono, lasciandoli su disco), `--mir-link <programma> <oggetto>...` (lo stesso per oggetti qualsiasi), e `--mir-assemble <file.s> <file.o>` che ora può anche scrivere l'oggetto.
+
+Con `--mir-own` il programma è ora collegato qui. Restano al linker di upstream, con un messaggio esplicito, i programmi che non possono stare in piedi da soli: quelli che legano una libreria C (`{$linklib}`), quelli che chiedono un simbolo che il runtime non definisce, e la modalità `--debug` (che upstream collega dinamicamente). Il collegamento dinamico è la parte 7d.
+
+Al primo confronto l'eseguibile di `shapes` (422.248 byte) era già identico a quello di upstream.
+
+## 85. Parte 7b: il runtime compilato da blaise-mir (17 dicembre 2026)
+
+Ogni programma si collega con una ventina di unit del runtime (`runtime.*`, `rtl.platform.*`: memoria, stringhe, eccezioni, conteggio dei riferimenti, chiamate di sistema, punto d'ingresso). Finora gli oggetti di queste unit li produceva il binario di upstream, richiamato da noi. Ora li produce blaise-mir: lowering, emettitore, assemblatore e scrittore di oggetti propri.
+
+### La modalità "una unit" (`--mir-unit`)
+
+Il sorgente è una unit; se ne scrive l'oggetto e non si collega nulla. La unit è raggiunta come unica unit di un programma vuoto, così l'analisi è esattamente quella che ricevono le unit di un programma; poi si scrive **solo ciò che è suo**: le sue routine, i suoi dati, il suo inizio e la sua fine. Le unit che usa sono oggetti a sé e si incontrano al collegamento: i loro dati vengono disposti solo per conoscerne le etichette, senza scriverli e senza mettere le loro stringhe nel pool. Non si scrivono `main`, lo smontaggio del programma e le tabelle di `TObject` e `TCustomAttribute`, che appartengono al programma.
+
+Non si passa dal meccanismo di upstream per la compilazione separata (interfacce `.bif` incorporate negli oggetti, cache delle unit): le dipendenze sono sempre rilette dal sorgente. Per il runtime, una ventina di unit piccole, costa meno di un secondo in tutto.
+
+### La cache degli oggetti
+
+`OwnRuntime` nel driver: l'elenco delle unit è quello di upstream (`BuildRTLUnitList`, usato come libreria), gli oggetti stanno in `<cartella del compilatore>/rtl/mir/<target>-<identità>-<impronta dei sorgenti>/`, separati da quelli di upstream che le altre modalità continuano a usare. Un oggetto più vecchio del compilatore o dei sorgenti viene rifatto. Ogni oggetto è costruito in una cartella del processo e spostato al suo posto intero, così più compilatori in parallelo non leggono mai un file a metà.
+
+### Che cosa mancava
+
+- **Lowering**, tre forme che compaiono solo nel runtime (12 routine rifiutate su circa 700):
+  - una stringa restituita da una chiamata, o appena costruita, presa come indirizzo nudo (`Pointer(F())`): upstream non la rilascia mai, e nemmeno noi;
+  - l'indirizzo di una variabile di thread e quello di una variabile stringa del frame (`@Result`);
+  - `Inc`/`Dec` di una variabile di thread.
+- **Codificatore**: `endbr64` e le istruzioni AVX2 della routine UTF-8 (prefisso VEX a due e tre byte, registri `ymm`), 16 mnemonici.
+- **Una regola sbagliata**: l'inizio di una unit (`<unit>_init`) è sempre un simbolo forte; noi lo scrivevamo debole per le unit dai nomi non decorati. Non si era mai visto perché nessun programma di prova compila una unit del runtime dentro di sé.
+
+### Verifica
+
+`tests/link.sh` (nuovo):
+
+- 128 programmi di prova collegati qui col runtime compilato qui: il linker scrive gli stessi byte di quello di upstream dagli stessi oggetti, e i programmi stampano ciò che stampano le build di upstream;
+- gli oggetti del runtime (25) definiscono gli stessi simboli globali di quelli di upstream, con lo stesso legame, e non hanno bisogno di nulla in più;
+- il compilatore, generato, assemblato e collegato qui sul runtime compilato qui (7.825.000 byte), ricompila il compilatore di upstream identico byte per byte;
+- oggetti scritti a mano (dati di thread, sezioni senza byte, definizione debole e forte dello stesso nome in entrambi gli ordini, limiti di sezione dati dal linker) si collegano come li collega upstream; un simbolo non definito, un ingresso mancante e un file che non è un oggetto sono rifiutati.
+
+`tests/encode.sh` in più: le 27 unit del runtime per Linux, ciascuna scritta qui da sola, hanno l'oggetto identico a quello dell'assemblatore di upstream; 86 forme nel testo di prova (AVX compreso); 10 testi rifiutati.
+
+Due programmi nuovi in `tests/check.sh`: `threadplaces`, `strpointers` (stessa uscita e stessi conteggi di heap di upstream).
+
+Differenze osservate e lasciate: i nostri oggetti del runtime non fanno riferimento a `_DivByZero` e `_OrdAt` dove quelli di upstream sì (l'IR non chiama il controllo quando il divisore è una costante non nulla, e legge il carattere di una stringa sul posto), come già nei moduli dei programmi.
+
+Una trappola del test, non del prodotto: le build di riferimento di upstream lanciate in parallelo nella stessa cartella si disturbano (la compilazione incrementale scrive lì gli oggetti delle unit); vanno fatte con `--no-incremental`, come negli altri script.
+
+### Cosa resta di upstream nel percorso `--mir-own`
+
+Per un programma che sta in piedi da solo su Linux x86-64: l'analisi lessicale e sintattica, l'analisi semantica, il caricamento delle unit, e i **sorgenti** del runtime e della libreria standard. Nessun codice, nessun dato, nessun oggetto e nessun collegamento vengono da upstream.
+
+Restano fuori, e vanno ancora al linker e agli oggetti di upstream: i programmi che legano librerie C (collegamento dinamico, parte 7d) e le informazioni di debug.
+
+## 86. Parte 8: blaise-mir compila sé stesso (17 dicembre 2026)
+
+Nessuna modifica al codice: con il linker e il runtime propri (§84, §85) l'auto-compilazione è riuscita al primo tentativo.
+
+`target/blaise-mir` (costruito dal compilatore di upstream) compila `BlaiseMir.pas` con `--mir-own`; il risultato, la seconda generazione, compila di nuovo `BlaiseMir.pas`; la terza generazione è **lo stesso file** della seconda (9.425.288 byte), e così la quarta. Da quel punto nessun binario di upstream è necessario: il compilatore si rigenera da solo, a partire dai sorgenti (i propri, e quelli di upstream per analisi, runtime e libreria standard).
+
+### Verifica (`tests/selfhost.sh`, nuovo)
+
+Con `$BLAISE_MIR_UPSTREAM` che non indica nulla:
+
+- seconda e terza generazione identiche byte per byte;
+- i 25 oggetti del runtime compilati dal compilatore auto-costruito sono gli stessi byte di quelli compilati da `target/blaise-mir`;
+- i 128 programmi di prova costruiti dal compilatore auto-costruito sono gli stessi eseguibili che costruisce `target/blaise-mir`;
+- il compilatore di upstream costruito dal compilatore auto-costruito ricompila sé stesso identico al binario di upstream.
+
+Il compilatore auto-costruito è più grande di quello costruito da upstream (9,4 MB contro 8,4 MB): è il codice dell'IR, che oggi è più lungo di quello di upstream, come già misurato per i moduli dei programmi.
+
+### Stato del livello B
+
+Per un programma che sta in piedi da solo su Linux x86-64, compilatore compreso, upstream non genera codice né dati, non assembla e non collega; di upstream restano, usati come libreria e mai modificati, lexer, parser, analisi semantica, caricamento delle unit, e i sorgenti di runtime e libreria standard. Upstream resta l'oracolo dei test.
+
+Manca il collegamento dinamico (programmi che legano librerie C, modalità `--debug`): parte 7d.

@@ -1043,11 +1043,17 @@ begin
   end;
   if (ACall.Args.Count >= 1) and (ACall.Args.Count <= 2) and (not ACall.IsPointerStepScaled) and
      (IsFieldPlace(TASTExpr(ACall.Args.Items[0])) or
-      IsGlobalPlace(TASTExpr(ACall.Args.Items[0]))) then
+      IsGlobalPlace(TASTExpr(ACall.Args.Items[0])) or
+      IsThreadPlace(TASTExpr(ACall.Args.Items[0]))) then
   begin
-    { a field or a global: its address is taken before the step is
-      evaluated, and the store is at its type's width }
-    if IsGlobalPlace(TASTExpr(ACall.Args.Items[0])) then
+    { a field, a global or a thread variable: its address is taken before
+      the step is evaluated, and the store is at its type's width }
+    if IsThreadPlace(TASTExpr(ACall.Args.Items[0])) then
+    begin
+      Addr := ThreadAddr(TIdentExpr(ACall.Args.Items[0]).Name);
+      PlaceType := TASTExpr(ACall.Args.Items[0]).ResolvedType;
+    end
+    else if IsGlobalPlace(TASTExpr(ACall.Args.Items[0])) then
     begin
       Addr := GlobalAddr(TIdentExpr(ACall.Args.Items[0]).Name);
       PlaceType := TASTExpr(ACall.Args.Items[0]).ResolvedType;
