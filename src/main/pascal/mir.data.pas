@@ -10,7 +10,7 @@ unit mir.data;
 interface
 
 uses
-  Classes, SysUtils, contnrs, Generics.Collections, uAST, uSymbolTable, blaise.codegen;
+  Classes, SysUtils, StrUtils, contnrs, Generics.Collections, uAST, uSymbolTable, blaise.codegen;
 
 type
   EDataError = class(Exception);
@@ -270,10 +270,20 @@ end;
 function TDataBlock.Text: string;
 var
   I: Int;
+  SB: TStringBuilder;
 begin
-  Result := Section;
-  for I := 0 to Lines.Count - 1 do
-    Result := Result + #10 + Lines.Strings[I];
+  SB := TStringBuilder.Create();
+  try
+    SB.Append(Section);
+    for I := 0 to Lines.Count - 1 do
+    begin
+      SB.AppendByte(10);
+      SB.Append(Lines.Strings[I]);
+    end;
+    Result := SB.ToString();
+  finally
+    SB.Free();
+  end;
 end;
 
 { TDataWriter }

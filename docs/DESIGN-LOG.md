@@ -1876,3 +1876,24 @@ A `Break`, `Continue`, `Exit` or `raise` written while a record a call returned 
 
 Three new test programs (`condheld.pas`, `recjump.pas`, `subidx.pas`), each measured against upstream's build before and after. The compile test of §91 was built again with `--mir-own` and passes its own checks. Full chain green with 137 programs.
 
+## 94. Four more programs from outside: two miscompilations (17 December 2026)
+
+Four projects written in Blaise by others or for other purposes were built with blaise-mir: a build tool, a database library, a UI toolkit with its examples and a code editor built on it. Each was built by its own build tool with upstream's compiler behind a wrapper that recorded every compiler invocation (65 of them: libraries, programs, test runners); the same invocations were then repeated with `--mir-own` and with `--mir`, and each project's test runners were run built both ways.
+
+### What the hybrid build showed
+
+63 of 65 build in hybrid mode; the other two stop at "an implementation-use cycle between units is not handled yet". Of 23 test runners, 21 reported what upstream's build reports at the first run. Two did not, and both were mistakes of the lowering:
+
+- **A `const` record parameter was not copied.** A routine works on its own copy of a record it takes by value or `const`; the lowering copied the by-value one and, when the record holds strings or objects, used the caller's own for `const`. With `History.Back(L, L)` — the same variable `const` and `out` — the assignment to the `out` parameter changed the `const` one under the routine's feet, and a wrong location went into the list. Now copied, with references of its own. Upstream's copy takes none ([UPSTREAM.md](UPSTREAM.md)). Test: `constrec.pas`.
+- **A nested function returning a record, called with the wrong argument order.** A routine declared inside another receives the places of the parent's variables it uses ahead of its parameters. When it also returns a record through a buffer, upstream passes the places first and the buffer after them; the calls here did the same, but the routine itself expected the buffer first. Every such function wrote its result over its parent's variable and read `Self` from the buffer: a crash at the first use. No test program had a nested function that both captured a variable and returned a record or an interface. Test: `nestrec.pas`.
+
+With the two corrected all 23 test runners report what upstream's builds report (two of them fail the same way in both: they need a display server).
+
+### A report that did not end
+
+`--mir-report` in hybrid mode compares each block of data with upstream's. The block was put together with one string concatenation per line; a program that embeds a font or an image has blocks of hundreds of thousands of lines, and the comparison ran for a quarter of an hour without ending. Joined in a buffer now: 35 seconds for the same program.
+
+### What the independent build showed
+
+Only the database library builds with `--mir-own`. In the other three about 2,200 routines of 14,800 use forms the lowering refuses; the largest groups are a record of floats returned in registers (`TRectF`, `TPointF`, `TColor`, `TSizeF`: about 750 routines), a routine whose locals a closure captures (about 200), user-defined operators (about 100), arithmetic on floats in forms not covered, arguments of an interface call of kinds not covered, and the unit cycle above. Not covered in this increment.
+
