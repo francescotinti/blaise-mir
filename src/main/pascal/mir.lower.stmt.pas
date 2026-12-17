@@ -1559,6 +1559,7 @@ var
   MS: TMethodCallStmt;
   Base: TFieldInfo;
   Own: Boolean;
+  RecMark, RecIdx: Int;
 begin
   if AStmt = nil then
     Exit;
@@ -1579,8 +1580,20 @@ begin
     LowerAssignment(TAssignment(AStmt))
   else if AStmt is TIfStmt then
   begin
+    RecMark := FRecLive.Count;
     Cond := LowerCondition(TIfStmt(AStmt).Condition);
     EndFullExpression();
+    { what a record the condition's calls returned holds is given up before
+      the branch, as upstream gives it up once the comparison is made: a
+      jump out of either arm then leaves nothing behind.  Not what a call
+      with no receiver written returned: upstream keeps what was read from
+      it to the end of the statement, and loses it on such a jump. }
+    Own := True;
+    for RecIdx := RecMark to FRecLive.Count - 1 do
+      if Pos(';' + FRecLive.Strings[RecIdx] + ';', FRecLate) >= 0 then
+        Own := False;
+    if Own then
+      FlushRecordTemps(RecMark);
     ThenL := NewLabel('then');
     Join := NewLabel('endif');
     ElseL := Join;

@@ -155,6 +155,7 @@ begin
   else if FDecl.ResolvedReturnType <> nil then
     Ret := OwnedType(FDecl.ResolvedReturnType, 'result');
   FRecLive.Clear();
+  FRecLate := '';
   FRecAll.Clear();
   FFunc := TMirFunction.Create(MirRoutineSymbol(FDecl), Ret);
   try

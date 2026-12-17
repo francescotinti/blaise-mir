@@ -559,6 +559,8 @@ end;
   the pointer would bypass the count. }
 function TLowerExpr.LowerAddrOf(AExpr: TAddrOfExpr): TMirOperand;
 var
+  Uniq: Int;
+  LFail, LOk, LChk: string;
   Inner: TASTExpr;
   Sub: TStringSubscriptExpr;
   Id: TIdentExpr;
@@ -576,6 +578,45 @@ begin
        (TMethodDecl(AExpr.ResolvedFreeRoutine).OwnerTypeName <> '') then
       Unsupported('address of a routine that is external, nested or a method');
     Exit(B.R(B.SymAddr(MirRoutineSymbol(TMethodDecl(AExpr.ResolvedFreeRoutine))), mtPtr));
+  end;
+  if (Inner is TStringSubscriptExpr) and (TStringSubscriptExpr(Inner).IndexExpr <> nil) and
+     (TStringSubscriptExpr(Inner).StrExpr.ResolvedType <> nil) and
+     (TStringSubscriptExpr(Inner).StrExpr.ResolvedType.Kind = tyString) and
+     (TStringSubscriptExpr(Inner).StrExpr is TIdentExpr) then
+  begin
+    { where a character of a string variable is: the index, then the
+      string made this variable's alone and put back in its place, then the
+      check against its length, as upstream has them }
+    Sub := TStringSubscriptExpr(Inner);
+    Id := TIdentExpr(Sub.StrExpr);
+    V := FindVar(Id.Name);
+    if (V = nil) or Id.IsGlobal or Id.IsImplicitSelf or Id.IsImplicitSelfMethod or
+       Id.IsConstant or (Id.QualifierUnit <> '') or V.IsConst or V.IsOpen or
+       not ((V.Slot <> '') or V.ByRef) then
+      Unsupported('address of a character of something that is not a string variable');
+    Idx := LowerInt(Sub.IndexExpr, 'string index');
+    if FOwned then
+      Unsupported('string index that owns what it returns');
+    S := AddrOf(V);
+    Uniq := B.Call('_StringUnique', mtPtr, [B.R(B.Load(mtPtr, S), mtPtr)]);
+    B.Store(mtPtr, B.R(Uniq, mtPtr), Dup(S));
+    LFail := NewLabel('rngfail');
+    LOk := NewLabel('rngok');
+    LChk := NewLabel('rngchk');
+    Branch(B.R(B.Compare(moICmp, mcEq, B.R(Uniq, mtPtr), B.Imm(0, mtPtr)), mtI8), LFail, LChk);
+    StartBlock(LChk);
+    Branch(B.R(B.Compare(moICmp, mcULt, Dup(Idx),
+      B.R(B.Load(mtI64, B.R(B.Binary(moAdd, mtPtr, B.R(Uniq, mtPtr), B.Imm(-8, mtPtr)), mtPtr)),
+        mtI64)), mtI8), LOk, LFail);
+    StartBlock(LFail);
+    B.CallList('_Raise_RangeError', mtVoid, FNoArgs);
+    Jump(LOk);
+    StartBlock(LOk);
+    FOwned := False;
+    if Idx.IsReg then
+      Exit(B.R(B.Binary(moAdd, mtPtr, B.R(Uniq, mtPtr),
+        B.R(B.Convert(moBitcast, mtPtr, Dup(Idx)), mtPtr)), mtPtr));
+    Exit(B.R(B.Binary(moAdd, mtPtr, B.R(Uniq, mtPtr), B.Imm(Idx.Value, mtPtr)), mtPtr));
   end;
   if Inner is TStringSubscriptExpr then
   begin
@@ -597,11 +638,16 @@ begin
     { where the two words of a 'procedure of object' are kept }
     Exit(MethodPtrPlace(Inner));
   if (Inner is TIdentExpr) and (Inner.ResolvedType <> nil) and
-     (Inner.ResolvedType.Kind = tyRecord) and IsPlainRecord(Inner.ResolvedType) then
+     (Inner.ResolvedType.Kind = tyRecord) then
   begin
-    { a record with nothing counted in it, which the routine already keeps
-      in the frame or reaches through a pointer: its address }
+    { a record, which the routine already keeps in the frame or reaches
+      through a pointer, or a module-level one: its address }
     Id := TIdentExpr(Inner);
+    if IsGlobalPlace(Inner) then
+    begin
+      FOwned := False;
+      Exit(GlobalAddr(Id.Name));
+    end;
     V := FindVar(Id.Name);
     if (V = nil) or Id.IsGlobal or Id.IsImplicitSelf or Id.IsImplicitSelfMethod or
        Id.IsConstant or (Id.QualifierUnit <> '') or V.IsConst or (not V.ByRef) or
@@ -625,6 +671,14 @@ begin
     Result := ArrayStorage(Inner, Arr);
     if (Arr = nil) or (Arr.Kind <> tyStaticArray) then
       Unsupported('address of something that is not a plain variable');
+    FOwned := False;
+    Exit;
+  end;
+  if (Inner is TFieldAccessExpr) and (Inner.ResolvedType <> nil) and
+     (Inner.ResolvedType.Kind = tyRecord) and (TFieldAccessExpr(Inner).PropIndexExpr = nil) then
+  begin
+    { a record that is a field: where it is }
+    Result := FieldPlace(Inner, 'address', Field);
     FOwned := False;
     Exit;
   end;
