@@ -27,6 +27,9 @@ type
     procedure AssignMethodPtr(ADest: TMirOperand; AExpr: TASTExpr);
     function LowerSupports(AExpr: TSupportsExpr): TMirOperand;
     function ClosureArgument(AExpr: TASTExpr; const AName: string): TMirOperand;
+    function ClosurePlace(AExpr: TASTExpr; const AWhat: string): TMirOperand;
+    procedure FillClosure(ADest: Int; AME: TAnonMethodExpr; const AName: string);
+    procedure AssignClosure(ADest: Int; AExpr: TASTExpr; AViaSlot: Boolean);
     procedure OpenArrayArgument(AExpr: TASTExpr; AParam: TMethodParam; const AName: string;
       out AData, AHigh: TMirOperand);
     function MethodPtrPlace(AExpr: TASTExpr): TMirOperand;
@@ -175,12 +178,16 @@ begin
   V := nil;
   if PT.IsReference and (not AGlobal) and (AField = nil) then
     V := FindVar(AName);
-  IsClosure := (V <> nil) and IsRefProc(V.Desc) and (not V.ByRef) and (V.Slot = '');
+  { or one kept in a field of Self, a module-level variable or a variable of
+    the routine: read where it is }
+  IsClosure := PT.IsReference and ((AField <> nil) or AGlobal or
+    ((V <> nil) and IsRefProc(V.Desc) and
+     (((not V.ByRef) and (V.Slot = '')) or (V.ByRef and (V.Fields <> '')))));
   { cdecl is this target's own convention (upstream's ForeignDiffers is
     False for System V), so such an address is called as any other }
   if (PT.IsReference and not IsClosure) or
      ((PT.CallingConv <> '') and (PT.CallingConv <> 'cdecl')) or (PT.IsMethodPtr and AGlobal) or
-     ((AField <> nil) and not PT.IsMethodPtr) then
+     ((AField <> nil) and not (PT.IsMethodPtr or PT.IsReference)) then
     Unsupported('call through ' + AName + ', which is not a plain routine address');
   if AArgs.Count <> PT.Params.Count then
     Unsupported('call through ' + AName + ' relying on default arguments');
@@ -210,11 +217,17 @@ begin
       { the object goes first, and is kept alive for the call: upstream
         takes a reference to it after the arguments and gives it back when
         the call returns }
-      if AField <> nil then
+      if (AField <> nil) or (IsClosure and (AGlobal or ((V <> nil) and V.ByRef))) then
       begin
-        { the two words are a field of Self.  The object they name is kept
-          to the end of the statement, as upstream keeps it. }
-        Fld := B.Copy(mtPtr, FieldAddr(SelfValue(), AField));
+        { the two words are a field of Self, or a closure's in a variable.
+          The object they name is kept to the end of the statement, as
+          upstream keeps it. }
+        if AField <> nil then
+          Fld := B.Copy(mtPtr, FieldAddr(SelfValue(), AField))
+        else if AGlobal then
+          Fld := B.Copy(mtPtr, GlobalAddr(AName))
+        else
+          Fld := V.Reg;
         Reg := B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(Fld, mtPtr), B.Imm(8, mtPtr)), mtPtr));
         B.Retain(akClass, B.R(Reg, mtPtr));
         FStmtHeld.Add(NewTempKind(B.R(Reg, mtPtr), akClass));
@@ -552,45 +565,128 @@ end;
 function TLowerCalls.ClosureArgument(AExpr: TASTExpr; const AName: string): TMirOperand;
 var
   AME: TAnonMethodExpr;
-  MD: TMethodDecl;
   V: TLocal;
-  Env, Second: TMirOperand;
-  Sym: string;
 begin
-  if (AExpr is TIdentExpr) and (not TIdentExpr(AExpr).IsGlobal) and
-     (not TIdentExpr(AExpr).IsImplicitSelf) then
-  begin
-    { a closure this routine received, passed on: its own copy of the two
-      words }
-    V := FindVar(TIdentExpr(AExpr).Name);
-    if (V <> nil) and IsRefProc(V.Desc) and (not V.ByRef) and (V.Slot = '') then
-      Exit(B.R(V.Reg, mtPtr));
-  end;
   if not (AExpr is TAnonMethodExpr) then
-    Unsupported('closure argument to ' + AName + ' that is not written there');
+    { a closure kept somewhere, passed on: where its two words are }
+    Exit(ClosurePlace(AExpr, 'closure argument to ' + AName + ' that is not written there'));
   AME := TAnonMethodExpr(AExpr);
-  MD := TMethodDecl(AME.LiftedDecl);
-  if (MD = nil) or (AME.ValueSlotName = '') or (not MD.IsAnonThunk) or (MD.EnvSlotName <> '') or
-     (not EnvCovered(MD)) or ((MD.EnvCaptured <> nil) and (FEnvSlot = '')) then
+  if AME.ValueSlotName = '' then
     Unsupported('closure argument to ' + AName + ' of a kind not covered');
   V := FindVar(AME.ValueSlotName);
   if (V = nil) or (not IsRefProc(V.Desc)) or (not V.ByRef) or (V.Fields = '') then
     Unsupported('closure argument to ' + AName + ' of a kind not covered');
+  FillClosure(V.Reg, AME, AName);
+  Result := B.R(V.Reg, mtPtr);
+end;
+
+{ Where the two words of a closure are kept: a variable of the routine, the
+  routine's copy of one it received, a field, a module-level variable. }
+function TLowerCalls.ClosurePlace(AExpr: TASTExpr; const AWhat: string): TMirOperand;
+var
+  Id: TIdentExpr;
+  V: TLocal;
+  Field: TFieldInfo;
+begin
+  Result := nil;
+  if not IsRefProc(AExpr.ResolvedType) then
+    Unsupported(AWhat);
+  if AExpr is TIdentExpr then
+  begin
+    Id := TIdentExpr(AExpr);
+    if Id.IsImplicitSelf then
+    begin
+      Result := FieldPlace(AExpr, AWhat, Field);
+      FOwned := False;
+      Exit;
+    end;
+    if IsGlobalPlace(AExpr) then
+    begin
+      FOwned := False;
+      Exit(GlobalAddr(Id.Name));
+    end;
+    V := FindVar(Id.Name);
+    if (V = nil) or Id.IsGlobal or Id.IsImplicitSelfMethod or Id.IsConstant or
+       (Id.QualifierUnit <> '') or (not IsRefProc(V.Desc)) or
+       not (((not V.ByRef) and (V.Slot = '')) or (V.ByRef and (V.Fields <> ''))) then
+      Unsupported(AWhat);
+    FOwned := False;
+    Exit(B.R(V.Reg, mtPtr));
+  end;
+  if AExpr is TFieldAccessExpr then
+  begin
+    Result := FieldPlace(AExpr, AWhat, Field);
+    FOwned := False;
+    Exit;
+  end;
+  Unsupported(AWhat);
+end;
+
+{ A closure written in the program, put in the two words at ADest: what the
+  words held gives its reference back, then they get the routine the closure
+  was lifted to and the environment of the routine it is written in (which
+  gets a reference), or nil when it shares nothing with it.  As upstream. }
+procedure TLowerCalls.FillClosure(ADest: Int; AME: TAnonMethodExpr; const AName: string);
+var
+  MD: TMethodDecl;
+  Env: TMirOperand;
+  Second: Int;
+  Sym: string;
+begin
+  MD := TMethodDecl(AME.LiftedDecl);
+  if (MD = nil) or (not MD.IsAnonThunk) or (MD.EnvSlotName <> '') or
+     (not EnvCovered(MD)) or ((MD.EnvCaptured <> nil) and (FEnvSlot = '')) then
+    Unsupported('closure argument to ' + AName + ' of a kind not covered');
   Sym := MirRoutineSymbol(MD);
   if (FEnv = nil) or not FEnv.HasSymbol(Sym) then
     Unsupported('closure ' + Sym + ', which upstream did not emit');
-  Second := B.R(B.Binary(moAdd, mtPtr, B.R(V.Reg, mtPtr), B.Imm(8, mtPtr)), mtPtr);
-  B.Release(akClass, B.R(B.Load(mtPtr, Second), mtPtr));
-  B.Store(mtPtr, B.R(B.SymAddr(Sym), mtPtr), B.R(V.Reg, mtPtr));
+  Second := B.Binary(moAdd, mtPtr, B.R(ADest, mtPtr), B.Imm(8, mtPtr));
+  B.Release(akClass, B.R(B.Load(mtPtr, B.R(Second, mtPtr)), mtPtr));
+  B.Store(mtPtr, B.R(B.SymAddr(Sym), mtPtr), B.R(ADest, mtPtr));
   if MD.EnvCaptured <> nil then
   begin
     Env := SlotValue(FEnvSlot);
-    B.Store(mtPtr, Env, Dup(Second));
+    B.Store(mtPtr, Env, B.R(Second, mtPtr));
     B.Retain(akClass, Dup(Env));
   end
   else
-    B.Store(mtPtr, B.Imm(0, mtPtr), Dup(Second));
-  Result := B.R(V.Reg, mtPtr);
+    B.Store(mtPtr, B.Imm(0, mtPtr), B.R(Second, mtPtr));
+end;
+
+{ The two words at ADest get a closure: nil, one written there, or a copy of
+  one kept elsewhere.  A copy gives the environment a reference before what
+  the words held gives its own back.  One written there goes straight into
+  a variable; into a field it goes by the two words the semantic pass set
+  aside for it (AViaSlot), as upstream has it. }
+procedure TLowerCalls.AssignClosure(ADest: Int; AExpr: TASTExpr; AViaSlot: Boolean);
+var
+  S: TMirOperand;
+  SR, S8, D8: Int;
+begin
+  if AExpr is TNilLiteral then
+  begin
+    D8 := B.Binary(moAdd, mtPtr, B.R(ADest, mtPtr), B.Imm(8, mtPtr));
+    B.Release(akClass, B.R(B.Load(mtPtr, B.R(D8, mtPtr)), mtPtr));
+    B.Store(mtPtr, B.Imm(0, mtPtr), B.R(ADest, mtPtr));
+    B.Store(mtPtr, B.Imm(0, mtPtr), B.R(D8, mtPtr));
+    Exit;
+  end;
+  if (AExpr is TAnonMethodExpr) and not AViaSlot then
+  begin
+    FillClosure(ADest, TAnonMethodExpr(AExpr), 'an assignment');
+    Exit;
+  end;
+  if AExpr is TAnonMethodExpr then
+    S := ClosureArgument(AExpr, 'an assignment')
+  else
+    S := ClosurePlace(AExpr, 'closure assigned from something that is not a variable or a field');
+  SR := B.Copy(mtPtr, S);
+  S8 := B.Binary(moAdd, mtPtr, B.R(SR, mtPtr), B.Imm(8, mtPtr));
+  B.Retain(akClass, B.R(B.Load(mtPtr, B.R(S8, mtPtr)), mtPtr));
+  D8 := B.Binary(moAdd, mtPtr, B.R(ADest, mtPtr), B.Imm(8, mtPtr));
+  B.Release(akClass, B.R(B.Load(mtPtr, B.R(D8, mtPtr)), mtPtr));
+  B.Store(mtPtr, B.R(B.Load(mtPtr, B.R(SR, mtPtr)), mtPtr), B.R(ADest, mtPtr));
+  B.Store(mtPtr, B.R(B.Load(mtPtr, B.R(S8, mtPtr)), mtPtr), B.R(D8, mtPtr));
 end;
 
 { Supports(Obj, IIntf, Dest): whether the object's class implements the
@@ -1283,7 +1379,8 @@ begin
   Result := nil;
   FCallOwned := False;
   if ACall.IsProcFieldCall and (ACall.LoweredCall = nil) and (ACall.ProcFieldInfo <> nil) and
-     IsMethodPtr(ACall.ProcFieldInfo.TypeDesc) and (FSelfReg >= 0) then
+     (IsMethodPtr(ACall.ProcFieldInfo.TypeDesc) or IsRefProc(ACall.ProcFieldInfo.TypeDesc)) and
+     (FSelfReg >= 0) then
   begin
     { a field of Self that holds a 'function of object' }
     Result := LowerIndirectCall(ACall.ProcFieldInfo.TypeDesc, ACall.Name, False, ACall.Args,
@@ -2020,7 +2117,10 @@ begin
   begin
     { whether the value is not nil: of a 'procedure of object', its first
       word, the routine }
-    if IsMethodPtr(ArgType) then
+    if IsRefProc(ArgType) then
+      Arg := B.R(B.Load(mtPtr, ClosurePlace(TASTExpr(ACall.Args.Items[0]),
+        'Assigned of a closure that is not a variable or a field')), mtPtr)
+    else if IsMethodPtr(ArgType) then
       Arg := B.R(B.Load(mtPtr, MethodPtrPlace(TASTExpr(ACall.Args.Items[0]))), mtPtr)
     else
     begin

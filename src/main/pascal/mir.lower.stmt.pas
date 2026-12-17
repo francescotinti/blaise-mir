@@ -94,6 +94,20 @@ begin
     AssignMethodPtr(FieldAddr(Recv, AStmt.FieldInfo), AStmt.Expr);
     Exit;
   end;
+  if IsRefProc(AStmt.FieldInfo.TypeDesc) and (not AStmt.FieldInfo.IsWeak) and
+     (not AStmt.FieldInfo.IsUnretained) then
+  begin
+    { a closure field: the place first, then its two words }
+    Base := nil;
+    if AStmt.IsImplicitSelf then
+      Base := AStmt.ImplicitBaseInfo;
+    Recv := LowerReceiver(AStmt.RecordName, AStmt.ObjExpr, Base, RecvType,
+      GlobalKind(AStmt.IsGlobal, AStmt.IsClassAccess));
+    if FOwned or ((not FRecvRecord) and not PlaceHolds(RecvType, AStmt.IsClassAccess)) then
+      Unsupported('assignment to a closure of something that is not a borrowed object');
+    AssignClosure(B.Copy(mtPtr, FieldAddr(Recv, AStmt.FieldInfo)), AStmt.Expr, True);
+    Exit;
+  end;
   if IsIntf(AStmt.FieldInfo.TypeDesc) and (not AStmt.FieldInfo.IsWeak) and
      (not AStmt.FieldInfo.IsUnretained) then
   begin
@@ -274,6 +288,13 @@ begin
       AssignMethodPtr(FieldAddr(SelfValue(), Field), AStmt.Expr);
       Exit;
     end;
+    if IsRefProc(Field.TypeDesc) then
+    begin
+      if Field.IsWeak or Field.IsUnretained then
+        Unsupported('weak field ' + Field.Name);
+      AssignClosure(B.Copy(mtPtr, FieldAddr(SelfValue(), Field)), AStmt.Expr, True);
+      Exit;
+    end;
     if IsIntf(Field.TypeDesc) then
     begin
       if Field.IsWeak or Field.IsUnretained then
@@ -320,6 +341,12 @@ begin
      (AStmt.QualifierUnit = '') and
      (not AStmt.IsUnretainedLhs) and (AStmt.ResolvedLhsType <> nil) then
   begin
+    if IsRefProc(AStmt.ResolvedLhsType) then
+    begin
+      { a module-level closure: its two words }
+      AssignClosure(B.Copy(mtPtr, GlobalAddr(AStmt.Name)), AStmt.Expr, False);
+      Exit;
+    end;
     if IsIntf(AStmt.ResolvedLhsType) then
     begin
       { a module-level interface: a label for each of its two words }
@@ -371,6 +398,14 @@ begin
     Unsupported('assignment to ' + AStmt.Name + ', which is not a local');
   if AStmt.IsUnretainedLhs then
     Unsupported('assignment to an unretained variable');
+  if IsRefProc(V.Desc) and V.ByRef and (V.Fields <> '') and
+     ((AStmt.Expr is TNilLiteral) or (AStmt.Expr is TAnonMethodExpr) or
+      (AStmt.Expr is TIdentExpr) or (AStmt.Expr is TFieldAccessExpr)) then
+  begin
+    { a closure variable of the routine: its two words }
+    AssignClosure(V.Reg, AStmt.Expr, False);
+    Exit;
+  end;
   if IsMethodPtr(V.Desc) then
   begin
     if V.ByRef or (V.Slot <> '') then
@@ -1767,8 +1802,17 @@ begin
   begin
     Call := TProcCall(AStmt);
     if Call.IsProcFieldCall then
-      Unsupported('indirect call ' + Call.Name);
-    if Call.IsIndirectCall then
+    begin
+      { a field of Self that holds a routine and what it runs on }
+      if (Call.ProcFieldInfo = nil) or (FSelfReg < 0) or
+         not (IsMethodPtr(Call.ProcFieldInfo.TypeDesc) or IsRefProc(Call.ProcFieldInfo.TypeDesc)) then
+        Unsupported('indirect call ' + Call.Name);
+      Cond := LowerIndirectCall(Call.ProcFieldInfo.TypeDesc, Call.Name, False, Call.Args,
+        Call.ProcFieldInfo);
+      if (Cond <> nil) and IsManaged(TProceduralTypeDesc(Call.ProcFieldInfo.TypeDesc).ReturnType) then
+        B.Release(ArcKindOf(TProceduralTypeDesc(Call.ProcFieldInfo.TypeDesc).ReturnType), Cond);
+    end
+    else if Call.IsIndirectCall then
     begin
       Cond := LowerIndirectCall(Call.ResolvedProcType, Call.Name, Call.IndirectCallIsGlobal,
         Call.Args);
