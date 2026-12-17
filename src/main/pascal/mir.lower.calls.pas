@@ -21,7 +21,7 @@ type
       AGlobalClass: TTypeDesc = nil; AIsGlobal: Boolean = False): TMirOperand;
     procedure DiscardResult(AValue: TMirOperand; ADecl: TMethodDecl);
     function LowerIndirectCall(AProc: TObject; const AName: string; AGlobal: Boolean;
-      AArgs: TObjectList; AField: TFieldInfo = nil): TMirOperand;
+      AArgs: TObjectList; AField: TFieldInfo = nil; APlace: Int = -1): TMirOperand;
     function MethodPtrArgument(AExpr: TASTExpr; const AName: string;
       ADest: TMirOperand = nil): TMirOperand;
     procedure AssignMethodPtr(ADest: TMirOperand; AExpr: TASTExpr);
@@ -29,7 +29,10 @@ type
     function ClosureArgument(AExpr: TASTExpr; const AName: string): TMirOperand;
     function ClosurePlace(AExpr: TASTExpr; const AWhat: string): TMirOperand;
     procedure FillClosure(ADest: Int; AME: TAnonMethodExpr; const AName: string);
-    procedure AssignClosure(ADest: Int; AExpr: TASTExpr; AViaSlot: Boolean);
+    procedure AssignClosure(ADest: Int; AExpr: TASTExpr; AMode: Int);
+    procedure HoldEnv(AEnv: Int);
+    function ProcFieldCall(const AObj: string; AExpr: TASTExpr; ABase: TFieldInfo;
+      AGlobal: Boolean; AField: TFieldInfo; const AName: string; AArgs: TObjectList): TMirOperand;
     procedure OpenArrayArgument(AExpr: TASTExpr; AParam: TMethodParam; const AName: string;
       out AData, AHigh: TMirOperand);
     function MethodPtrPlace(AExpr: TASTExpr): TMirOperand;
@@ -148,6 +151,10 @@ end;
 { A function called as a statement: the reference it returns is dropped. }
 procedure TLowerCalls.DiscardResult(AValue: TMirOperand; ADecl: TMethodDecl);
 begin
+  { a closure nobody takes: its environment's reference }
+  if (AValue <> nil) and IsRefProc(ADecl.ResolvedReturnType) then
+    B.Release(akClass, B.R(B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, AValue, B.Imm(8, mtPtr)),
+      mtPtr)), mtPtr));
   if (AValue <> nil) and IsManaged(ADecl.ResolvedReturnType) then
     B.Release(ArcKindOf(ADecl.ResolvedReturnType), AValue);
 end;
@@ -156,7 +163,7 @@ end;
   go as in a direct call; the address is read after them, as upstream has
   it.  nil for a procedure. }
 function TLowerCalls.LowerIndirectCall(AProc: TObject; const AName: string;
-  AGlobal: Boolean; AArgs: TObjectList; AField: TFieldInfo = nil): TMirOperand;
+  AGlobal: Boolean; AArgs: TObjectList; AField: TFieldInfo = nil; APlace: Int = -1): TMirOperand;
 var
   PT: TProceduralTypeDesc;
   P: TProcParamInfo;
@@ -165,7 +172,7 @@ var
   Op, Callee: TMirOperand;
   Want, Ret: TMirType;
   V: TLocal;
-  IsClosure: Boolean;
+  IsClosure, PinPlain: Boolean;
 begin
   Result := nil;
   if FRecDestReg >= 0 then
@@ -176,21 +183,27 @@ begin
   { a closure this routine received is called as a method pointer is: the
     routine, with the environment first, kept alive for the call }
   V := nil;
-  if PT.IsReference and (not AGlobal) and (AField = nil) then
+  if PT.IsReference and (not AGlobal) and (AField = nil) and (APlace < 0) then
     V := FindVar(AName);
   { or one kept in a field of Self, a module-level variable or a variable of
     the routine: read where it is }
-  IsClosure := PT.IsReference and ((AField <> nil) or AGlobal or
+  IsClosure := PT.IsReference and ((AField <> nil) or AGlobal or (APlace >= 0) or
     ((V <> nil) and IsRefProc(V.Desc) and
      (((not V.ByRef) and (V.Slot = '')) or (V.ByRef and (V.Fields <> '')))));
   { cdecl is this target's own convention (upstream's ForeignDiffers is
     False for System V), so such an address is called as any other }
   if (PT.IsReference and not IsClosure) or
      ((PT.CallingConv <> '') and (PT.CallingConv <> 'cdecl')) or (PT.IsMethodPtr and AGlobal) or
-     ((AField <> nil) and not (PT.IsMethodPtr or PT.IsReference)) then
+     (PT.IsMethodPtr and (APlace >= 0)) then
     Unsupported('call through ' + AName + ', which is not a plain routine address');
   if AArgs.Count <> PT.Params.Count then
     Unsupported('call through ' + AName + ' relying on default arguments');
+  PinPlain := False;
+  for I := 0 to PT.Params.Count - 1 do
+    if TProcParamInfo(PT.Params.Items[I]).IsVarParam and
+       (TProcParamInfo(PT.Params.Items[I]).TypeDesc <> nil) and
+       TProcParamInfo(PT.Params.Items[I]).TypeDesc.IsString() then
+      PinPlain := True;
   if (PT.ReturnType <> nil) and (KindOf(PT.ReturnType) = vkNone) then
     Unsupported('call through ' + AName + ' with a result of type ' + PT.ReturnType.Name);
   Ops := TObjectList.Create(False);
@@ -209,7 +222,15 @@ begin
       if Op.Typ <> Want then
         Unsupported('argument conversion in a call through ' + AName);
       if FOwned then
+        HoldTemp(Op, TASTExpr(AArgs.Items[I]).ResolvedType)
+      else if (P.TypeDesc.Kind = tyString) and
+              (TASTExpr(AArgs.Items[I]).ResolvedType <> nil) and
+              (TASTExpr(AArgs.Items[I]).ResolvedType.Kind = tyString) and
+              PinsStringArg(TASTExpr(AArgs.Items[I]), PinPlain) then
+      begin
+        B.Retain(akString, Dup(Op));
         HoldTemp(Op, TASTExpr(AArgs.Items[I]).ResolvedType);
+      end;
       Ops.Add(Op);
     end;
     if PT.IsMethodPtr or IsClosure then
@@ -217,12 +238,15 @@ begin
       { the object goes first, and is kept alive for the call: upstream
         takes a reference to it after the arguments and gives it back when
         the call returns }
-      if (AField <> nil) or (IsClosure and (AGlobal or ((V <> nil) and V.ByRef))) then
+      if (APlace >= 0) or (AField <> nil) or
+         (IsClosure and (AGlobal or ((V <> nil) and V.ByRef))) then
       begin
         { the two words are a field of Self, or a closure's in a variable.
           The object they name is kept to the end of the statement, as
           upstream keeps it. }
-        if AField <> nil then
+        if APlace >= 0 then
+          Fld := APlace
+        else if AField <> nil then
           Fld := B.Copy(mtPtr, FieldAddr(SelfValue(), AField))
         else if AGlobal then
           Fld := B.Copy(mtPtr, GlobalAddr(AName))
@@ -248,6 +272,11 @@ begin
         Callee := B.R(B.Load(mtPtr, B.R(V.Reg, mtPtr)), mtPtr);
       end;
     end
+    else if APlace >= 0 then
+      { a routine's address in a field: read once the arguments are ready }
+      Callee := B.R(B.Load(mtPtr, B.R(APlace, mtPtr)), mtPtr)
+    else if AField <> nil then
+      Callee := B.R(B.Load(mtPtr, FieldAddr(SelfValue(), AField)), mtPtr)
     else if AGlobal then
       Callee := B.R(B.Load(mtPtr, GlobalAddr(AName)), mtPtr)
     else
@@ -381,9 +410,10 @@ var
   Params, Ops: TObjectList;
   P: TIntfParamInfo;
   I, Idx, Mark, N, Obj, Tab, Fn, Reg, WObj, WTab: Int;
-  Held: Boolean;
+  Held, PinPlain: Boolean;
   Op: TMirOperand;
   Ret: TMirType;
+  MP: TMethodParam;
 begin
   Result := nil;
   if FRecDestReg >= 0 then
@@ -407,20 +437,47 @@ begin
       Unsupported('interface call ' + AMethod + ' with a result of type ' + ARet.Name);
     Ret := OwnedType(ARet, 'result');
   end;
+  PinPlain := False;
+  for I := 0 to N - 1 do
+    if TIntfParamInfo(Params.Items[I]).IsVar then
+      PinPlain := True;
   Ops := TObjectList.Create(False);
   Mark := FHeld.Count;
   try
     for I := 0 to N - 1 do
     begin
       P := TIntfParamInfo(Params.Items[I]);
-      if P.IsVar or P.IsOpenArray or (P.TypeDesc = nil) or
+      if P.IsOpenArray or (P.TypeDesc = nil) or
          (KindOf(P.TypeDesc) in [vkNone, vkFloat, vkF32]) then
         Unsupported('argument of a kind not covered in the interface call ' + AMethod);
+      if P.IsVar then
+      begin
+        { by reference: the variable's address, as in any other call }
+        MP := TMethodParam.Create();
+        try
+          MP.ParamName := 'argument';
+          MP.IsVarParam := True;
+          MP.ResolvedType := P.TypeDesc;
+          Ops.Add(AddressArgument(TASTExpr(AArgs.Items[I]), MP, AMethod));
+        finally
+          MP.Free();
+        end;
+        Continue;
+      end;
       Op := LowerExpr(TASTExpr(AArgs.Items[I]));
       if Op.Typ <> ValueType(P.TypeDesc, 'argument') then
         Unsupported('argument conversion in the interface call ' + AMethod);
       if FOwned then
+        HoldTemp(Op, TASTExpr(AArgs.Items[I]).ResolvedType)
+      else if (TASTExpr(AArgs.Items[I]).ResolvedType <> nil) and
+              (TASTExpr(AArgs.Items[I]).ResolvedType.Kind = tyString) and
+              PinsStringArg(TASTExpr(AArgs.Items[I]), PinPlain) then
+      begin
+        { the method's own parameters are not known here: a string that
+          can change under the call gets a reference for it }
+        B.Retain(akString, Dup(Op));
         HoldTemp(Op, TASTExpr(AArgs.Items[I]).ResolvedType);
+      end;
       Ops.Add(Op);
     end;
     IntfWords(AObjExpr, AObjName, AIsGlobal, ABase,
@@ -567,9 +624,29 @@ var
   AME: TAnonMethodExpr;
   V: TLocal;
 begin
+  if AExpr is TNilLiteral then
+  begin
+    { no closure: two clear words of the frame, as upstream has it }
+    Inc(FRecTemps);
+    B.AddSlot('ct' + IntToStr(FRecTemps), 16, 8);
+    Result := B.R(B.SlotAddr('ct' + IntToStr(FRecTemps)), mtPtr);
+    B.Store(mtPtr, B.Imm(0, mtPtr), Dup(Result));
+    B.Store(mtPtr, B.Imm(0, mtPtr),
+      B.R(B.Binary(moAdd, mtPtr, Dup(Result), B.Imm(8, mtPtr)), mtPtr));
+    Exit;
+  end;
   if not (AExpr is TAnonMethodExpr) then
-    { a closure kept somewhere, passed on: where its two words are }
-    Exit(ClosurePlace(AExpr, 'closure argument to ' + AName + ' that is not written there'));
+  begin
+    { a closure kept somewhere, passed on: where its two words are.  One a
+      call returned keeps its environment to the end of the statement. }
+    Result := ClosurePlace(AExpr, 'closure argument to ' + AName + ' that is not written there');
+    if FOwned then
+    begin
+      HoldEnv(B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, Dup(Result), B.Imm(8, mtPtr)), mtPtr)));
+      FOwned := False;
+    end;
+    Exit;
+  end;
   AME := TAnonMethodExpr(AExpr);
   if AME.ValueSlotName = '' then
     Unsupported('closure argument to ' + AName + ' of a kind not covered');
@@ -591,6 +668,18 @@ begin
   Result := nil;
   if not IsRefProc(AExpr.ResolvedType) then
     Unsupported(AWhat);
+  if (AExpr is TFuncCallExpr) or (AExpr is TMethodCallExpr) then
+  begin
+    { what a call returned: two words of the frame that own the
+      environment's reference (FOwned says so) }
+    FClosCall := False;
+    Result := LowerExpr(AExpr);
+    if (not FClosCall) or (Result = nil) then
+      Unsupported(AWhat);
+    FClosCall := False;
+    FOwned := True;
+    Exit;
+  end;
   if AExpr is TIdentExpr then
   begin
     Id := TIdentExpr(AExpr);
@@ -658,11 +747,70 @@ end;
   the words held gives its own back.  One written there goes straight into
   a variable; into a field it goes by the two words the semantic pass set
   aside for it (AViaSlot), as upstream has it. }
-procedure TLowerCalls.AssignClosure(ADest: Int; AExpr: TASTExpr; AViaSlot: Boolean);
+procedure TLowerCalls.HoldEnv(AEnv: Int);
+begin
+  FStmtHeld.Add(NewTempKind(B.R(AEnv, mtPtr), akClass));
+  SetLength(FStmtKinds, FStmtHeld.Count);
+  FStmtKinds[FStmtHeld.Count - 1] := akClass;
+end;
+
+{ Obj.Field(Args), the field a closure: the field's place is taken before
+  the arguments, and the object is not kept for the call.  As upstream. }
+function TLowerCalls.ProcFieldCall(const AObj: string; AExpr: TASTExpr; ABase: TFieldInfo;
+  AGlobal: Boolean; AField: TFieldInfo; const AName: string; AArgs: TObjectList): TMirOperand;
+var
+  Recv: TMirOperand;
+  RecvType: TTypeDesc;
+  Place: Int;
+begin
+  if (AField = nil) or (AField.TypeDesc = nil) or (AField.TypeDesc.Kind <> tyProcedural) or
+     IsMethodPtr(AField.TypeDesc) then
+    Unsupported('method call ' + AName + ' of a kind not covered');
+  Recv := LowerReceiver(AObj, AExpr, ABase, RecvType, GlobalKind(AGlobal, False));
+  if FOwned or FRecvRecord then
+    Unsupported('call through a closure of something that is not a borrowed object');
+  Place := B.Copy(mtPtr, FieldAddr(Recv, AField));
+  Result := LowerIndirectCall(AField.TypeDesc, AName, False, AArgs, nil, Place);
+end;
+
+{ AMode: 0 a variable, 1 a field named bare in a method, 2 a field of
+  something written.  They differ in upstream, and so here. }
+procedure TLowerCalls.AssignClosure(ADest: Int; AExpr: TASTExpr; AMode: Int);
 var
   S: TMirOperand;
-  SR, S8, D8: Int;
+  SR, S8, D8, Old: Int;
 begin
+  if (AExpr is TFuncCallExpr) or (AExpr is TMethodCallExpr) then
+  begin
+    { what a call returned owns its environment's reference }
+    S := ClosurePlace(AExpr, 'closure assigned from a call of a kind not covered');
+    FOwned := False;
+    SR := B.Copy(mtPtr, S);
+    S8 := B.Binary(moAdd, mtPtr, B.R(SR, mtPtr), B.Imm(8, mtPtr));
+    D8 := B.Binary(moAdd, mtPtr, B.R(ADest, mtPtr), B.Imm(8, mtPtr));
+    if AMode = 1 then
+    begin
+      { copied as from a variable, and given up when the statement ends }
+      HoldEnv(B.Load(mtPtr, B.R(S8, mtPtr)));
+      B.Retain(akClass, B.R(B.Load(mtPtr, B.R(S8, mtPtr)), mtPtr));
+      B.Release(akClass, B.R(B.Load(mtPtr, B.R(D8, mtPtr)), mtPtr));
+      B.Store(mtPtr, B.R(B.Load(mtPtr, B.R(SR, mtPtr)), mtPtr), B.R(ADest, mtPtr));
+      B.Store(mtPtr, B.R(B.Load(mtPtr, B.R(S8, mtPtr)), mtPtr), B.R(D8, mtPtr));
+      Exit;
+    end;
+    if AMode = 2 then
+    begin
+      { written over what the field held, which upstream does not give up }
+      B.Store(mtPtr, B.R(B.Load(mtPtr, B.R(SR, mtPtr)), mtPtr), B.R(ADest, mtPtr));
+      B.Store(mtPtr, B.R(B.Load(mtPtr, B.R(S8, mtPtr)), mtPtr), B.R(D8, mtPtr));
+      Exit;
+    end;
+    Old := B.Load(mtPtr, B.R(D8, mtPtr));
+    B.Store(mtPtr, B.R(B.Load(mtPtr, B.R(SR, mtPtr)), mtPtr), B.R(ADest, mtPtr));
+    B.Store(mtPtr, B.R(B.Load(mtPtr, B.R(S8, mtPtr)), mtPtr), B.R(D8, mtPtr));
+    B.Release(akClass, B.R(Old, mtPtr));
+    Exit;
+  end;
   if AExpr is TNilLiteral then
   begin
     D8 := B.Binary(moAdd, mtPtr, B.R(ADest, mtPtr), B.Imm(8, mtPtr));
@@ -671,7 +819,7 @@ begin
     B.Store(mtPtr, B.Imm(0, mtPtr), B.R(D8, mtPtr));
     Exit;
   end;
-  if (AExpr is TAnonMethodExpr) and not AViaSlot then
+  if (AExpr is TAnonMethodExpr) and (AMode = 0) then
   begin
     FillClosure(ADest, TAnonMethodExpr(AExpr), 'an assignment');
     Exit;
@@ -1040,7 +1188,8 @@ var
   I, Reg, Mark, RMark, VT, Fn, SelfAt: Int;
   Op: TMirOperand;
   Want, Ret: TMirType;
-  RecRet, RecSret, IntfRet: Boolean;
+  RecRet, RecSret, IntfRet, PinPlain: Boolean;
+  CDest: Int;
   OAData, OAHigh: TMirOperand;
   Dest, IDest, WObj, WTab: Int;
   WHeld: Boolean;
@@ -1121,6 +1270,14 @@ begin
     B.Store(mtPtr, B.Imm(0, mtPtr),
       B.R(B.Binary(moAdd, mtPtr, B.R(IDest, mtPtr), B.Imm(8, mtPtr)), mtPtr));
   end;
+  { a routine that takes a string by reference can reach a variable lent to
+    another of its parameters (upstream's ParamsHaveVarString) }
+  PinPlain := False;
+  for I := 0 to ADecl.Params.Count - 1 do
+    if TMethodParam(ADecl.Params.Items[I]).IsVarParam and
+       (TMethodParam(ADecl.Params.Items[I]).ResolvedType <> nil) and
+       TMethodParam(ADecl.Params.Items[I]).ResolvedType.IsString() then
+      PinPlain := True;
   Ops := TObjectList.Create(False);
   Mark := FHeld.Count;
   try
@@ -1201,7 +1358,16 @@ begin
       if Op.Typ <> Want then
         Unsupported('argument conversion in a call to ' + AName);
       if FOwned then
+        HoldTemp(Op, TASTExpr(AArgs.Items[I]).ResolvedType)
+      else if (TMethodParam(ADecl.Params.Items[I]).ResolvedType.Kind = tyString) and
+              (TASTExpr(AArgs.Items[I]).ResolvedType <> nil) and
+              (TASTExpr(AArgs.Items[I]).ResolvedType.Kind = tyString) and
+              PinsStringArg(TASTExpr(AArgs.Items[I]), PinPlain) then
+      begin
+        { a string something else can change: a reference for the call }
+        B.Retain(akString, Dup(Op));
         HoldTemp(Op, TASTExpr(AArgs.Items[I]).ResolvedType);
+      end;
       Ops.Add(Op);
     end;
     if AGlobalSelf <> '' then
@@ -1214,7 +1380,7 @@ begin
       Ops.Insert(SelfAt, ASelf);
     end;
     Ret := mtVoid;
-    if RecRet and not RecSret then
+    if (RecRet and not RecSret) or IsRefProc(ADecl.ResolvedReturnType) then
       Ret := mtI64
     else if (ADecl.ResolvedReturnType <> nil) and (not RecRet) and not IntfRet then
       Ret := OwnedType(ADecl.ResolvedReturnType, 'result');
@@ -1236,9 +1402,26 @@ begin
     end
     else if RecRet and not RecSret then
       B.Store(mtI64, B.R(Reg, mtI64), B.R(Dest, mtPtr));
+    CDest := -1;
+    if IsRefProc(ADecl.ResolvedReturnType) then
+    begin
+      { a closure: its two words go to a place of the frame, this call's own }
+      VT := B.CallHi();
+      Inc(FRecTemps);
+      B.AddSlot('ct' + IntToStr(FRecTemps), 16, 8);
+      CDest := B.SlotAddr('ct' + IntToStr(FRecTemps));
+      B.Store(mtI64, B.R(Reg, mtI64), B.R(CDest, mtPtr));
+      B.Store(mtI64, B.R(VT, mtI64),
+        B.R(B.Binary(moAdd, mtPtr, B.R(CDest, mtPtr), B.Imm(8, mtPtr)), mtPtr));
+    end;
     FlushRecordTemps(RMark);
     DropTemps(Mark);
-    if IntfRet then
+    if CDest >= 0 then
+    begin
+      Result := B.R(CDest, mtPtr);
+      FClosCall := True;
+    end
+    else if IntfRet then
       { the address of the two words, for the assignment that asked }
       Result := B.R(IDest, mtPtr)
     else if RecRet then
@@ -1379,8 +1562,8 @@ begin
   Result := nil;
   FCallOwned := False;
   if ACall.IsProcFieldCall and (ACall.LoweredCall = nil) and (ACall.ProcFieldInfo <> nil) and
-     (IsMethodPtr(ACall.ProcFieldInfo.TypeDesc) or IsRefProc(ACall.ProcFieldInfo.TypeDesc)) and
-     (FSelfReg >= 0) then
+     (ACall.ProcFieldInfo.TypeDesc <> nil) and
+     (ACall.ProcFieldInfo.TypeDesc.Kind = tyProcedural) and (FSelfReg >= 0) then
   begin
     { a field of Self that holds a 'function of object' }
     Result := LowerIndirectCall(ACall.ProcFieldInfo.TypeDesc, ACall.Name, False, ACall.Args,

@@ -124,6 +124,12 @@ type
     FRecTemps: Int;
     FCastOwned: Boolean;          { the cast just lowered carries the
                                     reference its operand's call handed over }
+    FClosCall: Boolean;           { the call just lowered returned a closure,
+                                    in two words of the frame }
+    FPinUnsafe: TStringList;      { locals an argument cannot be lent from
+                                    as they are: address taken, or shared
+                                    with a nested routine (upstream's
+                                    FConstArgUnsafe) }
     FRecLate: string;             { those of them a call with no receiver
                                     written filled: upstream keeps what is
                                     read from such a record to the end of
@@ -191,6 +197,7 @@ type
     procedure GiveBack(const ASlot: string; AKind: TMirArcKind);
     procedure DropTemps(AMark: Int);
     procedure HoldForStatement(AValue: TMirOperand; AType: TTypeDesc);
+    function PinsStringArg(AExpr: TASTExpr; APinPlain: Boolean): Boolean;
     procedure EndFullExpression;
     function SelfValue: TMirOperand;
     function FieldAddr(ABase: TMirOperand; AField: TFieldInfo): TMirOperand;
@@ -563,6 +570,9 @@ begin
 end;
 
 constructor TLowerBase.Create(ADecl: TMethodDecl);
+var
+  Taken: TStringList;
+  I, J: Int;
 begin
   FDecl := ADecl;
   FAppendReach := TStringList.Create();
@@ -570,6 +580,21 @@ begin
   FRecAll := TStringList.Create();
   FAppendReach.CaseSensitive := False;
   CollectReachableLocals(ADecl, FAppendReach);
+  FPinUnsafe := TStringList.Create();
+  FPinUnsafe.CaseSensitive := True;
+  FPinUnsafe.Sorted := True;
+  FPinUnsafe.Duplicates := dupIgnore;
+  if (ADecl <> nil) and (ADecl.Body <> nil) then
+  begin
+    Taken := CollectAddressTaken(ADecl.Body);
+    for I := 0 to Taken.Count - 1 do
+      FPinUnsafe.Add(Taken.Strings[I]);
+    Taken.Free();
+    for I := 0 to ADecl.Body.ProcDecls.Count - 1 do
+      if TMethodDecl(ADecl.Body.ProcDecls.Items[I]).CapturedVars <> nil then
+        for J := 0 to TMethodDecl(ADecl.Body.ProcDecls.Items[I]).CapturedVars.Count - 1 do
+          FPinUnsafe.Add(TMethodDecl(ADecl.Body.ProcDecls.Items[I]).CapturedVars.Strings[J]);
+  end;
   FVarNames := TStringList.Create();
   FVars := TObjectList.Create(True);
   FBreakTo := TStringList.Create();
@@ -603,6 +628,7 @@ begin
   FFreeFmt.Free();
   FFreeExc.Free();
   FAppendReach.Free();
+  FPinUnsafe.Free();
   FRecLive.Free();
   FRecAll.Free();
   FHandlerVars.Free();
@@ -781,6 +807,12 @@ begin
     { its two words are written through a pointer the caller passes first }
     if ADecl.IsExternal then
       Unsupported('result of interface type from external routine ' + ADecl.Name);
+  end
+  else if IsRefProc(ADecl.ResolvedReturnType) then
+  begin
+    { a closure comes back in the two result registers }
+    if ADecl.IsExternal then
+      Unsupported('result of closure type from external routine ' + ADecl.Name);
   end
   else if ADecl.ResolvedReturnType <> nil then
   begin
@@ -1287,6 +1319,35 @@ end;
   access - lives until the whole expression it is part of has been
   evaluated and its value stored: the end of a simple statement, or of the
   condition, bounds or selector of a compound one. }
+{ Whether a string lent to a parameter (const or by value) is given a
+  reference of its own for the call: upstream's ConstStrShape, for a value
+  nobody owns.  A literal and a constant last for ever; a plain variable of
+  the routine keeps its own reference through the call, unless the routine
+  called can reach it (APinPlain: it also takes a string by reference, or
+  its parameters are not known); anything else can be changed under the
+  call -- a module-level variable, a field, what a var parameter names, a
+  variable whose address is taken or that a nested routine shares. }
+function TLowerBase.PinsStringArg(AExpr: TASTExpr; APinPlain: Boolean): Boolean;
+var
+  IE: TIdentExpr;
+begin
+  Result := True;
+  if AExpr is TStringLiteral then
+    Exit(False);
+  if AExpr is TIdentExpr then
+  begin
+    IE := TIdentExpr(AExpr);
+    if IE.IsImplicitSelfMethod or IE.IsConstant then
+      Exit(False);
+    if (not IE.IsGlobal) and (IE.ParamMode = pmNone) and (IE.ImplicitFieldInfo = nil) and
+       (FPinUnsafe.IndexOf(IE.Name) < 0) and
+       not (((FDecl.CapturedVars <> nil) and (FDecl.CapturedVars.IndexOf(IE.Name) >= 0)) or
+            ((FDecl.EnvCaptured <> nil) and (FDecl.EnvCaptured.IndexOf(IE.Name) >= 0)) or
+            ((FDecl.BlockEnvCaptured <> nil) and (FDecl.BlockEnvCaptured.IndexOf(IE.Name) >= 0))) then
+      Exit(APinPlain);
+  end;
+end;
+
 procedure TLowerBase.HoldForStatement(AValue: TMirOperand; AType: TTypeDesc);
 begin
   FStmtHeld.Add(NewTemp(AValue, AType));

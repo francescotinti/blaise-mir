@@ -110,7 +110,7 @@ var
   CapDesc: TTypeDesc;
   CapRef, CapConst: Boolean;
   Outer: TMethodDecl;
-  RecRet, RecSret, IntfRet: Boolean;
+  RecRet, RecSret, IntfRet, ClosRet: Boolean;
   SretReg: Int;
   Body: TBlock;
   V: TLocal;
@@ -136,6 +136,7 @@ begin
   RecRet := False;
   RecSret := False;
   IntfRet := False;
+  ClosRet := False;
   SretReg := -1;
   if (FDecl.ResolvedReturnType <> nil) and (FDecl.ResolvedReturnType.Kind = tyRecord) then
   begin
@@ -152,6 +153,12 @@ begin
   end
   else if IsIntf(FDecl.ResolvedReturnType) then
     IntfRet := True
+  else if IsRefProc(FDecl.ResolvedReturnType) then
+  begin
+    { a closure goes back in the two result registers }
+    ClosRet := True;
+    Ret := mtI64;
+  end
   else if FDecl.ResolvedReturnType <> nil then
     Ret := OwnedType(FDecl.ResolvedReturnType, 'result');
   FRecLive.Clear();
@@ -509,7 +516,11 @@ begin
         { the two words of a closure: nil when the routine starts; the
           frame owns the reference to the environment in the second }
         V.Fields := MirArcKindName(akClass) + ' 8';
-        B.AddRecordSlot('k.' + FVarNames.Strings[I], 16, V.Fields);
+        if ClosRet and (FVarNames.Strings[I] = 'result') then
+          { the result's reference goes to the caller }
+          B.AddSlot('k.' + FVarNames.Strings[I], 16, 8)
+        else
+          B.AddRecordSlot('k.' + FVarNames.Strings[I], 16, V.Fields);
         V.Reg := B.SlotAddr('k.' + FVarNames.Strings[I]);
         V.ByRef := True;
         B.Store(mtPtr, B.Imm(0, mtPtr), B.R(V.Reg, mtPtr));
@@ -677,7 +688,7 @@ begin
       V := TLocal(FVars.Items[I]);
       if (V.Slot <> '') and (V.Slot <> 'result') then
         B.Release(ArcKindOf(V.Desc), SlotValue(V.Slot));
-      if V.Fields <> '' then
+      if (V.Fields <> '') and not (ClosRet and (FVarNames.Strings[I] = 'result')) then
         ReleaseFields(V.Fields, V.Reg);
     end;
     for I := 0 to Params - 1 do
@@ -691,7 +702,16 @@ begin
     { what a statement that jumped away left in the blocks it filled }
     for I := 0 to FRecAll.Count - 1 do
       DropRecordTemp(FRecAll.Strings[I]);
-    if RecRet and (not RecSret) and (FDecl.ResolvedReturnType.RawSize() = 16) then
+    if ClosRet then
+    begin
+      if FindVar('Result').InEnv or not FindVar('Result').ByRef then
+        Unsupported('closure result that a closure shares');
+      K := B.Load(mtI64, B.R(FindVar('Result').Reg, mtPtr));
+      EnvA := B.Load(mtI64, B.R(B.Binary(moAdd, mtPtr, B.R(FindVar('Result').Reg, mtPtr),
+        B.Imm(8, mtPtr)), mtPtr));
+      B.Ret2(B.R(K, mtI64), B.R(EnvA, mtI64));
+    end
+    else if RecRet and (not RecSret) and (FDecl.ResolvedReturnType.RawSize() = 16) then
     begin
       K := B.Load(mtI64, B.R(FindVar('Result').Reg, mtPtr));
       EnvA := B.Load(mtI64, B.R(B.Binary(moAdd, mtPtr, B.R(FindVar('Result').Reg, mtPtr),

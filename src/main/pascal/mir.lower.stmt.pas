@@ -105,7 +105,7 @@ begin
       GlobalKind(AStmt.IsGlobal, AStmt.IsClassAccess));
     if FOwned or ((not FRecvRecord) and not PlaceHolds(RecvType, AStmt.IsClassAccess)) then
       Unsupported('assignment to a closure of something that is not a borrowed object');
-    AssignClosure(B.Copy(mtPtr, FieldAddr(Recv, AStmt.FieldInfo)), AStmt.Expr, True);
+    AssignClosure(B.Copy(mtPtr, FieldAddr(Recv, AStmt.FieldInfo)), AStmt.Expr, 2);
     Exit;
   end;
   if IsIntf(AStmt.FieldInfo.TypeDesc) and (not AStmt.FieldInfo.IsWeak) and
@@ -292,7 +292,7 @@ begin
     begin
       if Field.IsWeak or Field.IsUnretained then
         Unsupported('weak field ' + Field.Name);
-      AssignClosure(B.Copy(mtPtr, FieldAddr(SelfValue(), Field)), AStmt.Expr, True);
+      AssignClosure(B.Copy(mtPtr, FieldAddr(SelfValue(), Field)), AStmt.Expr, 1);
       Exit;
     end;
     if IsIntf(Field.TypeDesc) then
@@ -344,7 +344,7 @@ begin
     if IsRefProc(AStmt.ResolvedLhsType) then
     begin
       { a module-level closure: its two words }
-      AssignClosure(B.Copy(mtPtr, GlobalAddr(AStmt.Name)), AStmt.Expr, False);
+      AssignClosure(B.Copy(mtPtr, GlobalAddr(AStmt.Name)), AStmt.Expr, 0);
       Exit;
     end;
     if IsIntf(AStmt.ResolvedLhsType) then
@@ -400,10 +400,11 @@ begin
     Unsupported('assignment to an unretained variable');
   if IsRefProc(V.Desc) and V.ByRef and (V.Fields <> '') and
      ((AStmt.Expr is TNilLiteral) or (AStmt.Expr is TAnonMethodExpr) or
-      (AStmt.Expr is TIdentExpr) or (AStmt.Expr is TFieldAccessExpr)) then
+      (AStmt.Expr is TIdentExpr) or (AStmt.Expr is TFieldAccessExpr) or
+      (AStmt.Expr is TFuncCallExpr) or (AStmt.Expr is TMethodCallExpr)) then
   begin
     { a closure variable of the routine: its two words }
-    AssignClosure(V.Reg, AStmt.Expr, False);
+    AssignClosure(V.Reg, AStmt.Expr, 0);
     Exit;
   end;
   if IsMethodPtr(V.Desc) then
@@ -754,6 +755,8 @@ var
   Hook: string;
   Target: TASTExpr;
   V: TLocal;
+  FAddr: Int;
+  FInfo: TFieldInfo;
 begin
   if (ACall.Args.Count = 2) and (TASTExpr(ACall.Args.Items[0]).ResolvedType <> nil) and
      (TASTExpr(ACall.Args.Items[0]).ResolvedType.Kind = tyString) then
@@ -765,6 +768,20 @@ begin
     if (Target is TIdentExpr) and (not TIdentExpr(Target).IsGlobal) and
        (not TIdentExpr(Target).IsImplicitSelf) then
       V := FindVar(TIdentExpr(Target).Name);
+    if (V = nil) and IsFieldPlace(Target) then
+    begin
+      { a field: the string it holds, the length, and what comes back
+        takes its place }
+      FAddr := B.Copy(mtPtr, FieldPlace(Target, 'SetLength of a string', FInfo));
+      if (FInfo = nil) or (FInfo.TypeDesc = nil) or (FInfo.TypeDesc.Kind <> tyString) or
+         FInfo.IsWeak or FInfo.IsUnretained then
+        Unsupported('SetLength of a string that is not a local');
+      P := B.R(B.Load(mtPtr, B.R(FAddr, mtPtr)), mtPtr);
+      N := LowerInt(TASTExpr(ACall.Args.Items[1]), 'SetLength');
+      New := B.Call('_StringSetLength', mtPtr, [P, N]);
+      StoreAt(B.R(FAddr, mtPtr), FInfo.TypeDesc, FreshString(New), True, False, 'SetLength');
+      Exit;
+    end;
     if V = nil then
       Unsupported('SetLength of a string that is not a local');
     P := ReadVar(V);
@@ -1804,8 +1821,8 @@ begin
     if Call.IsProcFieldCall then
     begin
       { a field of Self that holds a routine and what it runs on }
-      if (Call.ProcFieldInfo = nil) or (FSelfReg < 0) or
-         not (IsMethodPtr(Call.ProcFieldInfo.TypeDesc) or IsRefProc(Call.ProcFieldInfo.TypeDesc)) then
+      if (Call.ProcFieldInfo = nil) or (FSelfReg < 0) or (Call.ProcFieldInfo.TypeDesc = nil) or
+         (Call.ProcFieldInfo.TypeDesc.Kind <> tyProcedural) then
         Unsupported('indirect call ' + Call.Name);
       Cond := LowerIndirectCall(Call.ProcFieldInfo.TypeDesc, Call.Name, False, Call.Args,
         Call.ProcFieldInfo);
@@ -1883,10 +1900,21 @@ begin
     end;
     if MS.IsGlobal and (MS.IsStaticCall or MS.IsImplicitSelf) then
       Unsupported('member of a global variable');
-    if (MS.LoweredCall <> nil) or MS.IsBuiltinToString or MS.IsMetaclassDispatch or
-       MS.IsProcFieldCall then
+    if (MS.LoweredCall <> nil) or MS.IsBuiltinToString or MS.IsMetaclassDispatch then
       Unsupported('method call ' + MS.Name + ' of a kind not covered');
-    if (MS.ResolvedClassType <> nil) and (MS.ResolvedClassType.Kind = tyInterface) then
+    if MS.IsProcFieldCall then
+    begin
+      { Obj.Field(Args), the field a closure }
+      Base := nil;
+      if MS.IsImplicitSelf then
+        Base := MS.ImplicitBaseInfo;
+      Cond := ProcFieldCall(MS.ObjectName, MS.ObjExpr, Base, MS.IsGlobal, MS.ProcFieldInfo,
+        MS.Name, MS.Args);
+      if (Cond <> nil) and (MS.ProcFieldInfo <> nil) and
+         IsManaged(TProceduralTypeDesc(MS.ProcFieldInfo.TypeDesc).ReturnType) then
+        B.Release(ArcKindOf(TProceduralTypeDesc(MS.ProcFieldInfo.TypeDesc).ReturnType), Cond);
+    end
+    else if (MS.ResolvedClassType <> nil) and (MS.ResolvedClassType.Kind = tyInterface) then
     begin
       if MS.IsImplicitSelf and (MS.ImplicitBaseInfo = nil) then
         Unsupported('interface call on a field');
