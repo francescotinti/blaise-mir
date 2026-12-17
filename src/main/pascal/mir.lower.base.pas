@@ -47,6 +47,9 @@ type
     { The table of methods upstream's body of ARoutine gives the objects it
       turns into interface values; '' unless it names exactly one. }
     function ItabHook(const ARoutine: string): string; virtual;
+    { The table of methods the class AClass answers the interface AIntf
+      with, in the routine ARoutine; '' when it is not certain. }
+    function ItabFor(AClass, AIntf: TTypeDesc; const ARoutine: string): string; virtual;
     { The label of the thread variable AName, '' unless exactly one label
       can be it. }
     function ThreadLabel(const AName, ARoutine: string): string; virtual;
@@ -1694,6 +1697,11 @@ end;
 function TMirEnv.ItabHook(const ARoutine: string): string;
 begin
   Result := '';
+end;
+
+function TMirEnv.ItabFor(AClass, AIntf: TTypeDesc; const ARoutine: string): string;
+begin
+  Result := Self.ItabHook(ARoutine);
 end;
 
 function TMirEnv.OwnElemHook(AElem: TTypeDesc): string;

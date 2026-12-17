@@ -1453,3 +1453,15 @@ Un valore che nomina una stringa chiede l'etichetta a un `TDataStrings`: nel con
 Confronto (`tests/data.sh`): 124 programmi (i 121 di prova, le due suite, il compilatore), 19040 blocchi uguali a quelli di upstream, nessuno diverso. Le etichette di upstream che qui nessuno scrive sono solo di quattro famiglie, tutte sue: il suo pool di stringhe (`__s<n>`), le aree di lavoro del suo `main` senza frame (`_exc_frame_<n>`, `_pendrel_<n>`, `_jset_scratch_<n>`, `_sacall_<n>`) e i suoi `__DynElems_<n>`. Nessuna serve al codice generato dall'IR.
 
 Fuori dalle routine e dai blocchi con etichetta, nel testo di upstream restano: la tabella di unwind (già riscritta da noi), le direttive di sezione, `.note.GNU-stack` e la sezione `.blaise.imports`.
+
+## 80. Parte 5, preparazione: censimento delle routine, legature, etichette (17 dicembre 2026)
+
+Per scrivere il modulo senza il testo di upstream bisogna sapere, senza guardarlo, tre cose che finora si leggevano da lì. Ora si calcolano dalle dichiarazioni e si confrontano con il testo:
+
+- **quali routine esistono e come sono legate.** A ogni routine che la visita incontra, `MirHave` dice il simbolo, la legatura attesa (`.globl`, `.weak`, nessuna) e se ha posto nella tabella di unwind. Regole: metodi, istanze generiche e routine del programma sono legate; una routine dell'implementation di una unit lo è solo se l'interfaccia ne dichiara il nome; le annidate no; `.weak` per le istanze generiche e per le unit senza prefisso (runtime), `.globl` altrimenti; `_FieldCleanup_*`, `_init`/`_fini`, `main`, teardown, `_tvf_*` e `*_release` hanno ciascuno la sua. Righe del rapporto: `extra` (attesa, assente nel testo), `headd` (legata diversamente).
+- **l'etichetta di una variabile.** `RuleLabel` la dà dal nome e dalla unit (`__pv_` per l'omonimia con una routine del programma, le due metà `_obj`/`_itab` di un'interfaccia, le statiche); `TAsmEnv.Checked` la confronta con quella trovata nel testo (`labeld`).
+- **la tabella di un'interfaccia per una classe**: `itab_<classe>_<interfaccia>` dal tipo di destinazione (`TMirEnv.ItabFor`), invece di cercare l'unico `itab_` nominato dal corpo di upstream.
+
+Inoltre `main` decide la chiamata a `_UnwindInit` da `GNoUnwindTables` e quella a `_LeakTrackerEnable` dalle opzioni, non più dal testo.
+
+`tests/data.sh` ora esige anche: nessuna routine legata diversamente, nessuna attesa e assente, nessuna etichetta diversa. Su 124 programmi: 35483 routine legate come le lega upstream, 8572 etichette di variabile date dalla regola come nel testo; zero differenze.

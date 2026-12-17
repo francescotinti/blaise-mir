@@ -19,7 +19,7 @@ type
     procedure LowerSetLength(ACall: TProcCall);
     function IsRecordCall(AExpr: TASTExpr): Boolean;
     function CallAliasesDest(AExpr: TASTExpr; const AName: string; AIsGlobal: Boolean): Boolean;
-    procedure AssignIntf(AObj, ATab: Int; AExpr: TASTExpr; ACallOk: Boolean);
+    procedure AssignIntf(AObj, ATab: Int; AExpr: TASTExpr; ACallOk: Boolean; AIntf: TTypeDesc);
     procedure CallInto(AAddr: TMirOperand; ACall: TASTExpr);
     procedure CallViaTemp(AAddr: TMirOperand; AType: TTypeDesc; ACall: TASTExpr);
     procedure LowerWrite(ACall: TProcCall; ANewline: Boolean);
@@ -122,7 +122,8 @@ begin
     if FOwned or ((not FRecvRecord) and not PlaceHolds(RecvType, AStmt.IsClassAccess)) then
       Unsupported('assignment to an interface of something that is not a borrowed object');
     ArrR := B.Copy(mtPtr, FieldAddr(Recv, AStmt.FieldInfo));
-    AssignIntf(ArrR, B.Binary(moAdd, mtPtr, B.R(ArrR, mtPtr), B.Imm(8, mtPtr)), AStmt.Expr, True);
+    AssignIntf(ArrR, B.Binary(moAdd, mtPtr, B.R(ArrR, mtPtr), B.Imm(8, mtPtr)), AStmt.Expr, True,
+      AStmt.FieldInfo.TypeDesc);
     Exit;
   end;
   if IsPlainStaticArray(AStmt.FieldInfo.TypeDesc) and IsPlainStaticArray(AStmt.Expr.ResolvedType) and
@@ -209,7 +210,8 @@ end;
     an object: the first word takes it as a variable of the object's class
       would, the second the table of the methods that class answers the
       interface with. }
-procedure TLowerStmt.AssignIntf(AObj, ATab: Int; AExpr: TASTExpr; ACallOk: Boolean);
+procedure TLowerStmt.AssignIntf(AObj, ATab: Int; AExpr: TASTExpr; ACallOk: Boolean;
+  AIntf: TTypeDesc);
 var
   Sym: string;
   Mark, SObj, STab, O, T: Int;
@@ -258,7 +260,7 @@ begin
     Unsupported('interface variable given something that is not an object');
   Sym := '';
   if FEnv <> nil then
-    Sym := FEnv.ItabHook(FFunc.Name);
+    Sym := FEnv.ItabFor(AExpr.ResolvedType, AIntf, FFunc.Name);
   if Sym = '' then
     Unsupported('interface variable whose table of methods is not certain');
   Value := LowerExpr(AExpr);
@@ -307,7 +309,8 @@ begin
       if Field.IsWeak or Field.IsUnretained then
         Unsupported('weak field ' + Field.Name);
       Mark := B.Copy(mtPtr, FieldAddr(SelfValue(), Field));
-      AssignIntf(Mark, B.Binary(moAdd, mtPtr, B.R(Mark, mtPtr), B.Imm(8, mtPtr)), AStmt.Expr, True);
+      AssignIntf(Mark, B.Binary(moAdd, mtPtr, B.R(Mark, mtPtr), B.Imm(8, mtPtr)), AStmt.Expr, True,
+        Field.TypeDesc);
       Exit;
     end;
     if Field.IsWeak then
@@ -363,7 +366,8 @@ begin
     begin
       { a module-level interface: a label for each of its two words }
       Mark := B.Copy(mtPtr, GlobalAddr(AStmt.Name + '_obj'));
-      AssignIntf(Mark, B.Copy(mtPtr, GlobalAddr(AStmt.Name + '_itab')), AStmt.Expr, True);
+      AssignIntf(Mark, B.Copy(mtPtr, GlobalAddr(AStmt.Name + '_itab')), AStmt.Expr, True,
+        AStmt.ResolvedLhsType);
       Exit;
     end;
     if IsRecordCall(AStmt.Expr) and not CallAliasesDest(AStmt.Expr, AStmt.Name, True) then
@@ -431,7 +435,7 @@ begin
     if not V.ByRef then
       Unsupported('assignment to an interface that is not a variable of this routine');
     AssignIntf(V.Reg, B.Binary(moAdd, mtPtr, B.R(V.Reg, mtPtr), B.Imm(8, mtPtr)), AStmt.Expr,
-      V.Fields <> '');
+      V.Fields <> '', V.Desc);
     Exit;
   end;
   Tail := InPlaceAppendTail(AStmt, FAppendReach);

@@ -116,6 +116,9 @@ type
     function DataBlock(const AName: string): string;
     { The global labels that head no routine, in order.  The caller frees it. }
     function OtherLabels: TStringList;
+    { The directive that binds the routine AName in upstream's text:
+      '.globl', '.weak', or '' for a routine only this text sees. }
+    function HeadOf(const AName: string): string;
     procedure ReplaceRoutine(const AName: string; ABody: TStringList; AUnwind: TUnwRoutine);
     { A routine upstream's text does not have, put after all of it.  Its
       body owns nothing an unwinding would have to clean. }
@@ -721,6 +724,26 @@ begin
   FLabelSec.TryGetValue(AName, Result);
   for N := First to Last do
     Result := Result + #10 + FLines.Strings[N];
+end;
+
+function TAsmModule.HeadOf(const AName: string): string;
+var
+  R: TAsmRoutine;
+  I: Int;
+  L: string;
+begin
+  Result := '';
+  R := Find(AName);
+  if R = nil then
+    Exit;
+  for I := R.FirstLine to R.LabelLine - 1 do
+  begin
+    L := FLines.Strings[I];
+    if L = '.globl ' + AName then
+      Result := '.globl'
+    else if L = '.weak ' + AName then
+      Result := '.weak';
+  end;
 end;
 
 function TAsmModule.OtherLabels: TStringList;

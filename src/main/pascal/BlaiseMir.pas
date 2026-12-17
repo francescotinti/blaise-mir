@@ -22,7 +22,7 @@ uses
   blaise.codegen, blaise.codegen.target, blaise.codegen.driver,
   blaise.codegen.native.driver,
   uUnitLoader, uUnitInterface, uUnitInterfaceIO, uSemanticExport,
-  uConfig, uToolchain, uDebugOPDF, uDebugFacts,
+  uConfig, uToolchain, uDebugOPDF, uDebugFacts, uUnwindFacts,
   mir.splice, mir.unwind, mir.data, mir.instr, mir.print, mir.verify, mir.lower.base, mir.lower, mir.synth, mir.homes, mir.live, mir.arc, mir.emit.x86_64;
 
 procedure Fail(const AMsg: string);
@@ -138,6 +138,18 @@ end;
 
 var
   MirEnabled, EmitMir, MirReport, MirSymbols: Boolean;
+  MirProgramName: string;
+  MirHeadSame, MirExtra, MirHeadDiff: Int;
+  MirDebugMode: Boolean;          { the option that turns leak tracking on }
+  MirCurUnit: string;             { the module whose routines are being lowered }
+  MirOwnVars: TStringList;        { 'unit|name' for each variable a module declares }
+  MirClash: TStringList;          { the program's variables named like one of its routines }
+  MirProgSym: TSymbolTable;
+  MirLabelSame, MirLabelDiff: Int;
+  MirLabelSeen: TStringList;
+  MirData: TDataWriter;           { the module's data, written from the declarations }
+  MirDataFault: string;           { why it could not be written }
+  MirPool: TUpstreamStrings;   { routines expected that upstream's text lacks; bound differently }
   MirDataShow: Boolean;   { --mir-data: the report names the data labels and shows the differences }
   MirMakes: Boolean;                { build the routines no declaration stands for }
   MirOnly: string;
@@ -164,9 +176,11 @@ type
     function ElemHookFor(const ARoutine, AShape: string): string; override;
     function OwnElemHook(AElem: TTypeDesc): string; override;
     function ItabHook(const ARoutine: string): string; override;
+    function ItabFor(AClass, AIntf: TTypeDesc; const ARoutine: string): string; override;
     function ThreadLabel(const AName, ARoutine: string): string; override;
   private
     function LabelOf(const AName, ARoutine: string; AThread: Boolean): string;
+    function Checked(const AName, ARoutine: string; AThread: Boolean): string;
   end;
 
 var
@@ -180,6 +194,93 @@ var
 
 { A literal of the program's own pool; upstream's when the routines no
   declaration stands for are left to it. }
+type
+  { the pool upstream's text holds, for laying a block beside upstream's }
+  TUpstreamStrings = class(TDataStrings)
+  public
+    Module: TAsmModule;
+    function LabelOf(const AValue: string): string; override;
+  end;
+
+function TUpstreamStrings.LabelOf(const AValue: string): string;
+begin
+  Result := Module.StringLabel(AValue);
+end;
+
+{ The label of the module-level variable AName as the module being lowered
+  sees it: its own variable first (the program's, under a label of its own
+  when a routine has the name), else the one the symbol table gives the
+  name to, behind its unit's name; '' when the name is no such variable. }
+function RuleVarLabel(const AName: string): string;
+var
+  Sym: TSymbol;
+begin
+  Result := '';
+  if MirOwnVars = nil then
+    Exit;
+  if SameText(MirCurUnit, MirProgramName) and (MirClash.IndexOf(AName) >= 0) then
+    Exit('__pv_' + AName);
+  if MirOwnVars.IndexOf(MirCurUnit + '|' + AName) >= 0 then
+  begin
+    if SameText(MirCurUnit, MirProgramName) then
+      Exit(AName);
+    Exit(MangleUnitPrefix(MirCurUnit) + AName);
+  end;
+  if MirProgSym = nil then
+    Exit;
+  Sym := MirProgSym.Lookup(AName);
+  if (Sym <> nil) and (Sym.Kind = skVariable) and (Sym.OwningUnit <> '') then
+  begin
+    if SameText(Sym.OwningUnit, MirProgramName) then
+      Exit(AName);
+    Result := MangleUnitPrefix(Sym.OwningUnit) + AName;
+  end;
+end;
+
+{ The same for a name that may be one half of an interface variable (the
+  variable's name and _obj or _itab), or the finished label of a variable
+  a class or record declares for itself. }
+function RuleLabel(const AName: string): string;
+var
+  N: Int;
+begin
+  Result := RuleVarLabel(AName);
+  if Result <> '' then
+    Exit;
+  N := Length(AName);
+  if (N > 4) and (Copy(AName, N - 4, 4) = '_obj') then
+  begin
+    Result := RuleVarLabel(Copy(AName, 0, N - 4));
+    if Result <> '' then
+      Exit(Result + '_obj');
+  end;
+  if (N > 5) and (Copy(AName, N - 5, 5) = '_itab') then
+  begin
+    Result := RuleVarLabel(Copy(AName, 0, N - 5));
+    if Result <> '' then
+      Exit(Result + '_itab');
+  end;
+  if (MirData <> nil) and MirData.Has(AName) then
+    Result := AName;
+end;
+
+procedure NoteVars(ABlock: TBlock; const AUnit: string);
+var
+  I, J: Int;
+  VD: TVarDecl;
+begin
+  if ABlock = nil then
+    Exit;
+  for I := 0 to ABlock.Decls.Count - 1 do
+  begin
+    VD := TVarDecl(ABlock.Decls.Items[I]);
+    if VD.ResolvedType = nil then
+      Continue;
+    for J := 0 to VD.Names.Count - 1 do
+      MirOwnVars.Add(AUnit + '|' + VD.Names.Strings[J]);
+  end;
+end;
+
 function TAsmEnv.StringLabel(const AValue: string): string;
 begin
   if MirOwnHooks then
@@ -195,12 +296,39 @@ end;
   is called that. }
 function TAsmEnv.GlobalLabel(const AName, ARoutine: string): string;
 begin
-  Result := Self.LabelOf(AName, ARoutine, False);
+  Result := Self.Checked(AName, ARoutine, False);
 end;
 
 function TAsmEnv.ThreadLabel(const AName, ARoutine: string): string;
 begin
-  Result := Self.LabelOf(AName, ARoutine, True);
+  Result := Self.Checked(AName, ARoutine, True);
+end;
+
+{ The label found by looking at upstream's text, with the one the rule
+  gives laid beside it for the report. }
+function TAsmEnv.Checked(const AName, ARoutine: string; AThread: Boolean): string;
+var
+  Rule, Key: string;
+begin
+  Result := Self.LabelOf(AName, ARoutine, AThread);
+  Rule := RuleLabel(AName);
+  if (Rule <> '') and ((not Module.HasLabel(Rule)) or (Module.Find(Rule) <> nil) or
+     (Module.IsThreadLabel(Rule) <> AThread)) then
+    Rule := '';
+  if Rule = Result then
+  begin
+    if Result <> '' then
+      Inc(MirLabelSame);
+    Exit;
+  end;
+  Inc(MirLabelDiff);
+  Key := AName + ' in ' + ARoutine;
+  if MirReport and (MirLabelSeen <> nil) and (MirLabelSeen.IndexOf(Key) < 0) then
+  begin
+    MirLabelSeen.Add(Key);
+    WriteLn(StdErr, 'labeld ', Key, ' (', MirCurUnit, '): "', Rule, '" by rule, "', Result,
+      '" from the assembly');
+  end;
 end;
 
 { AThread: a thread variable's label is wanted, and no other will do; else
@@ -289,6 +417,81 @@ end;
 function TAsmEnv.ItabHook(const ARoutine: string): string;
 begin
   Result := Module.OnlySymbolIn(ARoutine, 'itab_');
+end;
+
+{ Whether upstream's text has the routine ASym, which the walk expects and
+  would bind with ABind ('.globl', '.weak', '' for none).  The report counts
+  the routines expected and absent, and those bound another way: with none
+  of either, the walk alone says which routines a module has. }
+function MirHave(AModule: TAsmModule; const ASym, ABind: string; AFramed: Boolean): Boolean;
+begin
+  Result := AModule.Find(ASym) <> nil;
+  if not Result then
+  begin
+    Inc(MirExtra);
+    if MirReport then
+      WriteLn(StdErr, 'extra ', ASym);
+    Exit;
+  end;
+  if AModule.HeadOf(ASym) <> ABind then
+  begin
+    Inc(MirHeadDiff);
+    if MirReport then
+      WriteLn(StdErr, 'headd ', ASym, ': "', ABind, '" here, "', AModule.HeadOf(ASym), '" upstream');
+  end
+  else if (AModule.Find(ASym).StartLbl <> '') <> AFramed then
+  begin
+    Inc(MirHeadDiff);
+    if MirReport then
+      WriteLn(StdErr, 'headd ', ASym, ': in the unwind table for one and not the other');
+  end
+  else
+    Inc(MirHeadSame);
+end;
+
+{ How a routine with a body is bound: not at all when only its own module
+  calls it; weakly when every object that uses it carries a copy (an
+  instance of something generic, a routine of a unit whose symbols have no
+  unit name). }
+function RoutineBind(ADecl: TMethodDecl; const ASym: string; AExported: Boolean): string;
+begin
+  Result := '';
+  if not AExported then
+    Exit;
+  if (Pos('<', ADecl.OwnerTypeName) >= 0) or (Pos('<', ADecl.Name) >= 0) or
+     ((ADecl.OwningUnit <> '') and IsUnmangledUnit(ADecl.OwningUnit) and (ASym <> '_start')) then
+    Result := '.weak'
+  else
+    Result := '.globl';
+end;
+
+{ The table is named after the class and the interface; the one upstream's
+  body names, when it names one, is laid beside for the report. }
+function TAsmEnv.ItabFor(AClass, AIntf: TTypeDesc; const ARoutine: string): string;
+var
+  Rule: string;
+begin
+  Result := Module.OnlySymbolIn(ARoutine, 'itab_');
+  Rule := '';
+  if (MirData <> nil) and (AClass <> nil) and (AIntf <> nil) and (AClass.Kind = tyClass) and
+     (AIntf.Kind = tyInterface) then
+  begin
+    Rule := 'itab_' + ClassTypeSym(MirProgramName, AClass) + '_' +
+      ClassTypeSym(MirProgramName, AIntf);
+    if not MirData.Has(Rule) then
+      Rule := '';
+  end;
+  if Result = '' then
+    Exit(Rule);
+  if Rule = Result then
+    Inc(MirLabelSame)
+  else
+  begin
+    Inc(MirLabelDiff);
+    if MirReport then
+      WriteLn(StdErr, 'labeld the interface table in ', ARoutine, ': "', Rule, '" by rule, "',
+        Result, '" from the assembly');
+  end;
 end;
 
 function TAsmEnv.HasSymbol(const AName: string): Boolean;
@@ -387,14 +590,19 @@ end;
 { The cleanup of a class, or of the record of variables a routine shares
   with its closures, when upstream emitted one under this name here. }
 procedure MirCleanup(const AStem: string; AType: TRecordTypeDesc; AModule: TAsmModule;
-  ACPU: TTargetCPU);
+  ACPU: TTargetCPU; AWeak: Boolean);
 var
-  Sym, Destroy: string;
+  Sym, Destroy, B: string;
 begin
   if (not MirMakes) or (MirOnly <> '') then
     Exit;
   Sym := '_FieldCleanup_' + AStem;
-  if (MirWalked.IndexOf(Sym) >= 0) or (AModule.Find(Sym) = nil) then
+  if MirWalked.IndexOf(Sym) >= 0 then
+    Exit;
+  B := '.globl';
+  if AWeak then
+    B := '.weak';
+  if not MirHave(AModule, Sym, B, False) then
     Exit;
   MirWalked.Add(Sym);
   Destroy := CleanupDestroySymbol(AType);
@@ -404,21 +612,11 @@ end;
 { The stem of a class's symbols: behind its unit's name when the unit
   declares it, as upstream has it; found by asking which was emitted. }
 function CleanupStem(AType: TTypeDesc; AModule: TAsmModule): string;
-var
-  I: Int;
 begin
-  Result := '';
-  if (AType.OwningUnit <> '') and (Pos('<', AType.Name) < 0) then
-  begin
-    for I := 0 to Length(AType.OwningUnit) - 1 do
-      if Copy(AType.OwningUnit, I, 1) = '.' then
-        Result := Result + '_'
-      else
-        Result := Result + Copy(AType.OwningUnit, I, 1);
-    Result := Result + '_' + CodegenMangle(AType.Name);
-  end;
-  if (Result = '') or (AModule.Find('_FieldCleanup_' + Result) = nil) then
-    Result := CodegenMangle(AType.Name);
+  if Pos('<', AType.Name) >= 0 then
+    Result := CodegenMangle(AType.Name)
+  else
+    Result := ClassOwnerPrefix(MirProgramName, AType.OwningUnit) + CodegenMangle(AType.Name);
 end;
 
 procedure MirLeft(const AName, AWhy: string);
@@ -432,14 +630,14 @@ end;
   after, take the place of upstream's routine APlan names.  False when the
   routine stays upstream's. }
 function MirSectionBody(APlan: TSectionPlan; AStmts: TObjectList; AModule: TAsmModule;
-  ACPU: TTargetCPU): Boolean;
+  ACPU: TTargetCPU; const ABind: string): Boolean;
 var
   Env: TAsmEnv;
   Fn: TMirFunction;
   Why: string;
 begin
   Result := False;
-  if AModule.Find(APlan.Name) = nil then
+  if not MirHave(AModule, APlan.Name, ABind, APlan.IsMain) then
     Exit;
   MirWalked.Add(APlan.Name);
   Why := '';
@@ -464,6 +662,14 @@ begin
   end;
   MirInstall(Fn, AModule, ACPU);
   Result := AModule.Find(APlan.Name).Replaced;
+end;
+
+function UnitBind(const AUnit: string): string;
+begin
+  if IsUnmangledUnit(AUnit) then
+    Result := '.weak'
+  else
+    Result := '.globl';
 end;
 
 function UnitSymbol(const AUnit: string): string;
@@ -613,7 +819,7 @@ procedure MirStaticReleases(AInstances, ARecInstances: TObjectList; AModule: TAs
         Continue;
       N := F.ClassVarEmitName;
       T := F.ResolvedType;
-      if (AModule.Find(N + '_release') = nil) or (MirWalked.IndexOf(N + '_release') >= 0) then
+      if (MirWalked.IndexOf(N + '_release') >= 0) or not MirHave(AModule, N + '_release', '.weak', False) then
         Continue;
       MirWalked.Add(N + '_release');
       Plan := TSectionPlan.Create(N + '_release', False);
@@ -665,8 +871,7 @@ procedure MirThreadFinis(ABlock: TBlock; const AUnit: string; AModule: TAsmModul
 var
   I, J, K: Int;
   VD: TVarDecl;
-  Cand: array[0..1] of string;
-  Lbl: string;
+  Lbl, Sym: string;
 begin
   if (ABlock = nil) or (not MirMakes) or (MirOnly <> '') then
     Exit;
@@ -678,30 +883,27 @@ begin
       Continue;
     for J := 0 to VD.Names.Count - 1 do
     begin
-      { the label upstream gave the variable: behind its unit's name, or
-        bare for the program's and the runtime's }
+      { the variable's label: behind its unit's name, bare for the
+        program's and the runtime's, and one of its own for a program
+        variable named like one of the program's routines }
       if AUnit <> '' then
-      begin
-        Cand[0] := MangleUnitPrefix(AUnit) + VD.Names.Strings[J];
-        Cand[1] := VD.Names.Strings[J];
-      end
+        Lbl := MangleUnitPrefix(AUnit) + VD.Names.Strings[J]
       else
       begin
-        Cand[0] := VD.Names.Strings[J];
-        Cand[1] := '__pv_' + VD.Names.Strings[J];
+        Lbl := VD.Names.Strings[J];
+        for K := 0 to ABlock.ProcDecls.Count - 1 do
+          if (TMethodDecl(ABlock.ProcDecls.Items[K]).OwnerTypeName = '') and
+             SameText(TMethodDecl(ABlock.ProcDecls.Items[K]).Name, VD.Names.Strings[J]) then
+            Lbl := '__pv_' + VD.Names.Strings[J];
       end;
-      for K := 0 to 1 do
-        if (AModule.Find('_tvf_' + Cand[K]) <> nil) and
-           (MirWalked.IndexOf('_tvf_' + Cand[K]) < 0) then
-        begin
-          MirWalked.Add('_tvf_' + Cand[K]);
-          Lbl := Cand[K];
-          if VD.ResolvedType.Kind = tyInterface then
-            Lbl := Lbl + '_obj';
-          MirInstall(SynthThreadFini('_tvf_' + Cand[K], Lbl, VD.ResolvedType, VD.IsWeak,
-            VD.IsUnretained), AModule, ACPU);
-          Break;
-        end;
+      Sym := '_tvf_' + Lbl;
+      if (MirWalked.IndexOf(Sym) >= 0) or not MirHave(AModule, Sym, '', False) then
+        Continue;
+      MirWalked.Add(Sym);
+      if VD.ResolvedType.Kind = tyInterface then
+        Lbl := Lbl + '_obj';
+      MirInstall(SynthThreadFini(Sym, Lbl, VD.ResolvedType, VD.IsWeak, VD.IsUnretained),
+        AModule, ACPU);
     end;
   end;
 end;
@@ -726,13 +928,14 @@ begin
       for I := 0 to AUnits.Count - 1 do
       begin
         U := TUnit(AUnits.Items[I]);
+        MirCurUnit := U.Name;
         if UnitNeedsInit(U) then
         begin
           Inits.Add(UnitSymbol(U.Name) + '_init');
           Plan := TSectionPlan.Create(UnitSymbol(U.Name) + '_init', False);
           try
             PlanStaticRegistrations(Plan, U.GenericInstances, U.GenericRecordInstances);
-            MirSectionBody(Plan, U.InitStmts, AModule, ATarget.CPU);
+            MirSectionBody(Plan, U.InitStmts, AModule, ATarget.CPU, UnitBind(U.Name));
           finally
             Plan.Free();
           end;
@@ -744,7 +947,7 @@ begin
           try
             if PlanBlockReleases(Plan, U.IntfBlock, Plan.Name, True, AModule) and
                PlanBlockReleases(Plan, U.ImplBlock, Plan.Name, True, AModule) then
-              MirSectionBody(Plan, U.FinalStmts, AModule, ATarget.CPU)
+              MirSectionBody(Plan, U.FinalStmts, AModule, ATarget.CPU, UnitBind(U.Name))
             else if AModule.Find(Plan.Name) <> nil then
               MirLeft(Plan.Name, 'a variable whose label is not certain');
           finally
@@ -755,27 +958,32 @@ begin
 
     { main: the runtime is set up, every unit initialised in order, the
       teardown handed over; then the program's statements }
+    MirCurUnit := AProg.Name;
     Plan := TSectionPlan.Create('main', True);
     Tear := TSectionPlan.Create('blaise_program_teardown', False);
     try
       Plan.AddCallArgs(Plan.Pre, '_SetArgs');
       Plan.AddCall(Plan.Pre, '_BlaiseInit');
-      if AModule.RoutineNames('main', '_UnwindInit') then
+      if AModule.RoutineNames('main', '_UnwindInit') <> (not GNoUnwindTables) then
+        MirLeft('main', 'whether the unwind tables are handed over is not what the options say')
+      else if AModule.RoutineNames('main', '_LeakTrackerEnable') <> MirDebugMode then
+        MirLeft('main', 'whether leaks are tracked is not what the options say');
+      if not GNoUnwindTables then
         Plan.AddCallSyms(Plan.Pre, '_UnwindInit', '__start_blaise_unwind', '__stop_blaise_unwind');
       Plan.AddCall(Plan.Pre, PlatformLayoutInitSym(ATarget));
       for I := 0 to Inits.Count - 1 do
         Plan.AddCall(Plan.Pre, Inits.Strings[I]);
       PlanStaticRegistrations(Plan, AProg.GenericInstances, AProg.GenericRecordInstances);
       Plan.AddCallSyms(Plan.Pre, '_SetProgramTeardown', Tear.Name, '');
-      if AModule.RoutineNames('main', '_LeakTrackerEnable') then
+      if MirDebugMode then
         Plan.AddCall(Plan.Pre, '_LeakTrackerEnable');
       Plan.AddCall(Plan.Post, '_RunProgramTeardown');
-      MainOurs := MirSectionBody(Plan, AProg.Block.Stmts, AModule, ATarget.CPU);
+      MainOurs := MirSectionBody(Plan, AProg.Block.Stmts, AModule, ATarget.CPU, '.globl');
 
       { the teardown: the main thread's thread variables, the program's
         own variables, each unit's end last initialised first, the static
         variables of generic instances }
-      if AModule.Find(Tear.Name) <> nil then
+      if MirHave(AModule, Tear.Name, '', False) then
       begin
         MirWalked.Add(Tear.Name);
         Tear.AddCall(Tear.Pre, '_ThreadVarsRelease');
@@ -818,48 +1026,24 @@ begin
   end;
 end;
 
-type
-  { the pool upstream's text holds, for laying a block beside upstream's }
-  TUpstreamStrings = class(TDataStrings)
-  public
-    Module: TAsmModule;
-    function LabelOf(const AValue: string): string; override;
-  end;
-
-function TUpstreamStrings.LabelOf(const AValue: string): string;
-begin
-  Result := Module.StringLabel(AValue);
-end;
-
 { Write the data of the classes and interfaces from the declarations and lay
   each block beside upstream's: the report says which are the same, which
   differ, and which labels of upstream's text nothing here writes yet. }
-procedure MirDataCheck(AProg: TProgram; AUnits: TObjectList; AModule: TAsmModule);
+procedure MirDataCheck(AModule: TAsmModule);
 var
   W: TDataWriter;
-  Pool: TUpstreamStrings;
   Others: TStringList;
   I, Same, Differ, Absent, Unwritten: Int;
   Theirs: string;
 begin
-  W := TDataWriter.Create(AProg.Name, AProg.SymbolTable);
-  Pool := TUpstreamStrings.Create();
-  Pool.Module := AModule;
-  W.Strings := Pool;
+  W := MirData;
+  if W = nil then
+  begin
+    WriteLn(StdErr, 'dataf ', MirDataFault);
+    Exit;
+  end;
   Others := nil;
   try
-    try
-      if AUnits <> nil then
-        for I := 0 to AUnits.Count - 1 do
-          W.AddUnit(TUnit(AUnits.Items[I]));
-      W.AddProgram(AProg);
-    except
-      on E: Exception do
-      begin
-        WriteLn(StdErr, 'dataf ', E.Message);
-        Exit;
-      end;
-    end;
     Same := 0;
     Differ := 0;
     Absent := 0;
@@ -900,12 +1084,11 @@ begin
       ' not written here; ', Absent, ' written here that the assembly lacks');
   finally
     Others.Free();
-    W.Free();
-    Pool.Free();
   end;
 end;
 
-procedure MirRoutine(ADecl: TMethodDecl; AModule: TAsmModule; ACPU: TTargetCPU);
+procedure MirRoutine(ADecl: TMethodDecl; AModule: TAsmModule; ACPU: TTargetCPU;
+  AExported: Boolean);
 var
   Fn: TMirFunction;
   Errs, Body: TStringList;
@@ -928,18 +1111,19 @@ begin
   if MirWalked.IndexOf(Shown) >= 0 then
     Exit;
   MirWalked.Add(Shown);
+  MirHave(AModule, Shown, RoutineBind(ADecl, Shown, AExported), not ADecl.NoStackFrame);
   { what the routine shares with its closures has a cleanup of its own }
   if (ADecl.EnvType is TRecordTypeDesc) and (not ADecl.IsAnonThunk) then
     MirCleanup(CodegenMangle(TRecordTypeDesc(ADecl.EnvType).Name),
-      TRecordTypeDesc(ADecl.EnvType), AModule, ACPU);
+      TRecordTypeDesc(ADecl.EnvType), AModule, ACPU, False);
   if ADecl.BlockEnvTypes <> nil then
     for K := 0 to ADecl.BlockEnvTypes.Count - 1 do
       MirCleanup(CodegenMangle(TRecordTypeDesc(ADecl.BlockEnvTypes.Items[K]).Name),
-        TRecordTypeDesc(ADecl.BlockEnvTypes.Items[K]), AModule, ACPU);
+        TRecordTypeDesc(ADecl.BlockEnvTypes.Items[K]), AModule, ACPU, False);
   { the routines declared inside this one are routines of their own }
   if ADecl.Body.ProcDecls <> nil then
     for K := 0 to ADecl.Body.ProcDecls.Count - 1 do
-      MirRoutine(TMethodDecl(ADecl.Body.ProcDecls.Items[K]), AModule, ACPU);
+      MirRoutine(TMethodDecl(ADecl.Body.ProcDecls.Items[K]), AModule, ACPU, False);
   if ADecl.NoStackFrame then
   begin
     { written in assembly, frame and all: there is nothing to generate,
@@ -1039,39 +1223,62 @@ procedure MirInstances(AClasses, ARecords, AMethods: TObjectList; AModule: TAsmM
   ACPU: TTargetCPU);
 var
   I, J: Int;
+  Saved: string;
 begin
   if AClasses <> nil then
     for I := 0 to AClasses.Count - 1 do
       if TGenericInstance(AClasses.Items[I]).TypeDesc is TRecordTypeDesc then
         MirCleanup(CodegenMangle(TGenericInstance(AClasses.Items[I]).TypeName),
-          TRecordTypeDesc(TGenericInstance(AClasses.Items[I]).TypeDesc), AModule, ACPU);
+          TRecordTypeDesc(TGenericInstance(AClasses.Items[I]).TypeDesc), AModule, ACPU, True);
   if AClasses <> nil then
     for I := 0 to AClasses.Count - 1 do
       if TGenericInstance(AClasses.Items[I]).ClassDef <> nil then
+      begin
+        { an instance's methods are the template's: they see what the unit
+          that declares the template sees }
+        Saved := MirCurUnit;
+        if TGenericInstance(AClasses.Items[I]).DefUnitName <> '' then
+          MirCurUnit := TGenericInstance(AClasses.Items[I]).DefUnitName;
         for J := 0 to TGenericInstance(AClasses.Items[I]).ClassDef.Methods.Count - 1 do
           MirRoutine(TMethodDecl(TGenericInstance(AClasses.Items[I]).ClassDef.Methods.Items[J]),
-            AModule, ACPU);
+            AModule, ACPU, True);
+        MirCurUnit := Saved;
+      end;
   if ARecords <> nil then
     for I := 0 to ARecords.Count - 1 do
       if TGenericRecordInstance(ARecords.Items[I]).RecordDef <> nil then
         for J := 0 to TGenericRecordInstance(ARecords.Items[I]).RecordDef.Methods.Count - 1 do
           MirRoutine(TMethodDecl(TGenericRecordInstance(ARecords.Items[I]).RecordDef.Methods.Items[J]),
-            AModule, ACPU);
+            AModule, ACPU, True);
   if AMethods <> nil then
     for I := 0 to AMethods.Count - 1 do
       if TGenericMethodInstance(AMethods.Items[I]).MethodDecl <> nil then
-        MirRoutine(TGenericMethodInstance(AMethods.Items[I]).MethodDecl, AModule, ACPU);
+        MirRoutine(TGenericMethodInstance(AMethods.Items[I]).MethodDecl, AModule, ACPU, True);
 end;
 
-procedure MirBlock(ABlock: TBlock; AModule: TAsmModule; ACPU: TTargetCPU);
+{ AIntf, for a unit's implementation, is the unit's interface: a routine
+  that is no method is bound only when the interface declares it.  ABare
+  says the unit's symbols carry no unit name. }
+procedure MirBlock(ABlock: TBlock; AModule: TAsmModule; ACPU: TTargetCPU; AIntf: TBlock;
+  ABare: Boolean);
 var
   I, J: Int;
   Cls: TClassTypeDef;
+  D: TMethodDecl;
+  Shared: Boolean;
 begin
   if ABlock = nil then
     Exit;
   for I := 0 to ABlock.ProcDecls.Count - 1 do
-    MirRoutine(TMethodDecl(ABlock.ProcDecls.Items[I]), AModule, ACPU);
+  begin
+    D := TMethodDecl(ABlock.ProcDecls.Items[I]);
+    Shared := (AIntf = nil) or (D.OwnerTypeName <> '');
+    if not Shared then
+      for J := 0 to AIntf.ProcDecls.Count - 1 do
+        if SameText(TMethodDecl(AIntf.ProcDecls.Items[J]).Name, D.Name) then
+          Shared := True;
+    MirRoutine(D, AModule, ACPU, Shared);
+  end;
   { the methods of the classes the block declares }
   for I := 0 to ABlock.TypeDecls.Count - 1 do
     if TTypeDecl(ABlock.TypeDecls.Items[I]).Def is TClassTypeDef then
@@ -1079,15 +1286,15 @@ begin
       Cls := TClassTypeDef(TTypeDecl(ABlock.TypeDecls.Items[I]).Def);
       if TTypeDecl(ABlock.TypeDecls.Items[I]).ResolvedDesc is TRecordTypeDesc then
         MirCleanup(CleanupStem(TTypeDesc(TTypeDecl(ABlock.TypeDecls.Items[I]).ResolvedDesc), AModule),
-          TRecordTypeDesc(TTypeDecl(ABlock.TypeDecls.Items[I]).ResolvedDesc), AModule, ACPU);
+          TRecordTypeDesc(TTypeDecl(ABlock.TypeDecls.Items[I]).ResolvedDesc), AModule, ACPU, ABare);
       for J := 0 to Cls.Methods.Count - 1 do
-        MirRoutine(TMethodDecl(Cls.Methods.Items[J]), AModule, ACPU);
+        MirRoutine(TMethodDecl(Cls.Methods.Items[J]), AModule, ACPU, True);
     end
     else if TTypeDecl(ABlock.TypeDecls.Items[I]).Def is TRecordTypeDef then
       { and of the records }
       for J := 0 to TRecordTypeDef(TTypeDecl(ABlock.TypeDecls.Items[I]).Def).Methods.Count - 1 do
         MirRoutine(TMethodDecl(TRecordTypeDef(TTypeDecl(ABlock.TypeDecls.Items[I]).Def).Methods.Items[J]),
-          AModule, ACPU);
+          AModule, ACPU, True);
 end;
 
 var
@@ -1347,19 +1554,64 @@ begin
     MirWalked.Sorted := True;
     MirElemTypes := TObjectList.Create(False);
     MirOwnHooks := MirMakes and (MirOnly = '') and (Opts.Target.CPU = cpuX86_64);
+    MirProgramName := Prog.Name;
+    MirDebugMode := Opts.DebugMode;
+    MirProgSym := Prog.SymbolTable;
+    if Opts.Target.CPU = cpuX86_64 then
+    begin
+      MirData := TDataWriter.Create(Prog.Name, Prog.SymbolTable);
+      MirPool := TUpstreamStrings.Create();
+      MirPool.Module := Module;
+      MirData.Strings := MirPool;
+      try
+        if Units <> nil then
+          for I := 0 to Units.Count - 1 do
+            MirData.AddUnit(TUnit(Units.Items[I]));
+        MirData.AddProgram(Prog);
+      except
+        on E: Exception do
+        begin
+          MirDataFault := Exception(E).Message;
+          MirData := nil;
+        end;
+      end;
+    end;
+    MirLabelSeen := TStringList.Create();
+    MirOwnVars := TStringList.Create();
+    MirOwnVars.Sorted := True;
+    MirClash := TStringList.Create();
+    if Units <> nil then
+      for I := 0 to Units.Count - 1 do
+      begin
+        NoteVars(TUnit(Units.Items[I]).IntfBlock, TUnit(Units.Items[I]).Name);
+        NoteVars(TUnit(Units.Items[I]).ImplBlock, TUnit(Units.Items[I]).Name);
+      end;
+    NoteVars(Prog.Block, Prog.Name);
+    for I := 0 to Prog.Block.Decls.Count - 1 do
+      for J := 0 to TVarDecl(Prog.Block.Decls.Items[I]).Names.Count - 1 do
+        for K := 0 to Prog.Block.ProcDecls.Count - 1 do
+          if (TMethodDecl(Prog.Block.ProcDecls.Items[K]).OwnerTypeName = '') and
+             SameText(TMethodDecl(Prog.Block.ProcDecls.Items[K]).Name,
+               TVarDecl(Prog.Block.Decls.Items[I]).Names.Strings[J]) and
+             (MirClash.IndexOf(TVarDecl(Prog.Block.Decls.Items[I]).Names.Strings[J]) < 0) then
+            MirClash.Add(TVarDecl(Prog.Block.Decls.Items[I]).Names.Strings[J]);
     if Units <> nil then
       for I := 0 to Units.Count - 1 do
         MirUnitNames.Add(TUnit(Units.Items[I]).Name);
     if Units <> nil then
       for I := 0 to Units.Count - 1 do
       begin
-        MirBlock(TUnit(Units.Items[I]).IntfBlock, Module, Opts.Target.CPU);
-        MirBlock(TUnit(Units.Items[I]).ImplBlock, Module, Opts.Target.CPU);
+        MirCurUnit := TUnit(Units.Items[I]).Name;
+        MirBlock(TUnit(Units.Items[I]).IntfBlock, Module, Opts.Target.CPU, nil,
+          IsUnmangledUnit(TUnit(Units.Items[I]).Name));
+        MirBlock(TUnit(Units.Items[I]).ImplBlock, Module, Opts.Target.CPU,
+          TUnit(Units.Items[I]).IntfBlock, IsUnmangledUnit(TUnit(Units.Items[I]).Name));
         MirInstances(TUnit(Units.Items[I]).GenericInstances,
           TUnit(Units.Items[I]).GenericRecordInstances,
           TUnit(Units.Items[I]).GenericMethodInstances, Module, Opts.Target.CPU);
       end;
-    MirBlock(Prog.Block, Module, Opts.Target.CPU);
+    MirCurUnit := Prog.Name;
+    MirBlock(Prog.Block, Module, Opts.Target.CPU, nil, False);
     MirInstances(Prog.GenericInstances, Prog.GenericRecordInstances,
       Prog.GenericMethodInstances, Module, Opts.Target.CPU);
     MirSections(Prog, Units, Module, Opts.Target);
@@ -1385,8 +1637,8 @@ begin
       MirInstall(SynthElemHook('__MirElems_' + IntToStr(I), TTypeDesc(MirElemTypes.Items[I])),
         Module, Opts.Target.CPU, True);
     { the two classes every program has, which have nothing to clean }
-    MirCleanup('TObject', nil, Module, Opts.Target.CPU);
-    MirCleanup('TCustomAttribute', nil, Module, Opts.Target.CPU);
+    MirCleanup('TObject', nil, Module, Opts.Target.CPU, False);
+    MirCleanup('TCustomAttribute', nil, Module, Opts.Target.CPU, False);
     if MirReport then
     begin
       { what the assembly holds that the walk never met: the count above is
@@ -1414,8 +1666,12 @@ begin
         ' made by the backend and left, ', MirMade, ' made here, ', MirHandAsm, ' written in assembly, ', J,
         ' others the walk did not meet');
       WriteLn(StdErr, MirDone, ' routine(s) through the IR, ', MirSkipped, ' kept from upstream');
+      WriteLn(StdErr, MirHeadSame, ' routine(s) bound as upstream binds them, ', MirHeadDiff,
+        ' bound another way, ', MirExtra, ' expected that the assembly lacks');
+      WriteLn(StdErr, MirLabelSame, ' variable label(s) the rule gives as the assembly does, ',
+        MirLabelDiff, ' otherwise');
       if Opts.Target.CPU = cpuX86_64 then
-        MirDataCheck(Prog, Units, Module);
+        MirDataCheck(Module);
     end;
   end;
   try
