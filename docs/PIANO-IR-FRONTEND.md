@@ -1273,3 +1273,12 @@ Programmi di prova: `threadobj`, `threadrec`, `mathcalls`. Catena completa verde
 Nelle due suite: 68 routine rimaste a upstream (54 + 14).
 
 Programmi di prova: `attrrtti`, `condrecord`, `condrecord2`, `addrplaces`. Catena completa verde (93 programmi).
+
+## 66. `as` e `for … in` su un enumeratore (17 dicembre 2026)
+
+- **`Obj as TClass`**: l'oggetto stesso, dopo che `_IsInstance` ha detto che è della classe; altrimenti `_Raise_InvalidCast`. Il riferimento resta di chi lo aveva.
+- **`for X in Coll`** con `Coll` una classe che ha un enumeratore: l'enumeratore che `GetEnumerator` consegna va nella variabile che il front-end ha creato per lui (rilasciata all'uscita della routine); a ogni giro `MoveNext` e, se vero, `Current` nella variabile del ciclo, senza un riferimento in più. Una collezione restituita da una chiamata è tenuta nello stesso modo (`__ficoll_N`). `Break`, `Continue` ed `Exit` dal corpo. Restano fuori gli elementi record, interfaccia, array fisso, closure.
+
+Nelle due suite: 63 routine rimaste a upstream (52 + 11).
+
+Programma di prova: `ascastenum`. Catena completa verde (94 programmi).

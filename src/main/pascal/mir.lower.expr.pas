@@ -992,7 +992,7 @@ var
   MC: TMethodCallExpr;
   Inner: TMirOperand;
   Owned: Boolean;
-  Lbl: string;
+  Lbl, Lbl2: string;
   Fresh: Boolean;
 begin
   Result := nil;
@@ -1043,6 +1043,28 @@ begin
     { an object a call handed over only to be tested is given up }
     if Owned then
       B.Release(akClass, B.R(Inner.Reg, mtPtr));
+    Owned := False;
+  end
+  else if AExpr is TAsExpr then
+  begin
+    { the object itself, once the runtime has said it is of the class;
+      else the runtime raises }
+    if (AExpr.ResolvedType = nil) or (AExpr.ResolvedType.Kind <> tyClass) or
+       (TAsExpr(AExpr).Obj.ResolvedType = nil) or
+       (TAsExpr(AExpr).Obj.ResolvedType.Kind <> tyClass) then
+      Unsupported('as with a target that is not a class');
+    Inner := LowerExpr(TAsExpr(AExpr).Obj);
+    if FOwned or (Inner.Typ <> mtPtr) then
+      Unsupported('as on a call''s result');
+    Lbl := NewLabel('asok');
+    Lbl2 := NewLabel('asbad');
+    Branch(B.R(B.Call('_IsInstance', mtI8, [Dup(Inner), TypeInfoOf(AExpr.ResolvedType)]), mtI8),
+      Lbl, Lbl2);
+    StartBlock(Lbl2);
+    B.CallList('_Raise_InvalidCast', mtVoid, FNoArgs);
+    Jump(Lbl);
+    StartBlock(Lbl);
+    Result := Inner;
     Owned := False;
   end
   else if AExpr is TNilLiteral then
