@@ -46,6 +46,7 @@ Nothing below has been reported or sent upstream. They were observed at upstream
 | A `case` whose selector keeps a temporary alive takes the wrong branch: releasing the temporary overwrites the register holding the selector. | `tests/upstream-bugs/case-selector-temporary.pas`; log §11 | reproducible with the program given |
 | A `Break`, `Continue`, `Exit` or `raise` that leaves a statement still holding a record returned by a call never releases it: one block leaked each time. | log §30 | measured with `heapcount.sh`; the IR reproduces the leak |
 | The string produced by `UpCase` or `PChar` applied to a call's result is never released. | log §45–§46, §48 | measured; the IR reproduces the leak |
+| The selector of a `case` over a string, when a call or a concatenation makes it (`case F() of`, `case A + B of`), is never released: one block leaked each time the statement runs. A selector that is a variable is not affected. | log §91 | measured; the IR reproduces the leak |
 | The internal assembler copies and clears a `TParsedLine` record (three operands) for every line; about 30% of the compiler's self-compile time went to such copies in one sampling. | log §41 | a performance observation from one measurement, not a defect |
 | Class references are compared at 32 bits (`cmpl`); with addresses above 4 GB two classes could compare equal. | log §50 | **not verified**; a reading of the generated code only |
 

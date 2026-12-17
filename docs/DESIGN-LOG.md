@@ -1775,3 +1775,34 @@ Lines are compared sorted, because the report's order follows the addresses and 
 
 Variables in hybrid-mode debug builds.
 
+## 91. A program from outside: Pascal Server Pages, and `case` over a string (17 December 2026)
+
+Until now every program built with `--mir-own` was either upstream's (the compiler, the standard library and its tests) or written here. [Pascal Server Pages](https://github.com/francescotinti/pascalscript) is the first written by someone else for Blaise: a page interpreter, an HTTP server, database drivers, three example sites; seven programs, about 3,300 routines.
+
+### Where it stood
+
+In hybrid mode (`--mir`) all seven build and the project's own checks pass as they do for upstream's build of the same commit: 200 unit tests with PostgreSQL, MariaDB and MySQL, the two scripts that drive the live server (90 and 213 checks), the generator's output byte for byte. In `--mir-own` mode none builds: 65 routines use forms the lowering refuses, for eight reasons.
+
+| Reason | Routines |
+|---|---|
+| `case` over a string | 46 |
+| interface parameter that may be passed on the stack | 6 |
+| record assigned from a call that does not return one | 4 |
+| `raise` of a value read through a temporary | 4 |
+| array of a field of a call's result | 2 |
+| element write to a field of a kind not covered | 1 |
+| call through a metaclass | 1 |
+| argument to `Create` converted to an interface | 1 |
+
+A refused routine names its first reason only, so more may appear behind these. The plan: cover them one at a time, each with a test program of its own, then build the seven programs with `--mir-own` and run the same checks.
+
+### `case` over a string
+
+Upstream evaluates the selector once and keeps the pointer in a register; each label is compared with `_StringEquals(selector, label)`, in order, a branch's labels one after the other; no reference is taken on the selector. `LowerCaseStmt` now does the same, sharing the dispatch with the ordinal form.
+
+A selector that a call or a concatenation makes is never given back by upstream: the block is leaked each time the statement runs (measured on `tests/programs/casestr.pas`: 34 blocks allocated, 20 freed, in both builds). The IR reproduces it, as it does for `UpCase` and `PChar` (§45–§48), and in a `--debug` build `LoseFresh` keeps the report equal to upstream's (§90). It is listed among upstream's defects in [UPSTREAM.md](UPSTREAM.md). The project's owner has asked that blaise-mir stop reproducing upstream's leaks; that is a step of its own, after the eight reasons, because the heap-count checks compare for equality today.
+
+### Verification
+
+`casestr.pas`: same output, same heap counts and same leak report in the three builds. Full chain green, with 129 programs.
+
