@@ -377,11 +377,25 @@ end;
   the semantic pass made, and no [Weak Self]. }
 function EnvCovered(ADecl: TMethodDecl): Boolean;
 var
-  I: Int;
+  I, J: Int;
   F: TFieldInfo;
+  RT: TRecordTypeDesc;
 begin
-  if (ADecl.BlockEnvTypes <> nil) and (ADecl.BlockEnvTypes.Count > 0) then
-    Exit(False);
+  { an environment made anew each time a block is entered, for variables
+    the block declares: one word each, or a record with nothing counted }
+  if ADecl.BlockEnvTypes <> nil then
+    for I := 0 to ADecl.BlockEnvTypes.Count - 1 do
+    begin
+      if not (ADecl.BlockEnvTypes.Items[I] is TRecordTypeDesc) then
+        Exit(False);
+      RT := TRecordTypeDesc(ADecl.BlockEnvTypes.Items[I]);
+      for J := 0 to RT.Fields.Count - 1 do
+      begin
+        F := TFieldInfo(RT.Fields.Items[J]);
+        if F.IsWeak or F.IsUnretained or (KindOf(F.TypeDesc) = vkNone) then
+          Exit(False);
+      end;
+    end;
   if ADecl.EnvCaptured = nil then
     Exit(True);
   if not (ADecl.EnvType is TRecordTypeDesc) then
@@ -392,7 +406,7 @@ begin
     if (F = nil) or F.IsWeak then
       Exit(False);
     if (not SameText(ADecl.EnvCaptured.Strings[I], 'Self')) and
-       (F.IsUnretained or (KindOf(F.TypeDesc) = vkNone)) then
+       (F.IsUnretained or ((KindOf(F.TypeDesc) = vkNone) and not IsPlainRecord(F.TypeDesc))) then
       Exit(False);
   end;
   Result := True;
@@ -806,7 +820,7 @@ begin
           (not ADecl.IsAnonThunk) and (ADecl.OwnerTypeName = '') and
           ((ADecl.EnvCaptured = nil) or (ADecl.EnvCaptured.Count = 0))) and
      not (AIsCallee and (ADecl.EnclosingDecl = FDecl) and (FDecl <> nil) and
-          (FDecl.EnclosingDecl = nil) and
+          (not FDecl.IsAnonThunk) and
           (not ADecl.IsAnonThunk) and (ADecl.OwnerTypeName = '') and
           ((ADecl.EnvCaptured = nil) or (ADecl.EnvCaptured.Count = 0))) then
     Unsupported('nested routine or closure ' + ADecl.Name);
@@ -858,8 +872,6 @@ begin
          not (P.ResolvedType is TOpenArrayTypeDesc) or
          not OpenElemReached(TOpenArrayTypeDesc(P.ResolvedType).ElementType) then
         Unsupported('open-array parameter ' + P.ParamName);
-      if (ADecl.CapturedVars <> nil) and (ADecl.CapturedVars.Count > 0) then
-        Unsupported('open-array parameter ' + P.ParamName + ' of a nested routine');
       for J := 0 to ADecl.Params.Count - 1 do
         if KindOf(TMethodParam(ADecl.Params.Items[J]).ResolvedType) in [vkFloat, vkF32] then
           Unsupported('open-array parameter ' + P.ParamName + ' beside a float');

@@ -734,8 +734,10 @@ var
   Sym: string;
 begin
   MD := TMethodDecl(AME.LiftedDecl);
-  if (MD = nil) or (not MD.IsAnonThunk) or (MD.EnvSlotName <> '') or
-     (not EnvCovered(MD)) or ((MD.EnvCaptured <> nil) and (FEnvSlot = '')) then
+  if (MD = nil) or (not MD.IsAnonThunk) or
+     (not EnvCovered(MD)) or
+     ((MD.EnvCaptured <> nil) and (MD.EnvSlotName = '') and (FEnvSlot = '')) or
+     ((MD.EnvSlotName <> '') and ((FDecl.BlockEnvTypes = nil) or FDecl.IsAnonThunk)) then
     Unsupported('closure argument to ' + AName + ' of a kind not covered');
   Sym := MirRoutineSymbol(MD);
   if (FEnv = nil) or not FEnv.HasSymbol(Sym) then
@@ -745,7 +747,11 @@ begin
   B.Store(mtPtr, B.R(B.SymAddr(Sym), mtPtr), B.R(ADest, mtPtr));
   if MD.EnvCaptured <> nil then
   begin
-    Env := SlotValue(FEnvSlot);
+    { the routine's environment, or the one its block has at this turn }
+    if MD.EnvSlotName <> '' then
+      Env := SlotValue('l.' + MD.EnvSlotName)
+    else
+      Env := SlotValue(FEnvSlot);
     B.Store(mtPtr, Env, B.R(Second, mtPtr));
     B.Retain(akClass, Dup(Env));
   end
@@ -1182,11 +1188,14 @@ begin
       Exit(B.R(FSelfPlace, mtPtr));
     end;
     V := FindVar(AName);
-    if (V = nil) or (not V.HasPlace) then
+    if V = nil then
       Unsupported('variable ' + AName + ' captured by ' + ACallee);
-    Exit(B.R(V.Place, mtPtr));
-  end;
-  if SameText(AName, 'Self') then
+    if V.HasPlace then
+      Exit(B.R(V.Place, mtPtr));
+    { a variable of this routine's own, used by one declared inside it:
+      its address, as for a routine that is not nested }
+  end
+  else if SameText(AName, 'Self') then
   begin
     if FSelfReg < 0 then
       Unsupported('Self captured by ' + ACallee + ' outside a method');
@@ -2726,6 +2735,10 @@ begin
   else if SameText(ACall.Name, 'Pointer') and
           (((ArgType <> nil) and (ArgType.Kind in [tyClass, tyPointer, tyPChar, tyNil, tyString,
              tyMetaClass])) or
+           { a routine's address kept in a variable: one word, the address }
+           ((ArgType <> nil) and (ArgType.Kind = tyProcedural) and (not IsRefProc(ArgType)) and
+            (not IsMethodPtr(ArgType)) and (KindOf(ArgType) = vkPtr) and
+            (ACall.Args.Items[0] is TIdentExpr)) or
            ((ACall.Args.Items[0] is TAddrOfExpr) and
             (TAddrOfExpr(ACall.Args.Items[0]).ResolvedFreeRoutine <> nil))) then
   begin

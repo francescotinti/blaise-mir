@@ -35,6 +35,7 @@ type
     procedure LowerTryFinally(AStmt: TTryFinallyStmt);
     procedure LowerTryExcept(AStmt: TTryExceptStmt);
     procedure LowerFree(AStmt: TMethodCallStmt);
+    procedure LowerVarDecl(AStmt: TVarDeclStmt);
     procedure LowerForInIndexed(AStmt: TForInStmt);
     procedure LowerForInString(AStmt: TForInStmt);
     procedure LowerForInEnum(AStmt: TForInStmt);
@@ -1175,6 +1176,74 @@ begin
   StartBlock(Done);
 end;
 
+{ A variable declared by a statement of a block.  It starts again each time
+  the statement runs: one a closure shares gets a new environment, the one
+  before given up, and lives there from then on; any other gives up what it
+  held and is zero.  Then its initial value, if it has one.  As upstream. }
+procedure TLowerStmt.LowerVarDecl(AStmt: TVarDeclStmt);
+var
+  Env: TRecordTypeDesc;
+  F: TFieldInfo;
+  V: TLocal;
+  I, E: Int;
+  Slot: string;
+begin
+  if AStmt.IsEnvAllocSite then
+  begin
+    if (not (AStmt.EnvType is TRecordTypeDesc)) or (AStmt.EnvSlotName = '') or
+       (FDecl.BlockEnvTypes = nil) or FDecl.IsAnonThunk then
+      Unsupported('block variable a closure shares, of a kind not covered');
+    Env := TRecordTypeDesc(AStmt.EnvType);
+    Slot := 'l.' + AStmt.EnvSlotName;
+    B.Release(akClass, SlotValue(Slot));
+    E := B.Call('_ClassAlloc', mtPtr, [B.Imm(Env.TotalSize(), mtI64),
+      B.R(B.SymAddr('_FieldCleanup_' + CodegenMangle(Env.Name)), mtPtr)]);
+    B.Store(mtPtr, B.R(E, mtPtr), B.R(B.SlotAddr(Slot), mtPtr));
+    B.Retain(akClass, B.R(E, mtPtr));
+    for I := 0 to Env.Fields.Count - 1 do
+    begin
+      F := TFieldInfo(Env.Fields.Items[I]);
+      V := FindVar(F.Name);
+      if (V = nil) or (not V.InEnv) or (not V.ByRef) then
+        Unsupported('block variable a closure shares, of a kind not covered');
+      B.CopyTo(V.Reg, mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(E, mtPtr),
+        B.Imm(F.Offset, mtPtr)), mtPtr));
+    end;
+  end;
+  if (AStmt.Decl = nil) or (AStmt.Decl.Names.Count <> 1) then
+    Unsupported('block variable of a kind not covered');
+  V := FindVar(AStmt.Decl.Names.Strings[0]);
+  if (V = nil) or (V.Desc = nil) then
+    Unsupported('block variable of a kind not covered');
+  if not V.InEnv then
+  begin
+    if V.ByRef then
+    begin
+      { a record or a fixed array with nothing counted: its bytes }
+      if (V.Slot <> '') or (V.Fields <> '') or
+         not (IsPlainRecord(V.Desc) or IsPlainStaticArray(V.Desc)) then
+        Unsupported('block variable of a kind not covered');
+      B.Call('memset', mtVoid, [B.R(V.Reg, mtPtr), B.Imm(0, mtI64),
+        B.Imm(V.Desc.RawSize(), mtI64)]);
+    end
+    else if V.Slot <> '' then
+    begin
+      if not (V.Desc.Kind in [tyString, tyClass, tyDynArray]) then
+        Unsupported('block variable of a kind not covered');
+      B.Release(ArcKindOf(V.Desc), SlotValue(V.Slot));
+      B.Store(mtPtr, B.Imm(0, mtPtr), B.R(B.SlotAddr(V.Slot), mtPtr));
+    end
+    else
+    begin
+      if not (KindOf(V.Desc) in [vkInt, vkBool, vkPtr]) or IsManaged(V.Desc) then
+        Unsupported('block variable of a kind not covered');
+      WriteVar(V, B.Imm(0, ValueType(V.Desc, 'block variable')), False, 'block variable');
+    end;
+  end;
+  if AStmt.InitAssign <> nil then
+    LowerStmt(AStmt.InitAssign);
+end;
+
 { for X in S, S a set: the set is worked out once and kept; every member
   it could hold is tried in order, and the body runs for those it holds.
   for X in A, A an array: an index of the loop's own runs over it; a fixed
@@ -2177,6 +2246,8 @@ begin
   end
   else if AStmt is TStaticSubscriptAssign then
     StoreElement(nil, TStaticSubscriptAssign(AStmt))
+  else if AStmt is TVarDeclStmt then
+    LowerVarDecl(TVarDeclStmt(AStmt))
   else if AStmt is TPointerWriteStmt then
   begin
     { P^ := V: the value, then the pointer, stored at the pointed type's

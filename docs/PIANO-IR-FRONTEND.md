@@ -1345,3 +1345,18 @@ Programmi di prova: `bigsets`, `recarr2`, `elemrefs`. Catena completa verde (108
 Nelle due suite: 13 routine rimaste a upstream (7 + 6), tutte closure, routine annidate o tipi locali.
 
 Programmi di prova: `forinkinds`, `forinsets`. Catena completa verde (110 programmi).
+
+## 72. Parte 2 chiusa: zero routine lasciate a upstream nelle due suite (17 dicembre 2026)
+
+Le ultime tredici:
+
+- **Routine annidate a più livelli.** Una routine dentro un'altra che è a sua volta annidata riceve i posti delle variabili che usa come ogni annidata; quella di mezzo passa avanti i posti che ha ricevuto e dà l'indirizzo delle proprie (`CaptureAddress`). Il tipo della variabile si cerca risalendo le routine che la racchiudono.
+- **Array aperto come parametro di una routine annidata**: nessuna differenza nel passaggio, i posti delle variabili vengono prima.
+- **Tipi dichiarati dentro una routine** che sono solo nomi per valori (procedure, puntatori, interi…). Classi, record e interfacce locali restano rifiutati.
+- **Record catturato da una closure**: se non ha nulla di contato vive nell'ambiente come le altre variabili condivise.
+- **Variabili dichiarate in un blocco** (`var X: T := …` come istruzione). Ogni volta che l'istruzione gira la variabile riparte: rende ciò che teneva ed è zero. Se una closure la condivide, l'istruzione fa un ambiente nuovo (quello del giro prima è reso) e la variabile vive lì: è l'idioma «una copia per giro». Il posto dell'ambiente del blocco è un posto gestito del frame, dopo quello dell'ambiente della routine, come in upstream.
+- `Pointer(V)` con `V` variabile che tiene l'indirizzo di una routine.
+
+**Misura.** Suite della libreria standard: 5362 routine dall'IR, 0 lasciate. Suite del compilatore: 11710, 0 lasciate. Compilatore: 4375, 0 lasciate. Restano di upstream, in ogni programma: le routine scritte in assembly (82 nella suite della libreria, copiate come sono per decisione), e quelle che il backend inventa — `_FieldCleanup_*`, `__DynElems_*`, `itab_*`, `main`, inizializzazione e chiusura delle unit, `blaise_program_teardown`, `_tvf_*` — che sono la parte 3.
+
+Programmi di prova: `closurerec`, `blockvars`, `nesteddeep`. Catena completa verde (113 programmi).
