@@ -35,6 +35,7 @@ type
     procedure LowerTryFinally(AStmt: TTryFinallyStmt);
     procedure LowerTryExcept(AStmt: TTryExceptStmt);
     procedure LowerFree(AStmt: TMethodCallStmt);
+    procedure LowerForInIndexed(AStmt: TForInStmt);
     procedure LowerForInString(AStmt: TForInStmt);
     procedure LowerForInEnum(AStmt: TForInStmt);
     procedure LowerRaise(AStmt: TRaiseStmt);
@@ -1096,6 +1097,7 @@ var
   GetE, MoveN, Cur: TMethodDecl;
   CurT: TTypeDesc;
   Head, Body, Done: string;
+  IsRec: Boolean;
 begin
   GetE := TMethodDecl(AStmt.GetEnumDecl);
   MoveN := TMethodDecl(AStmt.MoveNextDecl);
@@ -1103,13 +1105,23 @@ begin
   V := FindVar(AStmt.VarName);
   E := FindVar(AStmt.EnumVarName);
   CurT := Cur.ResolvedReturnType;
-  if AStmt.VarIsGlobal or (V = nil) or V.ByRef or (V.Desc = nil) or
+  { a record the enumerator stands on is written by the call into the
+    loop's variable itself, which gives up what it held first }
+  IsRec := (CurT <> nil) and (CurT.Kind = tyRecord) and (not AStmt.VarIsGlobal) and
+    (V <> nil) and (V.Desc = CurT) and V.ByRef and (V.Slot = '') and (not V.IsConst);
+  if IsRec then
+  begin
+    if (E = nil) or (E.Slot = '') or E.ByRef or (E.Desc = nil) or (E.Desc.Kind <> tyClass) then
+      Unsupported('for-in over an enumerator of a kind not covered');
+  end
+  else if AStmt.VarIsGlobal or (V = nil) or V.ByRef or (V.Desc = nil) or
      (E = nil) or (E.Slot = '') or E.ByRef or (E.Desc = nil) or (E.Desc.Kind <> tyClass) or
      (CurT = nil) or (CurT.Kind in [tyRecord, tyInterface, tyStaticArray]) or
      IsMethodPtr(CurT) or IsRefProc(CurT) or (KindOf(CurT) = vkNone) or
      (KindOf(V.Desc) <> KindOf(CurT)) or (IsManaged(V.Desc) <> IsManaged(CurT)) or
-     (IsManaged(CurT) and not (CurT.Kind in [tyString, tyClass])) or
-     (GetE.Params.Count <> 0) or (MoveN.Params.Count <> 0) or (Cur.Params.Count <> 0) or
+     (IsManaged(CurT) and not (CurT.Kind in [tyString, tyClass])) then
+    Unsupported('for-in over an enumerator of a kind not covered');
+  if (GetE.Params.Count <> 0) or (MoveN.Params.Count <> 0) or (Cur.Params.Count <> 0) or
      (KindOf(MoveN.ResolvedReturnType) <> vkBool) or
      (AStmt.CollExpr.ResolvedType = nil) or (AStmt.CollExpr.ResolvedType.Kind <> tyClass) then
     Unsupported('for-in over an enumerator of a kind not covered');
@@ -1138,17 +1150,155 @@ begin
     Unsupported('for-in over an enumerator of a kind not covered');
   Branch(B.R(B.Compare(moICmp, mcNe, Res, B.Imm(0, Res.Typ)), mtI8), Body, Done);
   StartBlock(Body);
-  Res := LowerCall(Cur, FNoArgs, Cur.Name, ReadVar(E), Cur.VTableSlot >= 0);
-  if Res = nil then
-    Unsupported('for-in over an enumerator of a kind not covered');
-  { what the enumerator hands over is the variable's: no reference more }
-  WriteVar(V, Res, IsManaged(CurT), 'for-in');
+  if IsRec then
+  begin
+    FRecDestReg := V.Reg;
+    Res := LowerCall(Cur, FNoArgs, Cur.Name, ReadVar(E), Cur.VTableSlot >= 0);
+    if (FRecDestReg >= 0) or (Res = nil) or (not Res.IsReg) or (Res.Reg <> V.Reg) then
+      Unsupported('for-in over an enumerator of a kind not covered');
+  end
+  else
+  begin
+    Res := LowerCall(Cur, FNoArgs, Cur.Name, ReadVar(E), Cur.VTableSlot >= 0);
+    if Res = nil then
+      Unsupported('for-in over an enumerator of a kind not covered');
+    { what the enumerator hands over is the variable's: no reference more }
+    WriteVar(V, Res, IsManaged(CurT), 'for-in');
+  end;
   FBreakTo.Add(Done);
   FContinueTo.Add(Head);
   NoteLoop();
   LowerStmt(AStmt.Body);
   FBreakTo.Delete(FBreakTo.Count - 1);
   FContinueTo.Delete(FContinueTo.Count - 1);
+  Jump(Head);
+  StartBlock(Done);
+end;
+
+{ for X in S, S a set: the set is worked out once and kept; every member
+  it could hold is tried in order, and the body runs for those it holds.
+  for X in A, A an array: an index of the loop's own runs over it; a fixed
+  array from its first index to its last, a dynamic one while the index is
+  below the length it has at that turn.  Each element is read where it is,
+  with no check, and given to the variable.  As upstream has it. }
+procedure TLowerStmt.LowerForInIndexed(AStmt: TForInStmt);
+var
+  V, Idx, Mask: TLocal;
+  ArrT, ElT: TTypeDesc;
+  St, Value, Hit: TMirOperand;
+  Head, Body, Yes, Next, Done: string;
+  Low, Size: Int;
+begin
+  V := FindVar(AStmt.VarName);
+  Idx := FindVar(AStmt.IdxVarName);
+  if AStmt.VarIsGlobal or (V = nil) or V.IsConst or (V.Desc = nil) or
+     (Idx = nil) or Idx.ByRef or (KindOf(Idx.Desc) <> vkInt) or
+     (AStmt.CollExpr.ResolvedType = nil) then
+    Unsupported('for-in with variables of a kind not covered');
+  Head := NewLabel('ficond');
+  Body := NewLabel('fibody');
+  Yes := NewLabel('fiyes');
+  Next := NewLabel('finext');
+  Done := NewLabel('fiend');
+  if AStmt.IsSetIter then
+  begin
+    Mask := FindVar(AStmt.SetMaskVarName);
+    if (Mask = nil) or Mask.ByRef or (KindOf(V.Desc) <> vkInt) then
+      Unsupported('for-in over a set with variables of a kind not covered');
+    if AStmt.SetIsJumbo then
+    begin
+      if KindOf(Mask.Desc) <> vkPtr then
+        Unsupported('for-in over a set with variables of a kind not covered');
+      WriteVar(Mask, B.R(B.Copy(mtPtr, LowerBigSet(AStmt.CollExpr)), mtPtr), False, 'for-in');
+    end
+    else
+    begin
+      if KindOf(Mask.Desc) <> vkInt then
+        Unsupported('for-in over a set with variables of a kind not covered');
+      WriteVar(Mask, LowerInt(AStmt.CollExpr, 'set'), False, 'for-in');
+    end;
+    WriteVar(Idx, B.Imm(0, mtI64), False, 'for-in');
+    Jump(Head);
+    StartBlock(Head);
+    Branch(B.R(B.Compare(moICmp, mcSLt, ReadVar(Idx), B.Imm(AStmt.SetBitCount, mtI64)), mtI8),
+      Body, Done);
+    StartBlock(Body);
+    if AStmt.SetIsJumbo then
+      Hit := B.R(B.Convert(moZExt, mtI64, B.R(B.Call('_SetIn', mtI8,
+        [ReadVar(Mask), ReadVar(Idx)]), mtI8)), mtI64)
+    else
+      Hit := B.R(B.Binary(moAnd, mtI64, B.R(B.Binary(moLShr, mtI64, ReadVar(Mask),
+        ReadVar(Idx)), mtI64), B.Imm(1, mtI64)), mtI64);
+    Branch(B.R(B.Compare(moICmp, mcNe, Hit, B.Imm(0, mtI64)), mtI8), Yes, Next);
+    StartBlock(Yes);
+    WriteVar(V, ReadVar(Idx), False, 'for-in');
+  end
+  else
+  begin
+    if ExprMayCall(AStmt.CollExpr) then
+      Unsupported('for-in over an array a call gives');
+    if AStmt.IsArrayIter then
+    begin
+      if AStmt.CollExpr.ResolvedType.Kind <> tyStaticArray then
+        Unsupported('for-in over an array of a kind not covered');
+      ElT := ElemTypeOf(AStmt.CollExpr.ResolvedType);
+    end
+    else
+    begin
+      if AStmt.CollExpr.ResolvedType.Kind <> tyDynArray then
+        Unsupported('for-in over an array of a kind not covered');
+      ElT := ElemTypeOf(AStmt.CollExpr.ResolvedType);
+    end;
+    if (ElT = nil) or (ElT.Kind in [tyRecord, tyStaticArray, tyInterface, tySet]) or
+       (ElT.RawSize() > 8) or (KindOf(ElT) = vkNone) or IsMethodPtr(ElT) or IsRefProc(ElT) or
+       (KindOf(V.Desc) <> KindOf(ElT)) or (IsManaged(V.Desc) <> IsManaged(ElT)) or
+       (IsManaged(ElT) and not (ElT.Kind in [tyString, tyClass])) or
+       (ByteSizeOf(V.Desc) <> ByteSizeOf(ElT)) then
+      Unsupported('for-in over an array with elements of a kind not covered');
+    Size := ElT.RawSize();
+    Low := 0;
+    if AStmt.IsArrayIter then
+      Low := AStmt.ArrayLow;
+    WriteVar(Idx, B.Imm(Low, mtI64), False, 'for-in');
+    Jump(Head);
+    StartBlock(Head);
+    if AStmt.IsArrayIter then
+      Branch(B.R(B.Compare(moICmp, mcSLe, ReadVar(Idx), B.Imm(AStmt.ArrayHigh, mtI64)), mtI8),
+        Body, Done)
+    else
+    begin
+      St := LowerExpr(AStmt.CollExpr);
+      if FOwned or (St.Typ <> mtPtr) then
+        Unsupported('for-in over an array a call gives');
+      Branch(B.R(B.Compare(moICmp, mcSLt, ReadVar(Idx),
+        B.R(B.Call('_DynArrayLength', mtI64, [St]), mtI64)), mtI8), Body, Done);
+    end;
+    StartBlock(Body);
+    if AStmt.IsArrayIter then
+      St := ArrayStorage(AStmt.CollExpr, ArrT)
+    else
+    begin
+      St := LowerExpr(AStmt.CollExpr);
+      if FOwned or (St.Typ <> mtPtr) then
+        Unsupported('for-in over an array a call gives');
+    end;
+    Value := ReadVar(Idx);
+    if Low <> 0 then
+      Value := B.R(B.Binary(moSub, mtI64, Value, B.Imm(Low, mtI64)), mtI64);
+    Value := B.R(B.Binary(moMul, mtI64, Value, B.Imm(Size, mtI64)), mtI64);
+    St := B.R(B.Binary(moAdd, mtPtr, St, B.R(B.Convert(moBitcast, mtPtr, Value), mtPtr)), mtPtr);
+    WriteVar(V, LoadAt(St, ElT, 'for-in'), False, 'for-in');
+  end;
+  FBreakTo.Add(Done);
+  FContinueTo.Add(Next);
+  NoteLoop();
+  LowerStmt(AStmt.Body);
+  FBreakTo.Delete(FBreakTo.Count - 1);
+  FContinueTo.Delete(FContinueTo.Count - 1);
+  Jump(Next);
+  StartBlock(Next);
+  WriteVar(Idx, B.R(B.Binary(moAdd, mtI64, ReadVar(Idx), B.Imm(1, mtI64)), mtI64), False,
+    'for-in');
   Jump(Head);
   StartBlock(Done);
 end;
@@ -1160,6 +1310,11 @@ var
   Len, Ch: Int;
   Head, HasLen, Test, Body, Next, Done: string;
 begin
+  if AStmt.IsSetIter or AStmt.IsArrayIter or AStmt.IsDynArrayIter then
+  begin
+    LowerForInIndexed(AStmt);
+    Exit;
+  end;
   if (not AStmt.IsStringIter) and (not AStmt.IsArrayIter) and (not AStmt.IsDynArrayIter) and
      (not AStmt.IsOpenArrayIter) and (not AStmt.IsCodePointIter) and (not AStmt.IsSetIter) and
      (AStmt.GetEnumDecl <> nil) and (AStmt.MoveNextDecl <> nil) and (AStmt.CurrentDecl <> nil) then
