@@ -23,12 +23,54 @@ uses
   blaise.codegen.native.driver,
   uUnitLoader, uUnitInterface, uUnitInterfaceIO, uSemanticExport,
   uConfig, uToolchain, uDebugOPDF, uDebugFacts, uUnwindFacts,
-  mir.splice, mir.unwind, mir.data, mir.instr, mir.print, mir.verify, mir.lower.base, mir.lower, mir.synth, mir.homes, mir.live, mir.arc, mir.emit.x86_64;
+  mir.splice, mir.unwind, mir.data, mir.instr, mir.print, mir.verify, mir.lower.base, mir.lower, mir.synth, mir.homes, mir.live, mir.arc, mir.emit.x86_64,
+  mir.obj, mir.encode.x86_64, blaise.assembler.x86_64;
 
 procedure Fail(const AMsg: string);
 begin
   WriteLn(StdErr, 'blaise-mir: ', AMsg);
   Halt(1);
+end;
+
+{ The module assembled here and by upstream's assembler: the two objects
+  must be the same bytes.  When they are not, both are left beside the
+  output (or in the current directory) to be looked at. }
+procedure CheckAssembler(const AText, AOutput: string);
+var
+  Obj: TMirObject;
+  Mine, Theirs, Stem: string;
+  I, N: Int;
+begin
+  Obj := nil;
+  try
+    Obj := MirAssemble(AText);
+    Mine := Obj.ElfBytes();
+  except
+    on E: Exception do
+      Fail('assembler: ' + E.Message);
+  end;
+  Obj.Free();
+  Theirs := AssembleToBytes(AText);
+  if Mine = Theirs then
+  begin
+    WriteLn(StdErr, 'asm: the object is the one upstream''s assembler writes, ',
+      Length(Mine), ' bytes');
+    Exit;
+  end;
+  N := Length(Mine);
+  if Length(Theirs) < N then
+    N := Length(Theirs);
+  I := 0;
+  while (I < N) and (Mine[I] = Theirs[I]) do
+    I := I + 1;
+  Stem := AOutput;
+  if Stem = '' then
+    Stem := 'mir-check';
+  WriteFile(Stem + '.mine.o', Mine);
+  WriteFile(Stem + '.up.o', Theirs);
+  Fail('assembler: the object differs from upstream''s at byte ' + IntToStr(I) +
+    ' (' + IntToStr(Length(Mine)) + ' bytes against ' + IntToStr(Length(Theirs)) +
+    '); both are left as ' + Stem + '.mine.o and ' + Stem + '.up.o');
 end;
 
 { The upstream link driver builds the RTL objects it is missing by running
@@ -154,6 +196,7 @@ var
   MirDataFault: string;           { why it could not be written }
   MirPool: TUpstreamStrings;   { routines expected that upstream's text lacks; bound differently }
   MirDataShow: Boolean;   { --mir-data: the report names the data labels and shows the differences }
+  MirCheckAsm: Boolean;   { --mir-check-asm: the module's own object is compared with upstream's assembler's }
   MirMakes: Boolean;                { build the routines no declaration stands for }
   MirOnly: string;
   MirFrom, MirUpTo, MirSeen: Int;   { --mir-range: the routines, counted in
@@ -1465,6 +1508,14 @@ var
   Facts: TDbgFacts;
   OE: TOPDFEmitter;
 begin
+  if (ParamCount() = 2) and (ParamStr(1) = '--mir-assemble') then
+  begin
+    { a text on its own: assembled here and by upstream, the two compared }
+    if not FileExists(ParamStr(2)) then
+      Fail('file not found: ' + ParamStr(2));
+    CheckAssembler(ReadFile(ParamStr(2)), ParamStr(2));
+    Halt(0);
+  end;
   if (ParamCount() > 0) and (ParamStr(1) = '--backend') then
     DelegateToUpstream();
   MirEnabled := False;
@@ -1546,6 +1597,8 @@ begin
       MirEnabled := True;
       MirOwn := True;
     end
+    else if Arg = '--mir-check-asm' then
+      MirCheckAsm := True
     else if Arg = '--mir-data' then
     begin
       MirEnabled := True;
@@ -1912,6 +1965,8 @@ begin
 
   if EmitAsm then
     Write(AsmText);
+  if MirCheckAsm then
+    CheckAssembler(AsmText, OutputFile);
   if OutputFile <> '' then
   begin
     AsmFile := ChangeFileExt(OutputFile, Driver.IRFileExt());
