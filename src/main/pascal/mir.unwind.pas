@@ -69,6 +69,9 @@ type
     Routines: TObjectList;      { owned TUnwRoutine, in the order of the text }
     { ASectionLine is the line of the '.section blaise_unwind' directive. }
     constructor Create(ALines: TStringList; ASectionLine: Int);
+    { A table read from no text: AAnchor labels the start of the code and
+      ATextLen is the expression for its length. }
+    constructor CreateOwn(const AAnchor, ATextLen: string);
     destructor Destroy; override;
     { The block's words for ARoutines, which must be in the order of the text. }
     procedure Write(ARoutines: TObjectList; AOut: TStringList);
@@ -143,6 +146,15 @@ end;
 function Number(const AOperand: string): Int;
 begin
   Result := StrToInt(AOperand);
+end;
+
+constructor TUnwBlock.CreateOwn(const AAnchor, ATextLen: string);
+begin
+  Ptrs := TStringList.Create();
+  Routines := TObjectList.Create(True);
+  FWord := '.long';
+  Anchor := AAnchor;
+  TextLen := ATextLen;
 end;
 
 constructor TUnwBlock.Create(ALines: TStringList; ASectionLine: Int);

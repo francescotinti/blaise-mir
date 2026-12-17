@@ -30,9 +30,10 @@ one() {
   if ! grep -q 'label(s) of data' rep || grep -q '^data[dxf] ' rep ||
      ! grep -q ' 0 written differently, .* 0 written here that' rep ||
      ! grep -q ' 0 bound another way, 0 expected that' rep ||
-     ! grep -q 'as the assembly does, 0 otherwise' rep; then
+     ! grep -q 'as the assembly does, 0 otherwise' rep ||
+     ! grep -q 'copied as upstream copies them, 0 otherwise' rep; then
     echo "FAIL data: $NAME"
-    grep '^data[dxf] \|^headd \|^extra \|^labeld \|label(s) of data\|bound as\|variable label' rep | head -8
+    grep '^data[dxf] \|^headd \|^extra \|^labeld \|^asmd \|label(s) of data\|bound as\|variable label' rep | head -8
     FAIL=1
   else
     SAME=$((SAME + $(sed -n 's/.*: \([0-9]*\) written the same here.*/\1/p' rep)))
