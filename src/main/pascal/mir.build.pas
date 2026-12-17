@@ -61,6 +61,9 @@ type
       the routine names, on any path. }
     procedure ArmMark;
     function ArmNode(const ANode: string): Boolean;
+    { Puts there the clearing of a slot of the frame, so that it holds nil
+      on every path.  False when the routine has no such place. }
+    function ClearAtEntry(const ASlot: string): Boolean;
     { The 64-bit float the assembler reads in AText, as upstream hands its
       literals to it: the same text gives the same bits. }
     function FConst(const AText: string): Int;
@@ -307,6 +310,26 @@ begin
   C.Args.Add(R(A.Dest, mtPtr));
   FArmBlock.Instrs.Insert(FArmPos, A);
   FArmBlock.Instrs.Insert(FArmPos + 1, C);
+  FArmPos := FArmPos + 2;
+end;
+
+function TMirBuilder.ClearAtEntry(const ASlot: string): Boolean;
+var
+  A, S: TMirInstr;
+begin
+  if FArmBlock = nil then
+    Exit(False);
+  Result := True;
+  A := TMirInstr.Create(moSlotAddr);
+  A.Typ := mtPtr;
+  A.Dest := NewReg();
+  A.Sym := ASlot;
+  S := TMirInstr.Create(moStore);
+  S.Typ := mtPtr;
+  S.Args.Add(Imm(0, mtPtr));
+  S.Args.Add(R(A.Dest, mtPtr));
+  FArmBlock.Instrs.Insert(FArmPos, A);
+  FArmBlock.Instrs.Insert(FArmPos + 1, S);
   FArmPos := FArmPos + 2;
 end;
 

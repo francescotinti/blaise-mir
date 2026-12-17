@@ -46,8 +46,11 @@ function TLowerExpr.LowerFieldAccess(AExpr: TFieldAccessExpr): TMirOperand;
 var
   Index: TObjectList;
   Recv, Idx: TMirOperand;
-  RecvType: TTypeDesc;
+  RecvType, FT: TTypeDesc;
   Base, ArrField: TFieldInfo;
+  RecMark: Int;
+  Pin: Boolean;
+  PinKind: TMirArcKind;
 begin
   Result := nil;
   FCallOwned := False;
@@ -83,18 +86,21 @@ begin
   end;
   if AExpr.IsCharAccess and (AExpr.PropIndexExpr <> nil) and (AExpr.FieldInfo <> nil) and
      (AExpr.PropRead = nil) and (AExpr.LoweredSubscript = nil) and (not AExpr.IsGlobal) and
-     (AExpr.FieldInfo.TypeDesc <> nil) and (AExpr.FieldInfo.TypeDesc.Kind = tyString) and
-     QuietIndex(AExpr.PropIndexExpr) then
+     (AExpr.FieldInfo.TypeDesc <> nil) and (AExpr.FieldInfo.TypeDesc.Kind = tyString) then
   begin
-    { Obj.Text[I]: the field's string, borrowed, then the index }
+    { Obj.Text[I]: the field's string, borrowed, then the index.  Upstream
+      reads the string first even when the index runs code, and keeps no
+      reference to it meanwhile; so here. }
     Base := nil;
     if AExpr.IsImplicitSelf then
       Base := AExpr.ImplicitBaseInfo;
     Recv := LowerReceiver(AExpr.RecordName, AExpr.Base, Base, RecvType);
     if (not FRecvRecord) and not PlaceHolds(RecvType, AExpr.IsClassAccess) then
       Unsupported('field ' + AExpr.FieldName + ' of a value that is not a class instance or a plain record');
-    if FOwned then
-      HoldForStatement(Recv, RecvType);
+    { an object a call returned is never given back here: upstream reads
+      the field off it and lets it go unreleased (Make().Text[I] loses the
+      object), and so does this }
+    FOwned := False;
     Recv := LoadAt(FieldAddr(Recv, AExpr.FieldInfo), AExpr.FieldInfo.TypeDesc, 'field');
     Result := CharAt(Recv, LowerInt(AExpr.PropIndexExpr, 'string index'));
     FCallOwned := False;
@@ -210,11 +216,46 @@ begin
   if AExpr.IsCharAccess or AExpr.IsArrayAccess or
      (AExpr.PropIndexExpr <> nil) or (AExpr.LoweredSubscript <> nil) then
     Unsupported('field ' + AExpr.FieldName + ' reached in a way not covered');
+  RecMark := FRecLive.Count;
   Recv := LowerReceiver(AExpr.RecordName, AExpr.Base, Base, RecvType,
     GlobalKind(AExpr.IsGlobal, AExpr.IsClassAccess));
   { an object and a record are both an address the field is offset from }
   if (not FRecvRecord) and not PlaceHolds(RecvType, AExpr.IsClassAccess) then
     Unsupported('field ' + AExpr.FieldName + ' of a value that is not a class instance or a plain record');
+  FT := AExpr.FieldInfo.TypeDesc;
+  if (AExpr.Base <> nil) and (FRecLive.Count = RecMark + 1) and
+     (AExpr.Base.ResolvedType <> nil) and (AExpr.Base.ResolvedType.Kind = tyRecord) and
+     (((AExpr.Base is TFuncCallExpr) and (TFuncCallExpr(AExpr.Base).ResolvedDecl <> nil) and
+       (not TFuncCallExpr(AExpr.Base).IsTypeCast)) or
+      ((AExpr.Base is TMethodCallExpr) and (TMethodCallExpr(AExpr.Base).ResolvedMethod <> nil))) and
+     (FT <> nil) and (not AExpr.FieldInfo.IsWeak) and (not AExpr.FieldInfo.IsUnretained) and
+     (FT.IsString() or (FT.Kind in [tyClass, tyDynArray]) or
+      ((not IsManaged(FT)) and (KindOf(FT) in [vkInt, vkBool]))) then
+  begin
+    { a field of the record a call returned, as upstream reads it
+      (EmitRecCallBufFieldReadCleanup): the value is taken, with a reference
+      of its own when it is counted; the record gives up what it holds at
+      once; and that reference is given back when the statement ends. }
+    Result := LoadAt(FieldAddr(Recv, AExpr.FieldInfo), FT, 'field');
+    Pin := FT.IsString() or (FT.Kind in [tyClass, tyDynArray]);
+    if Pin then
+    begin
+      if FT.IsString() then
+        PinKind := akString
+      else if FT.Kind = tyClass then
+        PinKind := akClass
+      else
+        PinKind := akDynArray;
+      B.Retain(PinKind, Dup(Result));
+    end;
+    DropRecordTemp(FRecLive.Strings[RecMark]);
+    FRecLive.Delete(RecMark);
+    if Pin then
+      HoldKindForStatement(Dup(Result), PinKind);
+    FCallOwned := False;
+    FOwned := False;
+    Exit;
+  end;
   if FOwned then
     HoldForStatement(Recv, RecvType);
   Result := LoadAt(FieldAddr(Recv, AExpr.FieldInfo), AExpr.FieldInfo.TypeDesc, 'field');
@@ -826,8 +867,11 @@ begin
   begin
     Idx := LowerInt(AExpr.IndexExpr, 'string index');
     S := LowerExpr(AExpr.StrExpr);
-    if FOwned or (S.Typ <> mtPtr) then
-      Unsupported('subscript of an owned string free of calls');
+    if S.Typ <> mtPtr then
+      Unsupported('subscript of something that is not a string');
+    { a string made here (S + 'z') is not given back: on this path upstream
+      evaluates it after the index and releases nothing, and so does this }
+    FOwned := False;
   end
   else
   begin

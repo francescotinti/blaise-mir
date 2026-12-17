@@ -1488,3 +1488,43 @@ Verifiche:
 - lowering: assegnazione a un'interfaccia e a una closure di thread, variabili statiche lette e scritte per nome di classe, array statico come deposito: `threadfini`, `output`, `genstatics` non hanno più routine rifiutate.
 
 Catena completa verde: 122 programmi, compilatore 4375 routine dall'IR e 0 tenute, suite e carichi di lavoro come prima.
+
+## 82. Temporanei tenuti fino a fine istruzione: la regola di upstream, e zero rifiuti nei programmi di prova (17 dicembre 2026)
+
+Costruendo i programmi in modalità propria sono rimasti cinque rifiuti, due dei quali («salto fuori da un'istruzione che tiene un record») erano lì apposta: upstream perde un riferimento e l'IR non sapeva riprodurlo. Studiandoli sono emerse **tre differenze dal comportamento di upstream già presenti nel codice consegnato**, che le prove non coprivano. Tutte e tre nello stesso senso: l'IR rilasciava ciò che upstream perde.
+
+### La regola (letta in `blaise.codegen.native.x86_64.pas`)
+
+Un temporaneo letto «attraverso» un valore posseduto (`Mk().Nome`, `Fa().Campo` di un record) è tenuto in uno slot `_pendrel_N` e rilasciato alla fine dell'istruzione (`FlushNativePendingReleases` in `EmitStmt`). Per la condizione di `if`, `while`, `repeat`:
+
+- se `ExprMayDeferTransientBase(condizione)` è vero, il rilascio avviene prima del salto (`EmitCondBranchFlushed`);
+- altrimenti — e il predicato è falso per forme comuni come `Length(Mk().Nome) > 1` — il rilascio resta **alla fine testuale dell'intera istruzione**. Conseguenze: un ciclo riscrive lo slot a ogni giro senza rilasciare (perde un riferimento per giro, tranne l'ultimo); `Break` arriva alla fine del ciclo e rilascia; `Continue`, `Exit` e un salto fuori da un `if` non ci arrivano e perdono.
+- lo srotolamento di upstream rilascia lo slot solo se il punto dell'errore sta **nel testo** fra dove lo slot è scritto e dove è rilasciato. Il corpo di un ciclo è scritto prima della condizione, quindi un errore nel corpo perde il temporaneo. E un'istruzione `raise` (`UnwPendCloseAll`) chiude tutti gli intervalli aperti segnandoli come «niente da rilasciare»: se in un ramo di un `if` che tiene un temporaneo c'è scritto un `raise`, lo srotolamento non lo rilascia mai, ovunque avvenga l'errore.
+- per un campo letto da un record restituito da una chiamata (`EmitRecCallBufFieldReadCleanup`): il valore è preso con un riferimento proprio, il record rilascia subito i suoi campi, e quel riferimento è il temporaneo di cui sopra.
+
+### Come è riprodotta
+
+- `DeferHeld`/`EndDeferred` (`mir.lower.stmt`): chiamano lo stesso predicato di upstream (è esportato da `blaise.codegen`) e, quando è falso, lasciano i temporanei della condizione fino al blocco finale dell'istruzione; `FHeldBase` impedisce alle istruzioni interne di rilasciarli.
+- lo slot dei temporanei è nella tabella di unwind (sempre attivo). Dove lo srotolamento di upstream non rilascerebbe, il valore sta in uno slot che la tabella non elenca (`NewPlainHold`, azzerato all'ingresso con `TMirBuilder.ClearAtEntry`): per un ciclo vi passa appena la condizione è nota; per un `if` con un `raise` scritto nei rami (`HoldsLost`) vi nasce.
+- `AbandonHeld` svuota gli slot senza rilasciare a `Exit`, `Break`, `Continue`.
+- la lettura di un campo da un record restituito segue la sequenza di upstream; con ciò il vecchio rifiuto sui salti non scatta più per questa forma.
+
+### Le altre due differenze trovate
+
+- `Chiamata().CampoStringa[i]`: upstream non rilascia mai l'oggetto restituito. Ora neanche l'IR.
+- `(S + 'z')[F()]` (indice con chiamata, stringa fatta sul posto): upstream non rilascia la stringa. Ora neanche l'IR (prima la routine era rifiutata).
+
+### Altri rami
+
+- `for X in Lista` con enumeratore che restituisce un `Pointer` e variabile oggetto (`TObjectList`): scrittura diretta, senza contare il riferimento, come upstream;
+- `for-in` nel corpo del programma verso una variabile record di modulo, con l'enumeratore in `__forin_N`;
+- carattere di un campo stringa con indice che chiama (`Obj.Testo[Obj.Next()]`): la stringa è letta prima dell'indice e non trattenuta, come upstream;
+- uno slot temporaneo di tipo array dinamico non viene più riusato come slot di oggetto (la tabella di unwind registra un tipo per slot).
+
+### Verifica
+
+Programmi nuovi: `holdends` (18 casi con oggetti: cicli, salti, eccezioni nei rami, `raise` scritto prima/dopo/altrove), `holdrecs` (gli stessi con record), `forinobj`, `charcalls`. Ogni caso è stato prima misurato su upstream (allocazioni e rilasci) e l'IR dà gli stessi numeri, perdite comprese. `tests/own.sh`: tutti i programmi di prova si costruiscono senza il generatore di upstream, nessuna routine rifiutata.
+
+### Differenza aperta, non corretta
+
+Quando una **routine di runtime solleva un'eccezione** mentre il chiamante le passa una stringa temporanea (`StrToInt(F())`, `WriteFile(Percorso, F())`), upstream perde la stringa e l'IR la rilascia tramite la tabella di unwind. In `EmitBuiltinStrCall2` solo il primo argomento ha un intervallo di unwind; in `EmitBuiltinStrCall1` nessuno. Misurato: `WriteFile('/inesistente/f', F())` 12 allocazioni / 9 rilasci in upstream, 12 / 10 con l'IR; lo stesso scarto di uno per `StrToInt(F())`. Si vede anche nel compilatore: compilando verso un percorso non scrivibile, quello costruito dall'IR libera un blocco grande in più (491 contro 490). Per allinearlo serve un censimento degli emettitori delle funzioni di runtime di upstream (una decina di punti): da fare come incremento a sé. Fino ad allora l'IR, **solo su questi percorsi d'errore**, perde meno di upstream.

@@ -19,7 +19,7 @@ MIR=$PWD/target/blaise-mir
 SRC=$UPS/compiler/src/main/pascal
 STD=$UPS/stdlib/src/main/pascal
 PRG=$PWD/tests/programs
-REFUSED=" chars condrecord2 genrecs libtour mrecords"
+REFUSED=""
 W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT
 cd "$W"
@@ -61,7 +61,11 @@ if [ "$SKIP" != "$REFUSED" ]; then
   exit 1
 fi
 echo "ok  own: $N programs built without upstream's code generator print, allocate and free as upstream's builds do"
-echo "ok  own: $(echo $SKIP | wc -w) programs have a routine the lowering refuses, the ones expected:$SKIP"
+if [ -z "$SKIP" ]; then
+  echo "ok  own: no program has a routine the lowering refuses"
+else
+  echo "ok  own: $(echo $SKIP | wc -w) programs have a routine the lowering refuses, the ones expected:$SKIP"
+fi
 
 # nothing of upstream's text: its string pool and its unwind labels are absent
 "$MIR" --source "$PRG/shapes.pas" --unit-path "$STD" --output shapes.x --mir-own --emit-asm > own.asm 2> /dev/null
