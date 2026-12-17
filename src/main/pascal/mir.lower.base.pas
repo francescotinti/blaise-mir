@@ -126,6 +126,9 @@ type
                                     reference its operand's call handed over }
     FClosCall: Boolean;           { the call just lowered returned a closure,
                                     in two words of the frame }
+    FNoRecvHold: Boolean;         { the operand of a raise is being lowered:
+                                    no receiver is kept for a call in it, as
+                                    upstream has it }
     FPinUnsafe: TStringList;      { locals an argument cannot be lent from
                                     as they are: address taken, or shared
                                     with a nested routine (upstream's
@@ -198,6 +201,8 @@ type
     procedure DropTemps(AMark: Int);
     procedure HoldForStatement(AValue: TMirOperand; AType: TTypeDesc);
     function PinsStringArg(AExpr: TASTExpr; APinPlain: Boolean): Boolean;
+    function RecvNameHeld(const AName: string): Boolean;
+    function RecvHeld(const AName: string; AExpr: TASTExpr; AImplicitBase: TFieldInfo): Boolean;
     procedure EndFullExpression;
     function SelfValue: TMirOperand;
     function FieldAddr(ABase: TMirOperand; AField: TFieldInfo): TMirOperand;
@@ -1346,6 +1351,73 @@ begin
             ((FDecl.BlockEnvCaptured <> nil) and (FDecl.BlockEnvCaptured.IndexOf(IE.Name) >= 0))) then
       Exit(APinPlain);
   end;
+end;
+
+{ Whether the routine keeps the object a name stands for alive by itself,
+  so that a method called on it cannot drop its last reference: Self,
+  Result, a variable of the routine that owns its reference, a parameter
+  taken by value.  Upstream's RecvNameIsHeld. }
+function TLowerBase.RecvNameHeld(const AName: string): Boolean;
+var
+  I: Int;
+  VD: TVarDecl;
+  P: TMethodParam;
+begin
+  Result := False;
+  { the variable a for-in loop keeps its enumerator in is the loop's own }
+  if Pos('__forin_', AName) = 0 then
+    Exit(True);
+  if ((FDecl.CapturedVars <> nil) and (FDecl.CapturedVars.IndexOf(AName) >= 0)) or
+     ((FDecl.EnvCaptured <> nil) and (FDecl.EnvCaptured.IndexOf(AName) >= 0)) or
+     ((FDecl.BlockEnvCaptured <> nil) and (FDecl.BlockEnvCaptured.IndexOf(AName) >= 0)) then
+    Exit;
+  if SameText(AName, 'Self') then
+    Exit(FSelfReg >= 0);
+  if FindVar(AName) = nil then
+    Exit;
+  if SameText(AName, 'Result') then
+    Exit(True);
+  if FDecl.Body <> nil then
+    for I := 0 to FDecl.Body.Decls.Count - 1 do
+    begin
+      VD := TVarDecl(FDecl.Body.Decls.Items[I]);
+      if VD.Names.IndexOf(AName) >= 0 then
+        Exit((not VD.IsWeak) and not VD.IsUnretained);
+    end;
+  for I := 0 to FDecl.Params.Count - 1 do
+  begin
+    P := TMethodParam(FDecl.Params.Items[I]);
+    if SameText(P.ParamName, AName) then
+      Exit(not (P.IsVarParam or P.IsOpenArray or P.IsConstParam));
+  end;
+end;
+
+{ The receiver of a method call, in the forms LowerReceiver takes: whether
+  the routine already keeps it alive.  A field of Self, a module-level
+  variable, an element, what a var or const parameter names are not, and
+  get a reference until the statement ends.  Upstream's CallRecvHolds. }
+function TLowerBase.RecvHeld(const AName: string; AExpr: TASTExpr;
+  AImplicitBase: TFieldInfo): Boolean;
+var
+  IE: TIdentExpr;
+begin
+  if AImplicitBase <> nil then
+    Exit(False);
+  if AExpr <> nil then
+  begin
+    if not (AExpr is TIdentExpr) then
+      Exit(False);
+    IE := TIdentExpr(AExpr);
+    if IE.IsGlobal or IE.IsThreadVar or IE.IsImplicitSelf or IE.IsImplicitSelfMethod or
+       IE.IsMetaclassRef or IE.IsConstant or (IE.LoweredExpr <> nil) then
+      Exit(False);
+    if IE.ParamMode = pmVar then
+      Exit(False);
+    Exit(RecvNameHeld(IE.Name));
+  end;
+  if AName = '' then
+    Exit(True);
+  Result := RecvNameHeld(AName);
 end;
 
 procedure TLowerBase.HoldForStatement(AValue: TMirOperand; AType: TTypeDesc);

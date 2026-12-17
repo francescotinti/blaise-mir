@@ -125,11 +125,16 @@ begin
   end;
   if IsPlainStaticArray(AStmt.FieldInfo.TypeDesc) and IsPlainStaticArray(AStmt.Expr.ResolvedType) and
      (AStmt.Expr.ResolvedType.RawSize() = AStmt.FieldInfo.TypeDesc.RawSize()) and
-     ((AStmt.Expr is TIdentExpr) or (AStmt.Expr is TFieldAccessExpr)) then
+     ((AStmt.Expr is TIdentExpr) or (AStmt.Expr is TFieldAccessExpr) or
+      IsRecordCall(AStmt.Expr)) then
   begin
     { a whole fixed array given to a field: where the value is, where the
-      field is, then its bytes }
-    Value := ArrayStorage(AStmt.Expr, ArrT);
+      field is, then its bytes.  One a call returns comes in a block of the
+      frame, cleared before the call. }
+    if IsRecordCall(AStmt.Expr) then
+      Value := LowerExpr(AStmt.Expr)
+    else
+      Value := ArrayStorage(AStmt.Expr, ArrT);
     Base := nil;
     if AStmt.IsImplicitSelf then
       Base := AStmt.ImplicitBaseInfo;
@@ -312,17 +317,22 @@ begin
       WeakStore(FieldAddr(SelfValue(), Field), Value, Owned);
       Exit;
     end;
-    if IsRecordCall(AStmt.Expr) and not IsPlainRecord(Field.TypeDesc) then
+    if IsRecordCall(AStmt.Expr) and (Field.TypeDesc <> nil) and (Field.TypeDesc.Kind = tyRecord) and
+       not IsPlainRecord(Field.TypeDesc) then
     begin
       CallViaTemp(FieldAddr(SelfValue(), Field), Field.TypeDesc, AStmt.Expr);
       Exit;
     end;
     if IsPlainStaticArray(Field.TypeDesc) and IsPlainStaticArray(AStmt.Expr.ResolvedType) and
        (AStmt.Expr.ResolvedType.RawSize() = Field.TypeDesc.RawSize()) and
-       ((AStmt.Expr is TIdentExpr) or (AStmt.Expr is TFieldAccessExpr)) then
+       ((AStmt.Expr is TIdentExpr) or (AStmt.Expr is TFieldAccessExpr) or
+        IsRecordCall(AStmt.Expr)) then
     begin
       { a whole fixed array: its bytes }
-      Value := ArrayStorage(AStmt.Expr, ArrT);
+      if IsRecordCall(AStmt.Expr) then
+        Value := LowerExpr(AStmt.Expr)
+      else
+        Value := ArrayStorage(AStmt.Expr, ArrT);
       B.Call('memcpy', mtVoid, [FieldAddr(SelfValue(), Field), Value,
         B.Imm(Field.TypeDesc.RawSize(), mtI64)]);
       Exit;
@@ -586,9 +596,76 @@ var
     Result := FieldAddr(Recv, AField.FieldInfo);
   end;
 
+  { A character of a string: the index, the byte, then the string made its
+    holder's alone (the runtime copies one that is shared), put back in its
+    place, checked and written.  AKind: 0 a variable of the routine, 1 a
+    field the statement names as the string, 2 the field of the assignment. }
+  procedure StringCharWrite(AIndex, AValue: TASTExpr; AKind: Int);
+  var
+    Idx, Value, Addr: TMirOperand;
+    Uniq: Int;
+    LFail, LOk, LChk: string;
+    FInfo: TFieldInfo;
+  begin
+  Idx := LowerInt(AIndex, 'string index');
+  if (AValue is TFuncCallExpr) and
+     IsBuiltinCall(TFuncCallExpr(AValue), 'Chr') and
+     (TFuncCallExpr(AValue).Args.Count = 1) then
+    Value := LowerInt(TASTExpr(TFuncCallExpr(AValue).Args.Items[0]),
+      'byte stored in a string')
+  else if (AValue is TStringLiteral) and
+          (Length(TStringLiteral(AValue).Value) = 1) then
+    Value := B.Imm(Ord(TStringLiteral(AValue).Value[0]), mtI64)
+  else
+    Value := LowerInt(AValue, 'byte stored in a string');
+  if Value.IsReg then
+    Value := B.R(B.Convert(moTrunc, mtI8, Value), mtI8)
+  else
+    Value := B.Imm(WrapConst(Value.Value, 1, False), mtI8);
+  if AKind = 0 then
+    Addr := AddrOf(Local)
+  else if AKind = 1 then
+    Addr := B.R(B.Copy(mtPtr, FieldPlace(ASub.BaseExpr, 'character written to a string', FInfo)), mtPtr)
+  else
+    Addr := B.R(B.Copy(mtPtr, Storage()), mtPtr);
+  Uniq := B.Call('_StringUnique', mtPtr, [B.R(B.Load(mtPtr, Addr), mtPtr)]);
+  B.Store(mtPtr, B.R(Uniq, mtPtr), Dup(Addr));
+  LFail := NewLabel('rngfail');
+  LOk := NewLabel('rngok');
+  LChk := NewLabel('rngchk');
+  Branch(B.R(B.Compare(moICmp, mcEq, B.R(Uniq, mtPtr), B.Imm(0, mtPtr)), mtI8), LFail, LChk);
+  StartBlock(LChk);
+  Branch(B.R(B.Compare(moICmp, mcULt, Dup(Idx),
+    B.R(B.Load(mtI64, B.R(B.Binary(moAdd, mtPtr, B.R(Uniq, mtPtr), B.Imm(-8, mtPtr)), mtPtr)),
+      mtI64)), mtI8), LOk, LFail);
+  StartBlock(LFail);
+  B.CallList('_Raise_RangeError', mtVoid, FNoArgs);
+  Jump(LOk);
+  StartBlock(LOk);
+  B.Store(mtI8, Value, B.R(B.Binary(moAdd, mtPtr, B.R(Uniq, mtPtr),
+    B.R(B.Convert(moBitcast, mtPtr, Dup(Idx)), mtPtr)), mtPtr));
+  end;
+
 begin
   Local := nil;
   GlobalName := '';
+  if (ASub <> nil) and (ASub.BaseExpr <> nil) and (ASub.BaseExpr.ResolvedType <> nil) and
+     (ASub.BaseExpr.ResolvedType.Kind = tyString) and IsFieldPlace(ASub.BaseExpr) and
+     (ASub.PropWriteInfo = nil) and (ASub.SetterCall = nil) then
+  begin
+    StringCharWrite(ASub.IndexExpr, ASub.ValueExpr, 1);
+    Exit;
+  end;
+  if (ASub = nil) and (AField <> nil) and (AField.FieldInfo <> nil) and
+     (AField.FieldInfo.TypeDesc <> nil) and (AField.FieldInfo.TypeDesc.Kind = tyString) and
+     (AField.PropIndexExpr <> nil) and (not AField.IsClassVarWrite) and
+     (not AField.FieldInfo.IsWeak) and (not AField.FieldInfo.IsUnretained) and
+     not ((AField.ObjExpr <> nil) and ExprMayCall(AField.ObjExpr)) and
+     not (AField.IsGlobal and (AField.IsImplicitSelf or (AField.ObjExpr <> nil))) then
+  begin
+    StringCharWrite(AField.PropIndexExpr, AField.Expr, 2);
+    Exit;
+  end;
   if (ASub <> nil) and (not ASub.IsImplicitSelf) and (ASub.BaseExpr = nil) and
      (not ASub.IsGlobal) and (ASub.PropWriteInfo = nil) and (ASub.SetterCall = nil) then
   begin
@@ -641,38 +718,7 @@ begin
       { a character of a string variable: the index, the byte, then the
         string made this variable's alone (the runtime copies one that is
         shared), put back in its place, checked and written }
-      Idx := LowerInt(ASub.IndexExpr, 'string index');
-      if (ASub.ValueExpr is TFuncCallExpr) and
-         IsBuiltinCall(TFuncCallExpr(ASub.ValueExpr), 'Chr') and
-         (TFuncCallExpr(ASub.ValueExpr).Args.Count = 1) then
-        Value := LowerInt(TASTExpr(TFuncCallExpr(ASub.ValueExpr).Args.Items[0]),
-          'byte stored in a string')
-      else if (ASub.ValueExpr is TStringLiteral) and
-              (Length(TStringLiteral(ASub.ValueExpr).Value) = 1) then
-        Value := B.Imm(Ord(TStringLiteral(ASub.ValueExpr).Value[0]), mtI64)
-      else
-        Value := LowerInt(ASub.ValueExpr, 'byte stored in a string');
-      if Value.IsReg then
-        Value := B.R(B.Convert(moTrunc, mtI8, Value), mtI8)
-      else
-        Value := B.Imm(WrapConst(Value.Value, 1, False), mtI8);
-      Addr := AddrOf(Local);
-      Uniq := B.Call('_StringUnique', mtPtr, [B.R(B.Load(mtPtr, Addr), mtPtr)]);
-      B.Store(mtPtr, B.R(Uniq, mtPtr), Dup(Addr));
-      LFail := NewLabel('rngfail');
-      LOk := NewLabel('rngok');
-      LChk := NewLabel('rngchk');
-      Branch(B.R(B.Compare(moICmp, mcEq, B.R(Uniq, mtPtr), B.Imm(0, mtPtr)), mtI8), LFail, LChk);
-      StartBlock(LChk);
-      Branch(B.R(B.Compare(moICmp, mcULt, Dup(Idx),
-        B.R(B.Load(mtI64, B.R(B.Binary(moAdd, mtPtr, B.R(Uniq, mtPtr), B.Imm(-8, mtPtr)), mtPtr)),
-          mtI64)), mtI8), LOk, LFail);
-      StartBlock(LFail);
-      B.CallList('_Raise_RangeError', mtVoid, FNoArgs);
-      Jump(LOk);
-      StartBlock(LOk);
-      B.Store(mtI8, Value, B.R(B.Binary(moAdd, mtPtr, B.R(Uniq, mtPtr),
-        B.R(B.Convert(moBitcast, mtPtr, Dup(Idx)), mtPtr)), mtPtr));
+      StringCharWrite(ASub.IndexExpr, ASub.ValueExpr, 0);
       Exit;
     end;
     if (Local = nil) or (Local.Desc = nil) or
@@ -1648,7 +1694,12 @@ begin
   end;
   if (AStmt.Expr.ResolvedType = nil) or (AStmt.Expr.ResolvedType.Kind <> tyClass) then
     Unsupported('raise of something that is not a class instance');
-  E := LowerExpr(AStmt.Expr);
+  FNoRecvHold := True;
+  try
+    E := LowerExpr(AStmt.Expr);
+  finally
+    FNoRecvHold := False;
+  end;
   if FStmtHeld.Count > 0 then
     Unsupported('raise of a value read through a temporary');
   if not FOwned then
