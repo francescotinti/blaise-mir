@@ -98,10 +98,44 @@ type
     function Has(const AName: string): Boolean;
   end;
 
+{ What goes before a class's name in its symbols: its unit's name with the
+  dots as underscores, unless the unit is the program AProgram or one of
+  those whose classes carry no unit name. }
+function ClassOwnerPrefix(const AProgram, AOwner: string): string;
+{ The stem of the symbols of the class or interface AType: an instance of a
+  generic one has no unit in it. }
+function ClassTypeSym(const AProgram: string; AType: TTypeDesc): string;
+
 implementation
 
 const
   STRING_HEADER = 24;
+
+function ClassOwnerPrefix(const AProgram, AOwner: string): string;
+var
+  I: Int;
+begin
+  Result := '';
+  if (AOwner = '') or ((AProgram <> '') and SameText(AOwner, AProgram)) or
+     SameText(AOwner, 'System') or
+     ((Length(AOwner) >= 4) and SameText(Copy(AOwner, 0, 4), 'rtl.')) or
+     ((Length(AOwner) >= 7) and SameText(Copy(AOwner, 0, 7), 'blaise_')) then
+    Exit;
+  for I := 0 to Length(AOwner) - 1 do
+    if Copy(AOwner, I, 1) = '.' then
+      Result := Result + '_'
+    else
+      Result := Result + Copy(AOwner, I, 1);
+  Result := Result + '_';
+end;
+
+function ClassTypeSym(const AProgram: string; AType: TTypeDesc): string;
+begin
+  if Pos('<', AType.Name) >= 0 then
+    Result := CodegenMangle(AType.Name)
+  else
+    Result := ClassOwnerPrefix(AProgram, AType.OwningUnit) + CodegenMangle(AType.Name);
+end;
 
 function ImplSym(const AImpl: string): string;
 begin
@@ -329,21 +363,8 @@ begin
 end;
 
 function TDataWriter.OwnerPrefix(const AOwner: string): string;
-var
-  I: Int;
 begin
-  Result := '';
-  if (AOwner = '') or ((FProgram <> '') and SameText(AOwner, FProgram)) or
-     SameText(AOwner, 'System') or
-     ((Length(AOwner) >= 4) and SameText(Copy(AOwner, 0, 4), 'rtl.')) or
-     ((Length(AOwner) >= 7) and SameText(Copy(AOwner, 0, 7), 'blaise_')) then
-    Exit;
-  for I := 0 to Length(AOwner) - 1 do
-    if Copy(AOwner, I, 1) = '.' then
-      Result := Result + '_'
-    else
-      Result := Result + Copy(AOwner, I, 1);
-  Result := Result + '_';
+  Result := ClassOwnerPrefix(FProgram, AOwner);
 end;
 
 { The stem of a class or interface declared in the module being written. }
