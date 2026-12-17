@@ -720,7 +720,7 @@ begin
     begin
       { its two words go in two registers, as upstream passes them; by
         value only, which is the form that keeps its own reference }
-      if P.IsVarParam or P.IsOutParam or P.IsOpenArray or P.IsConstParam then
+      if P.IsVarParam or P.IsOutParam or P.IsOpenArray then
         Unsupported('interface parameter ' + P.ParamName + ' that is not by value');
       if (ADecl.CapturedVars <> nil) and (ADecl.CapturedVars.Count > 0) then
         Unsupported('interface parameter ' + P.ParamName + ' of a nested routine');

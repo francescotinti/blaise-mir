@@ -31,9 +31,11 @@ type
       out AData, AHigh: TMirOperand);
     function MethodPtrPlace(AExpr: TASTExpr): TMirOperand;
     function IntfVar(AExpr: TASTExpr; const AName, AWhat: string): TLocal;
+    procedure IntfWords(AExpr: TASTExpr; const AName: string; AIsGlobal: Boolean;
+      ABase: TFieldInfo; const AWhat: string; out AObj, ATab: Int; out AHeld: Boolean);
     function LowerIntfCall(const AObjName: string; AObjExpr: TASTExpr; AIsGlobal: Boolean;
       AIntf: TTypeDesc; const AMethod: string; AArgs: TObjectList;
-      ARet: TTypeDesc): TMirOperand;
+      ARet: TTypeDesc; ABase: TFieldInfo = nil): TMirOperand;
     function AddressArgument(AExpr: TASTExpr; AParam: TMethodParam; const AName: string): TMirOperand;
     function FixedArrayArgument(AExpr: TASTExpr; AParam: TMethodParam; const AName: string): TMirOperand;
     function LowerCall(ADecl: TMethodDecl; AArgs: TObjectList; const AName: string;
@@ -270,9 +272,84 @@ begin
     N := TIdentExpr(AExpr).Name;
   end;
   Result := FindVar(N);
-  if (Result = nil) or (not IsIntf(Result.Desc)) or (Result.Fields = '') or
-     not Result.ByRef then
+  { a const parameter's two words are in the frame too, lent by the caller }
+  if (Result = nil) or (not IsIntf(Result.Desc)) or
+     ((Result.Fields = '') and not Result.IsConst) or not Result.ByRef then
     Unsupported(AWhat + ' that is not a variable of this routine');
+end;
+
+{ Where the two words of an interface value are, to read them: the address
+  of the object's and the address of the table's.  A variable of this
+  routine keeps them in the frame; a module-level variable has a label for
+  each; a field has them side by side.  AHeld: the place is a variable of
+  this routine that owns its reference, so a call through it needs none of
+  its own (upstream's RecvNameIsHeld). }
+procedure TLowerCalls.IntfWords(AExpr: TASTExpr; const AName: string; AIsGlobal: Boolean;
+  ABase: TFieldInfo; const AWhat: string; out AObj, ATab: Int; out AHeld: Boolean);
+var
+  V: TLocal;
+  Id: TIdentExpr;
+  Field: TFieldInfo;
+  N: string;
+  G: Boolean;
+  A: TMirOperand;
+begin
+  AHeld := False;
+  N := AName;
+  G := AIsGlobal;
+  Field := ABase;
+  if AExpr <> nil then
+  begin
+    if AExpr is TIdentExpr then
+    begin
+      Id := TIdentExpr(AExpr);
+      if Id.IsThreadVar or Id.IsConstant or Id.IsMetaclassRef or (Id.QualifierUnit <> '') then
+        Unsupported(AWhat + ' that is not a variable of this routine');
+      if Id.IsImplicitSelf then
+      begin
+        if Id.ImplicitFieldInfo = nil then
+          Unsupported(AWhat + ' that is not a variable of this routine');
+        Field := TFieldInfo(Id.ImplicitFieldInfo);
+      end
+      else
+      begin
+        N := Id.Name;
+        G := Id.IsGlobal;
+      end;
+    end
+    else if (AExpr is TFieldAccessExpr) and IsFieldPlace(AExpr) and not ExprMayCall(AExpr) then
+    begin
+      A := FieldPlace(AExpr, AWhat, Field);
+      if FOwned or (Field = nil) or (not IsIntf(Field.TypeDesc)) or Field.IsWeak or
+         (not A.IsReg) then
+        Unsupported(AWhat + ' that is not a variable of this routine');
+      AObj := A.Reg;
+      ATab := B.Binary(moAdd, mtPtr, B.R(AObj, mtPtr), B.Imm(8, mtPtr));
+      Exit;
+    end
+    else
+      Unsupported(AWhat + ' that is not a variable of this routine');
+  end;
+  if Field <> nil then
+  begin
+    { a field of Self }
+    if (not IsIntf(Field.TypeDesc)) or Field.IsWeak or (FSelfReg < 0) then
+      Unsupported(AWhat + ' that is not a variable of this routine');
+    A := FieldAddr(SelfValue(), Field);
+    AObj := B.Copy(mtPtr, A);
+    ATab := B.Binary(moAdd, mtPtr, B.R(AObj, mtPtr), B.Imm(8, mtPtr));
+    Exit;
+  end;
+  if G then
+  begin
+    AObj := B.Copy(mtPtr, GlobalAddr(N + '_obj'));
+    ATab := B.Copy(mtPtr, GlobalAddr(N + '_itab'));
+    Exit;
+  end;
+  V := IntfVar(nil, N, AWhat);
+  AObj := V.Reg;
+  ATab := B.Binary(moAdd, mtPtr, B.R(V.Reg, mtPtr), B.Imm(8, mtPtr));
+  AHeld := V.Fields <> '';
 end;
 
 { Recv.Method(Args) where Recv is an interface: the routine's address is
@@ -282,23 +359,22 @@ end;
   nil for a procedure. }
 function TLowerCalls.LowerIntfCall(const AObjName: string; AObjExpr: TASTExpr;
   AIsGlobal: Boolean; AIntf: TTypeDesc; const AMethod: string; AArgs: TObjectList;
-  ARet: TTypeDesc): TMirOperand;
+  ARet: TTypeDesc; ABase: TFieldInfo = nil): TMirOperand;
 var
   Intf: TInterfaceTypeDesc;
   Params, Ops: TObjectList;
   P: TIntfParamInfo;
-  V: TLocal;
-  I, Idx, Mark, N, Obj, Tab, Fn, Reg: Int;
+  I, Idx, Mark, N, Obj, Tab, Fn, Reg, WObj, WTab: Int;
+  Held: Boolean;
   Op: TMirOperand;
   Ret: TMirType;
 begin
   Result := nil;
   if FRecDestReg >= 0 then
     Unsupported('record assigned from a call through an interface');
-  if AIsGlobal or not (AIntf is TInterfaceTypeDesc) then
+  if not (AIntf is TInterfaceTypeDesc) then
     Unsupported('interface call ' + AMethod + ' on something that is not a variable of this routine');
   Intf := TInterfaceTypeDesc(AIntf);
-  V := IntfVar(AObjExpr, AObjName, 'interface call ' + AMethod + ' on something');
   Idx := Intf.MethodIndex(AMethod);
   if Idx < 0 then
     Unsupported('interface call to unknown method ' + AMethod);
@@ -331,8 +407,17 @@ begin
         HoldTemp(Op, TASTExpr(AArgs.Items[I]).ResolvedType);
       Ops.Add(Op);
     end;
-    Obj := B.Load(mtPtr, B.R(V.Reg, mtPtr));
-    Tab := B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(V.Reg, mtPtr), B.Imm(8, mtPtr)), mtPtr));
+    IntfWords(AObjExpr, AObjName, AIsGlobal, ABase,
+      'interface call ' + AMethod + ' on something', WObj, WTab, Held);
+    Obj := B.Load(mtPtr, B.R(WObj, mtPtr));
+    Tab := B.Load(mtPtr, B.R(WTab, mtPtr));
+    if not Held then
+    begin
+      { nothing of this routine's keeps the object alive: it gets a
+        reference for the call, which may give the place another object }
+      B.Retain(akClass, B.R(Obj, mtPtr));
+      HoldKind(B.R(Obj, mtPtr), akClass);
+    end;
     if Idx = 0 then
       Fn := B.Load(mtPtr, B.R(Tab, mtPtr))
     else
@@ -860,7 +945,8 @@ var
   Want, Ret: TMirType;
   RecRet, RecSret, IntfRet: Boolean;
   OAData, OAHigh: TMirOperand;
-  Dest, IDest: Int;
+  Dest, IDest, WObj, WTab: Int;
+  WHeld: Boolean;
   Slot: string;
   IV: TLocal;
 begin
@@ -993,10 +1079,10 @@ begin
           Unsupported('argument to ' + AName + ' converted to an interface');
         if (Ops.Count > 4) or ((AGlobalSelf <> '') and (Ops.Count > 3)) then
           Unsupported('interface argument to ' + AName + ' that may be passed on the stack');
-        IV := IntfVar(TASTExpr(AArgs.Items[I]), '', 'interface argument to ' + AName);
-        Ops.Add(B.R(B.Load(mtPtr, B.R(IV.Reg, mtPtr)), mtPtr));
-        Ops.Add(B.R(B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(IV.Reg, mtPtr),
-          B.Imm(8, mtPtr)), mtPtr)), mtPtr));
+        IntfWords(TASTExpr(AArgs.Items[I]), '', False, nil, 'interface argument to ' + AName,
+          WObj, WTab, WHeld);
+        Ops.Add(B.R(B.Load(mtPtr, B.R(WObj, mtPtr)), mtPtr));
+        Ops.Add(B.R(B.Load(mtPtr, B.R(WTab, mtPtr)), mtPtr));
         Continue;
       end;
       Op := LowerValueOf(TASTExpr(AArgs.Items[I]), TMethodParam(ADecl.Params.Items[I]).ResolvedType);
