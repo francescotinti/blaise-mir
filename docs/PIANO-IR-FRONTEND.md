@@ -1335,3 +1335,13 @@ Programmi di prova: `refargs2`, `strfieldchar`, `recvhold`. Catena completa verd
 Nelle due suite: 16 routine rimaste a upstream (9 + 7): closure e routine annidate (11), `for … in` (2), tipi locali (1), più due da rimisurare.
 
 Programmi di prova: `bigsets`, `recarr2`, `elemrefs`. Catena completa verde (108 programmi).
+
+## 71. `for … in` su insiemi, array ed elementi record (17 dicembre 2026)
+
+- **Su un insieme**: l'insieme è valutato una volta in una variabile che il front-end ha già preparato; un indice prova in ordine ogni membro possibile e il corpo gira per quelli presenti (`_SetIn` per gli insiemi oltre 64 membri).
+- **Su un array fisso o dinamico** di valori di una parola, stringhe o oggetti: un indice del ciclo, l'elemento letto dov'è, senza controllo dei limiti; per un array dinamico la lunghezza è riletta a ogni giro, come upstream. Array dato da una chiamata, elementi record: rifiutati.
+- **Enumeratore che dà un record** (`for M in TList<TMatch>`): la chiamata a `Current` scrive nella variabile del ciclo, che prima rende ciò che teneva.
+
+Nelle due suite: 13 routine rimaste a upstream (7 + 6), tutte closure, routine annidate o tipi locali.
+
+Programmi di prova: `forinkinds`, `forinsets`. Catena completa verde (110 programmi).
