@@ -1653,3 +1653,33 @@ Il compilatore auto-costruito è più grande di quello costruito da upstream (9,
 Per un programma che sta in piedi da solo su Linux x86-64, compilatore compreso, upstream non genera codice né dati, non assembla e non collega; di upstream restano, usati come libreria e mai modificati, lexer, parser, analisi semantica, caricamento delle unit, e i sorgenti di runtime e libreria standard. Upstream resta l'oracolo dei test.
 
 Manca il collegamento dinamico (programmi che legano librerie C, modalità `--debug`): parte 7d.
+
+## 87. Parte 7d: collegamento dinamico proprio (17 dicembre 2026)
+
+Un programma che lega librerie C, o che usa un simbolo C che il runtime non definisce, o costruito con `--dynamic`, non passa più dal linker di upstream: `mir.link.elf` scrive anche l'eseguibile che il loader completa (PIE, base zero), byte per byte quello che scrive il linker di upstream dagli stessi oggetti.
+
+### Cosa c'è
+
+- `TMirLinker.SetDynamic`, `NeedLibrary`. La disposizione ricalca `LayoutDynamic` di upstream: intestazioni (11 program header), `.interp`, `.hash` (tabella System V, un bucket per simbolo importato), `.dynsym`, `.dynstr`, `.rela.dyn` (spazio riservato per ogni rilocazione assoluta a 64 bit), `.rela.plt`, dati in sola lettura; codice e `.plt`; `.init_array`, `.fini_array`, `.dynamic`, `.got` (protetti dopo il caricamento: tutto è legato al caricamento, `DF_BIND_NOW`); dati scrivibili, immagine dei thread, dati azzerati.
+- Ogni simbolo non debole che nessun oggetto definisce diventa una routine di libreria con il suo stub nella `.plt`; ogni indirizzo assoluto scritto nei dati è elencato come `R_X86_64_RELATIVE`.
+- `mir.link.libs` (nuovo): dal nome breve della libreria (`m`, `pthread`) al nome che il loader deve cercare, letto dal `DT_SONAME` del file trovato nelle directory di ricerca (`--lib-path`, `LD_LIBRARY_PATH`, `LIBRARY_PATH`, quelle di sistema), seguendo gli script del linker; se il file non c'è vale il nome atteso, come in upstream.
+- `LinkHere` segue la politica di upstream: statico se può; dinamico se il programma lega librerie (con la stessa nota di upstream su stderr), se restano simboli C non risolti (secondo tentativo, con la nota), o con `--dynamic`. Il runtime del profilo dinamico (`runtime.start.linux`, `runtime.errno.linux`, ...) è compilato da blaise-mir come quello statico, in una sua directory di cache.
+- Nuove opzioni del driver: `--static`, `--dynamic`, `--lib-path` / `-Fl`.
+
+Restano a upstream, che li segnala: `--static` su un programma che lega librerie, e un simbolo del compilatore (`typeinfo_`, `vtable_`, ...) che nessuno definisce.
+
+### Non fatto
+
+- Le rilocazioni attraverso la GOT (`GOTPCREL`): né il codice dell'IR né il runtime le usano; un oggetto che le contiene è rifiutato.
+- I simboli esportati al loader (`CrtExports`): servono solo su FreeBSD.
+- blaise-mir non ha la modalità `--debug` (informazioni di debug OPDF, rapporto sulle perdite): è fuori da questo incremento.
+
+### Verifica (`tests/link.sh`)
+
+- i 128 programmi collegati una seconda volta con `--dynamic`: immagine identica a quella del linker di upstream, stessa uscita delle build di upstream;
+- due programmi che legano la libreria C (per nome nudo, e nominando `c` e `m`): immagine identica, stessa uscita, stessa nota, stesse librerie chieste al loader della build di upstream; `--static` su uno dei due è rifiutato;
+- i test della libreria standard (legano `dl` e `pthread`): immagine identica, 6.706.288 byte, e passano (1210 test);
+- gli oggetti del runtime, ora 27 (i due profili), definiscono ciò che definiscono quelli di upstream;
+- `tests/selfhost.sh`: i 44 oggetti del runtime nei due profili (25 + 19) e un programma collegato per il loader sono gli stessi byte dal compilatore auto-costruito e da `target/blaise-mir`.
+
+Con questo, su Linux x86-64 nessun programma dei test passa più dal generatore, dall'assemblatore, dal linker o dagli oggetti di upstream.

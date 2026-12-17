@@ -41,24 +41,28 @@ else
 fi
 
 # the runtime it compiled for itself against the one target/blaise-mir compiled
+# (both sets: for a program that stands on its own and for one the loader finishes)
 "$MIR" --mir-own --source "$PRG/shapes.pas" --unit-path "$STD" --output warm.x > /dev/null 2>&1
-A=$(ls -td "$ROOT"/target/rtl/mir/*/ 2>/dev/null | head -1)
-B=$(ls -td "$WORK"/rtl/mir/*/ 2>/dev/null | head -1)
+"$MIR" --mir-own --dynamic --source "$PRG/shapes.pas" --unit-path "$STD" --output warm.d > /dev/null 2>&1
+./stage3 --mir-own --dynamic --source "$PRG/shapes.pas" --unit-path "$STD" --unit-path "$PRG" --rtl-src "$SRC" --output warm.self > warm.log 2>&1
 RN=0
 RBAD=0
-if [ -z "$A" ] || [ -z "$B" ]; then
-  echo "FAIL selfhost: the runtime's objects were not found"
-  FAIL=1
-else
+RD=0
+for B in "$WORK"/rtl/mir/*/; do
+  # the same sources: the last part of the directory's name
+  A=$(ls -td "$ROOT"/target/rtl/mir/*-"$(basename "$B" | sed 's/.*-//')"/ 2>/dev/null | head -1)
+  [ -n "$A" ] || { echo "FAIL selfhost: target/blaise-mir has no runtime set $(basename "$B")"; RBAD=1; continue; }
+  RD=$((RD + 1))
   for o in "$A"*.o; do
     RN=$((RN + 1))
     cmp -s "$o" "$B$(basename "$o")" || { echo "FAIL selfhost: the runtime's $(basename "$o") differs"; RBAD=1; }
   done
-  if [ $RBAD = 0 ]; then
-    echo "ok  selfhost: the $RN objects of the runtime are the same bytes from either compiler"
-  else
-    FAIL=1
-  fi
+done
+if [ $RBAD = 0 ] && [ $RD = 2 ] && cmp -s warm.d warm.self; then
+  echo "ok  selfhost: the $RN objects of the runtime, in its $RD sets, are the same bytes from either compiler, and so is a program the loader finishes"
+else
+  echo "FAIL selfhost: the runtime's objects ($RD sets) or the program the loader finishes differ: $(head -1 warm.log | cut -c1-160)"
+  FAIL=1
 fi
 
 ls "$PRG"/*.pas | xargs -P "$(nproc)" -I{} sh -c '
