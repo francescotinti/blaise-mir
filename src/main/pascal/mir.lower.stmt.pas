@@ -603,6 +603,8 @@ var
   HeldType: TTypeDesc;
   Uniq: Int;
   LFail, LOk, LChk: string;
+  RecvOnce: Boolean;
+  RecvReg: Int;
 
   function Storage(): TMirOperand;
   var
@@ -610,6 +612,8 @@ var
     RecvType: TTypeDesc;
     Base: TFieldInfo;
   begin
+    if RecvReg >= 0 then
+      Exit(FieldAddr(B.R(RecvReg, mtPtr), AField.FieldInfo));
     if HeldSlot <> '' then
       Exit(B.R(B.SlotAddr(HeldSlot), mtPtr));
     if Local <> nil then
@@ -625,6 +629,19 @@ var
       GlobalKind(AField.IsGlobal, AField.IsClassAccess));
     if (not FRecvRecord) and not PlaceHolds(RecvType, AField.IsClassAccess) then
       Unsupported('element of an array field of a value that is not an object or a record');
+    if RecvOnce then
+    begin
+      { the object a call gave: asked for once, kept to the statement's end
+        when the call handed over a reference, and the array read from it
+        again each time, as upstream has it }
+      if Recv.Typ <> mtPtr then
+        Unsupported('element of an array field of a value that is not an object');
+      if FOwned then
+        HoldForStatement(Recv, RecvType);
+      FOwned := False;
+      RecvReg := B.Copy(mtPtr, Recv);
+      Exit(FieldAddr(B.R(RecvReg, mtPtr), AField.FieldInfo));
+    end;
     if FOwned then
       Unsupported('element of an array field of a call''s result');
     Result := FieldAddr(Recv, AField.FieldInfo);
@@ -684,6 +701,8 @@ begin
   Local := nil;
   GlobalName := '';
   HeldSlot := '';
+  RecvOnce := False;
+  RecvReg := -1;
   if (ASub <> nil) and (ASub.BaseExpr <> nil) and (ASub.BaseExpr.ResolvedType <> nil) and
      (ASub.BaseExpr.ResolvedType.Kind = tyString) and IsFieldPlace(ASub.BaseExpr) and
      (ASub.PropWriteInfo = nil) and (ASub.SetterCall = nil) then
@@ -810,10 +829,17 @@ begin
   else
   begin
     if (AField.FieldInfo = nil) or AField.IsClassVarWrite or AField.FieldInfo.IsWeak or
-       ((AField.ObjExpr <> nil) and ExprMayCall(AField.ObjExpr)) or
        (AField.IsGlobal and (AField.IsImplicitSelf or (AField.ObjExpr <> nil))) then
       Unsupported('element write to field ' + AField.FieldName + ' of a kind not covered');
     Arr := AField.FieldInfo.TypeDesc;
+    if (AField.ObjExpr <> nil) and ExprMayCall(AField.ObjExpr) then
+    begin
+      { the object comes from a call: upstream makes the call first, once }
+      if (Arr = nil) or (Arr.Kind <> tyDynArray) or (AField.ObjExpr.ResolvedType = nil) or
+         (AField.ObjExpr.ResolvedType.Kind <> tyClass) then
+        Unsupported('element write to field ' + AField.FieldName + ' of a kind not covered');
+      RecvOnce := True;
+    end;
     IndexExpr := AField.PropIndexExpr;
     ValueExpr := AField.Expr;
   end;
@@ -827,6 +853,8 @@ begin
     Unsupported('element write with no index');
   if Arr.Kind = tyDynArray then
   begin
+    if RecvOnce then
+      Storage();
     Idx := LowerInt(IndexExpr, 'array index');
     ElemAddr(Storage(), Arr, Idx);
     Value := LowerValueOf(ValueExpr, ElemTypeOf(Arr));
@@ -2216,6 +2244,7 @@ var
   Cur, I: Int;
   Fetch, Send: string;
   GAddr: Int;
+  Owned: Boolean;
 begin
   if AStmt.Expr = nil then
   begin
@@ -2269,8 +2298,15 @@ begin
   finally
     FNoRecvHold := False;
   end;
-  if FStmtHeld.Count > FHeldBase then
-    Unsupported('raise of a value read through a temporary');
+  { what the expression read through a temporary (the object a call
+    returned, whose field went into the message) upstream keeps for the
+    statement's end, which a raise never reaches; and at the raise it ends
+    the stretch in which its unwinder would release it.  So it is lost:
+    here its slot is emptied, and nobody releases it either }
+  Owned := FOwned;
+  for I := FHeldBase to FStmtHeld.Count - 1 do
+    B.Store(mtPtr, B.Imm(0, mtPtr), B.R(B.SlotAddr(FStmtHeld.Strings[I]), mtPtr));
+  FOwned := Owned;
   if not FOwned then
     B.Retain(akClass, E);
   B.Call('_Raise', mtVoid, [Dup(E)]);

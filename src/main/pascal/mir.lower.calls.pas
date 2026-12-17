@@ -118,6 +118,7 @@ function TLowerCalls.LowerMemberCall(const AName: string; AExpr: TASTExpr;
 var
   Recv: TMirOperand;
   RecvType: TTypeDesc;
+  Dest, IDest: Int;
 begin
   if ADecl = nil then
     Unsupported('call to unresolved method ' + AMember);
@@ -136,7 +137,28 @@ begin
     Exit(LowerCall(ADecl, AArgs, AMember, nil, ADecl.VTableSlot >= 0, AName));
   end
   else
+  begin
+    { the place a record result is to come back in is this call's, not one
+      of a call that yields the receiver }
+    Dest := FRecDestReg;
+    IDest := FIntfDestReg;
+    FRecDestReg := -1;
+    FIntfDestReg := -1;
+    if (Dest >= 0) and (AExpr <> nil) and ExprMayCall(AExpr) and
+       (ADecl.ResolvedReturnType <> nil) and (ADecl.ResolvedReturnType.Kind = tyRecord) then
+    begin
+      { upstream gives up what the place held, and clears it, before it
+        evaluates anything of the call: the receiver's own call finds it so }
+      if not IsPlainRecord(ADecl.ResolvedReturnType) then
+        ReleaseFields(RecordFields(ADecl.ResolvedReturnType), Dest);
+      if RecordResultBySret(ADecl.ResolvedReturnType) then
+        B.Call('memset', mtVoid, [B.R(Dest, mtPtr), B.Imm(0, mtI64),
+          B.Imm(ADecl.ResolvedReturnType.RawSize(), mtI64)]);
+    end;
     Recv := LowerReceiver(AName, AExpr, AImplicitBase, RecvType);
+    FRecDestReg := Dest;
+    FIntfDestReg := IDest;
+  end;
   if (RecvType <> nil) and (RecvType.Kind = tyRecord) and ADecl.IsRecordMethod and
      (not ADecl.IsStatic) and (not FOwned) and (Recv.Typ = mtPtr) then
     { a record's value is where it is: the method gets that address }
@@ -1260,7 +1282,7 @@ var
   OAData, OAHigh: TMirOperand;
   Dest, IDest, WObj, WTab: Int;
   WHeld: Boolean;
-  Slot: string;
+  Slot, Sym: string;
   IV: TLocal;
 begin
   Result := nil;
@@ -1410,10 +1432,39 @@ begin
       begin
         { the two words of a variable of this routine, lent for the call:
           the callee takes its own reference }
-        if not IsIntf(TASTExpr(AArgs.Items[I]).ResolvedType) then
-          Unsupported('argument to ' + AName + ' converted to an interface');
         if (Ops.Count > 4) or ((AGlobalSelf <> '') and (Ops.Count > 3)) then
           Unsupported('interface argument to ' + AName + ' that may be passed on the stack');
+        if TASTExpr(AArgs.Items[I]) is TNilLiteral then
+        begin
+          { no object and no table }
+          Ops.Add(B.Imm(0, mtPtr));
+          Ops.Add(B.Imm(0, mtPtr));
+          Continue;
+        end;
+        if (TASTExpr(AArgs.Items[I]).ResolvedType <> nil) and
+           (TASTExpr(AArgs.Items[I]).ResolvedType.Kind = tyClass) then
+        begin
+          { an object, with the table of its declared class for this
+            interface: lent as it is, upstream takes no reference }
+          Sym := '';
+          if FEnv <> nil then
+            Sym := FEnv.ItabFor(TASTExpr(AArgs.Items[I]).ResolvedType,
+              TMethodParam(ADecl.Params.Items[I]).ResolvedType, FFunc.Name);
+          if Sym = '' then
+            Unsupported('argument to ' + AName + ' converted to an interface whose table is not certain');
+          Op := LowerExpr(TASTExpr(AArgs.Items[I]));
+          if Op.Typ <> mtPtr then
+            Unsupported('argument to ' + AName + ' converted to an interface');
+          { one a call made for the occasion is given back when this call
+            returns, like any other argument }
+          if FOwned then
+            HoldTemp(Op, TASTExpr(AArgs.Items[I]).ResolvedType);
+          Ops.Add(Op);
+          Ops.Add(B.R(B.SymAddr(Sym), mtPtr));
+          Continue;
+        end;
+        if not IsIntf(TASTExpr(AArgs.Items[I]).ResolvedType) then
+          Unsupported('argument to ' + AName + ' converted to an interface');
         IntfWords(TASTExpr(AArgs.Items[I]), '', False, nil, 'interface argument to ' + AName,
           WObj, WTab, WHeld);
         Ops.Add(B.R(B.Load(mtPtr, B.R(WObj, mtPtr)), mtPtr));
