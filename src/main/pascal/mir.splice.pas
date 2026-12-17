@@ -63,6 +63,9 @@ type
     FAdded: TStringList;                             { the lines of the routines added }
     FOwnStrings: TStringList;                        { the pool's values, in the order asked for }
     FOwnIndex: TDictionary<string, Int>;             { a value's place in it }
+    FLabelLine: TDictionary<string, Int>;            { the line of every global label }
+    FLabelSec: TDictionary<string, string>;          { and the section it is in }
+    FLabelOrder: TStringList;                        { the global labels as they come }
     procedure Scan;
     procedure WriteUnwind(AOut: TStringList);
   public
@@ -107,6 +110,12 @@ type
       read (capacity, a reference count that says immortal, length), the
       bytes, a zero. }
     function OwnString(const AValue: string): string;
+    { What upstream's text gives the label AName, as TDataBlock.Text writes
+      a block: the section's name, the alignment and binding lines above
+      the label, the label, the indented lines below; '' without the label. }
+    function DataBlock(const AName: string): string;
+    { The global labels that head no routine, in order.  The caller frees it. }
+    function OtherLabels: TStringList;
     procedure ReplaceRoutine(const AName: string; ABody: TStringList; AUnwind: TUnwRoutine);
     { A routine upstream's text does not have, put after all of it.  Its
       body owns nothing an unwinding would have to clean. }
@@ -142,11 +151,17 @@ begin
   FOldRecord := TDictionary<string, TUnwRoutine>.Create();
   FLabels := TDictionary<string, Boolean>.Create();
   FStrings := TDictionary<string, string>.Create();
+  FLabelLine := TDictionary<string, Int>.Create();
+  FLabelSec := TDictionary<string, string>.Create();
+  FLabelOrder := TStringList.Create();
   Scan();
 end;
 
 destructor TAsmModule.Destroy;
 begin
+  FLabelOrder.Free();
+  FLabelSec.Free();
+  FLabelLine.Free();
   FOldRecord.Free();
   FUnwind.Free();
   FByName.Free();
@@ -441,7 +456,7 @@ end;
 procedure TAsmModule.Scan;
 var
   I, J, Prev, Listed: Int;
-  Name, L, Sec: string;
+  Name, L, Sec, Cur: string;
   Tls: Boolean;
   R: TAsmRoutine;
   Rec: TUnwRoutine;
@@ -452,6 +467,10 @@ begin
   FLabels.Clear();
   FStrings.Clear();
   Tls := False;
+  FLabelLine.Clear();
+  FLabelSec.Clear();
+  FLabelOrder.Clear();
+  Cur := 'text';
   for I := 0 to FLines.Count - 1 do
   begin
     L := FLines.Strings[I];
@@ -460,15 +479,33 @@ begin
     if Copy(Sec, 0, 1) = #9 then
       Sec := Copy(Sec, 1, Length(Sec) - 1);
     if Copy(Sec, 0, 9) = '.section ' then
-      Tls := (Pos('.tbss', Sec) >= 0) or (Pos('.tdata', Sec) >= 0)
+    begin
+      Tls := (Pos('.tbss', Sec) >= 0) or (Pos('.tdata', Sec) >= 0);
+      if Pos('.tbss', Sec) >= 0 then
+        Cur := 'tbss'
+      else if Pos('.tdata', Sec) >= 0 then
+        Cur := 'tdata'
+      else if Pos('.rodata', Sec) >= 0 then
+        Cur := 'rodata'
+      else
+        Cur := Sec;
+    end
     else if (Sec = '.text') or (Sec = '.data') or (Sec = '.bss') then
+    begin
       Tls := False;
+      Cur := Copy(Sec, 1, Length(Sec) - 1);
+    end;
     if (Length(L) < 2) or (Copy(L, Length(L) - 1, 1) <> ':') or
        (Copy(L, 0, 1) = '.') or (Copy(L, 0, 1) = #9) or (Pos(' ', L) >= 0) then
       Continue;
     Name := Copy(L, 0, Length(L) - 1);
     if not FLabels.ContainsKey(Name) then
+    begin
       FLabels.Add(Name, Tls);
+      FLabelLine.Add(Name, I);
+      FLabelSec.Add(Name, Cur);
+      FLabelOrder.Add(Name);
+    end;
     { a string literal of upstream's pool: a 24-byte header, the bytes, a NUL }
     if (Copy(Name, 0, 3) = '__s') and (I + 5 < FLines.Count) and
        (FLines.Strings[I + 3] = #9'.long -1') then
@@ -653,6 +690,47 @@ begin
   finally
     Records.Free();
   end;
+end;
+
+function TAsmModule.DataBlock(const AName: string): string;
+var
+  I, First, Last, N: Int;
+  L: string;
+begin
+  Result := '';
+  if not FLabelLine.TryGetValue(AName, I) then
+    Exit;
+  First := I;
+  while First > 0 do
+  begin
+    L := FLines.Strings[First - 1];
+    if (Copy(L, 0, 8) = '.balign ') or (Copy(L, 0, 7) = '.globl ') or (Copy(L, 0, 6) = '.weak ') then
+      Dec(First)
+    else
+      Break;
+  end;
+  Last := I;
+  while Last + 1 < FLines.Count do
+  begin
+    L := FLines.Strings[Last + 1];
+    if (Copy(L, 0, 1) = #9) and (Copy(L, 0, 9) <> #9'.section') then
+      Inc(Last)
+    else
+      Break;
+  end;
+  FLabelSec.TryGetValue(AName, Result);
+  for N := First to Last do
+    Result := Result + #10 + FLines.Strings[N];
+end;
+
+function TAsmModule.OtherLabels: TStringList;
+var
+  I: Int;
+begin
+  Result := TStringList.Create();
+  for I := 0 to FLabelOrder.Count - 1 do
+    if not FByName.ContainsKey(FLabelOrder.Strings[I]) then
+      Result.Add(FLabelOrder.Strings[I]);
 end;
 
 function TAsmModule.Text: string;

@@ -23,7 +23,7 @@ uses
   blaise.codegen.native.driver,
   uUnitLoader, uUnitInterface, uUnitInterfaceIO, uSemanticExport,
   uConfig, uToolchain, uDebugOPDF, uDebugFacts,
-  mir.splice, mir.unwind, mir.instr, mir.print, mir.verify, mir.lower.base, mir.lower, mir.synth, mir.homes, mir.live, mir.arc, mir.emit.x86_64;
+  mir.splice, mir.unwind, mir.data, mir.instr, mir.print, mir.verify, mir.lower.base, mir.lower, mir.synth, mir.homes, mir.live, mir.arc, mir.emit.x86_64;
 
 procedure Fail(const AMsg: string);
 begin
@@ -138,6 +138,7 @@ end;
 
 var
   MirEnabled, EmitMir, MirReport, MirSymbols: Boolean;
+  MirDataShow: Boolean;   { --mir-data: the report names the data labels and shows the differences }
   MirMakes: Boolean;                { build the routines no declaration stands for }
   MirOnly: string;
   MirFrom, MirUpTo, MirSeen: Int;   { --mir-range: the routines, counted in
@@ -817,6 +818,75 @@ begin
   end;
 end;
 
+{ Write the data of the classes and interfaces from the declarations and lay
+  each block beside upstream's: the report says which are the same, which
+  differ, and which labels of upstream's text nothing here writes yet. }
+procedure MirDataCheck(AProg: TProgram; AUnits: TObjectList; AModule: TAsmModule);
+var
+  W: TDataWriter;
+  Others: TStringList;
+  I, Same, Differ, Absent, Unwritten: Int;
+  Theirs: string;
+begin
+  W := TDataWriter.Create(AProg.Name, AProg.SymbolTable);
+  Others := nil;
+  try
+    try
+      if AUnits <> nil then
+        for I := 0 to AUnits.Count - 1 do
+          W.AddUnit(TUnit(AUnits.Items[I]));
+      W.AddProgram(AProg);
+    except
+      on E: Exception do
+      begin
+        WriteLn(StdErr, 'dataf ', E.Message);
+        Exit;
+      end;
+    end;
+    Same := 0;
+    Differ := 0;
+    Absent := 0;
+    Unwritten := 0;
+    for I := 0 to W.Count() - 1 do
+    begin
+      Theirs := AModule.DataBlock(W.Block(I).Name);
+      if Theirs = '' then
+      begin
+        Inc(Absent);
+        WriteLn(StdErr, 'datax ', W.Block(I).Name);
+      end
+      else if Theirs = W.Block(I).Text() then
+        Inc(Same)
+      else
+      begin
+        Inc(Differ);
+        WriteLn(StdErr, 'datad ', W.Block(I).Name);
+        if MirDataShow then
+        begin
+          WriteLn(StdErr, '--- upstream');
+          WriteLn(StdErr, Theirs);
+          WriteLn(StdErr, '--- here');
+          WriteLn(StdErr, W.Block(I).Text());
+        end;
+      end;
+    end;
+    Others := AModule.OtherLabels();
+    for I := 0 to Others.Count - 1 do
+      if not W.Has(Others.Strings[I]) then
+      begin
+        Inc(Unwritten);
+        if MirDataShow then
+          WriteLn(StdErr, 'datau ', Others.Strings[I]);
+      end;
+    WriteLn(StdErr, Others.Count, ' label(s) of data in the assembly: ', Same,
+      ' written the same here, ', Differ, ' written differently, ', Unwritten,
+      ' not written here; ', Absent, ' written here that the assembly lacks');
+  finally
+    Others.Free();
+    W.Free();
+  end;
+end;
+
 procedure MirRoutine(ADecl: TMethodDecl; AModule: TAsmModule; ACPU: TTargetCPU);
 var
   Fn: TMirFunction;
@@ -1101,6 +1171,12 @@ begin
       MirEnabled := True;
       MirReport := True;
     end
+    else if Arg = '--mir-data' then
+    begin
+      MirEnabled := True;
+      MirReport := True;
+      MirDataShow := True;
+    end
     else if Arg = '--mir-no-made' then
       { the routines a backend makes up stay upstream's: for finding a fault }
       MirMakes := False
@@ -1320,6 +1396,8 @@ begin
         ' made by the backend and left, ', MirMade, ' made here, ', MirHandAsm, ' written in assembly, ', J,
         ' others the walk did not meet');
       WriteLn(StdErr, MirDone, ' routine(s) through the IR, ', MirSkipped, ' kept from upstream');
+      if Opts.Target.CPU = cpuX86_64 then
+        MirDataCheck(Prog, Units, Module);
     end;
   end;
   try

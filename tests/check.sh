@@ -195,7 +195,7 @@ if [ "$1" = "--self" ]; then
   "$MIR" --source "$SRC/Blaise.pas" --unit-path "$SRC" --unit-path "$STD" --output blaise.ir --mir-report 2> self.rep
   ./blaise.ir --source "$SRC/Blaise.pas" --unit-path "$SRC" --unit-path "$STD" --rtl-src "$SRC" --no-incremental --output blaise.byir
   cmp blaise.up blaise.byir
-  echo "ok  self: the compiler with IR routines ($(tail -1 self.rep)) rebuilds the compiler identically"
+  echo "ok  self: the compiler with IR routines ($(grep 'routine(s) through' self.rep)) rebuilds the compiler identically"
   # The same compiler with and without IR routines, compiling one program,
   # must allocate and free exactly as many blocks.  Both outputs exist
   # before either runs: the compiler lists the working directory, at three

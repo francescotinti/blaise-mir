@@ -1420,3 +1420,21 @@ Ora il modulo ha un pool suo (`TAsmModule.OwnString`): un'etichetta `__ms<n>` pe
 **Come procede la parte 4.** Le stringhe potevano convivere con quelle di upstream perché hanno etichette nostre. Il resto dei dati no: variabili globali, `typeinfo_*`, `vtable_*`, `itab_*` hanno nomi che il runtime e le routine in assembly conoscono, e due definizioni non si collegano. Quindi: gli emettitori dei dati si scrivono uno alla volta e si verificano **confrontando il loro testo con quello di upstream**, etichetta per etichetta; lo scambio vero avviene tutto insieme nella parte 5, quando il modulo viene scritto da capo senza chiamare il generatore di upstream. Primo traguardo dello scambio: i programmi senza unit (`TObject` e le classi del programma soltanto).
 
 Programma di prova: `ownstrings`. Catena completa verde (121 programmi).
+
+## 78. Parte 4: i dati di classi e interfacce, scritti dalle dichiarazioni (17 dicembre 2026)
+
+Nuova unità `mir.data.pas`: `TDataWriter` scrive, dalle sole dichiarazioni (AST e descrittori di tipo), un blocco per ogni etichetta di:
+
+- stringhe dei nomi (`__cn_*`, comprese quelle dei metodi pubblicati e delle loro firme `__sig_*`);
+- tabelle dei metodi pubblicati (`methods_*`) e degli attributi (`attrs_*`, `methattrs_*`);
+- informazioni di tipo (`typeinfo_*`: nove parole per una classe, una per un'interfaccia);
+- tabelle dei metodi virtuali (`vtable_*`);
+- tabelle d'interfaccia (`itab_*`), liste `impllist_*`, e le tre istruzioni `itab_*_ivt<n>` che una voce nomina per arrivare a un metodo virtuale;
+
+per le classi dichiarate (unit e programma), per `TObject` e `TCustomAttribute`, per le istanze di classi e interfacce generiche (deboli, una volta sola per modulo).
+
+**Verifica per confronto.** `TAsmModule.DataBlock(etichetta)` estrae dal testo di upstream il blocco di un'etichetta (sezione, righe di allineamento e di visibilità, etichetta, righe indentate). `--mir-report` confronta ogni blocco scritto qui con quello di upstream e riassume: quanti uguali, quanti diversi, quante etichette di upstream nessuno scrive ancora qui, quanti blocchi nostri upstream non ha. `--mir-data` elenca le etichette e mostra le differenze. Nuovo script `tests/data.sh`: tutti i programmi di prova, le due suite e il compilatore, e pretende zero blocchi diversi e zero in più.
+
+Risultato al primo confronto: 4856 blocchi uguali sui 121 programmi, 2880 sulla suite della libreria, 8703 su quella del compilatore, 1150 sul compilatore; nessuno diverso.
+
+Lo scambio (usare i nostri blocchi al posto di quelli di upstream) non avviene qui: essendo identici non cambierebbe nulla. Avviene nella parte 5, quando il testo del modulo non verrà più da upstream.
