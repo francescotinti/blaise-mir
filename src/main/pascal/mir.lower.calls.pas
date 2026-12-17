@@ -2448,14 +2448,15 @@ begin
   end;
   if IsBuiltinCall(ACall, 'UpCase') and (ACall.Args.Count = 1) then
   begin
-    { of a string, its first byte.  Upstream does not release a string made
-      for the occasion, and neither does this: the reference is lost the
-      same way, so that both builds free the same blocks. }
+    { of a string, its first byte.  A string made for the occasion is given
+      back once the byte is read; upstream never releases it (UPSTREAM.md) }
     if (ArgType <> nil) and ArgType.IsString() then
     begin
       Arg := LowerExpr(TASTExpr(ACall.Args.Items[0]));
-      LoseFresh(Arg);
+      if FOwned then
+        HoldTemp(Arg, ArgType);
       Arg := B.R(B.Call('_OrdAt', mtI64, [Arg, B.Imm(0, mtI64)]), mtI64);
+      DropTemps(Mark);
     end
     else
       Arg := LowerInt(TASTExpr(ACall.Args.Items[0]), 'UpCase');
@@ -2783,14 +2784,18 @@ begin
   else if SameText(ACall.Name, 'PChar') and (ArgType <> nil) and
           (ArgType.Kind in [tyPointer, tyPChar, tyNil, tyString]) then
   begin
-    { the same address: of a string, where its bytes start.  No reference
-      is taken or given back: upstream never releases a string a call made
-      on the way, and the same is done here so that both builds free the
-      same blocks. }
+    { the same address: of a string, where its bytes start.  A string a
+      call made on the way lives until the statement ends, so that the
+      address is good for as long as the statement uses it; upstream never
+      releases it (UPSTREAM.md) }
     Result := LowerExpr(TASTExpr(ACall.Args.Items[0]));
     if FOwned and (ArgType.Kind <> tyString) then
       Unsupported('PChar of a call''s result');
-    LoseFresh(Result);
+    if FOwned then
+    begin
+      HoldForStatement(Result, ArgType);
+      FOwned := False;
+    end;
   end
   else if SameText(ACall.Name, 'Pointer') and (ArgType <> nil) and
           (KindOf(ArgType) = vkInt) and (ArgType.ByteSize() = 8) then

@@ -176,15 +176,6 @@ type
                                     first; not owning }
     FTryPool: TObjectList;        { owns every TTryCtx }
     FLoopTry: array of Int;       { per open loop, FTries.Count when entered }
-    FLoopHeld: array of Int;      { per open loop, FHeldBase when its body began }
-    FHeldBase: Int;               { the temporaries of FStmtHeld below this belong
-                                    to enclosing statements, which keep them to
-                                    their own end }
-    FHeldPlain: TStringList;      { per temporary so kept, a slot the unwinder
-                                    does not know: the value is there wherever
-                                    upstream's unwinder would not release it }
-    FHoldPlain: Boolean;          { a temporary held now goes to such a slot at once }
-    FPlainSlots: Int;
     FInFinally: Int;              { depth of finally blocks being lowered }
     FFinallyLoops: Int;           { FBreakTo.Count when the innermost began }
     FHandlerVars: TStringList;    { the variable of each handler being
@@ -244,8 +235,6 @@ type
     function RecvNameHeld(const AName: string): Boolean;
     function RecvHeld(const AName: string; AExpr: TASTExpr; AImplicitBase: TFieldInfo): Boolean;
     procedure EndFullExpression;
-    procedure AbandonHeld(AFrom: Int);
-    function NewPlainHold: string;
     procedure HoldKindForStatement(AValue: TMirOperand; AKind: TMirArcKind);
     function SelfValue: TMirOperand;
     function FieldAddr(ABase: TMirOperand; AField: TFieldInfo): TMirOperand;
@@ -742,7 +731,6 @@ begin
   FContinueTo := TStringList.Create();
   FHeld := TStringList.Create();
   FStmtHeld := TStringList.Create();
-  FHeldPlain := TStringList.Create();
   FTries := TObjectList.Create(False);
   FTryPool := TObjectList.Create(True);
   FHandlerVars := TStringList.Create();
@@ -777,7 +765,6 @@ begin
   FTryPool.Free();
   FTries.Free();
   FStmtHeld.Free();
-  FHeldPlain.Free();
   FHeld.Free();
   FContinueTo.Free();
   FBreakTo.Free();
@@ -1581,38 +1568,11 @@ begin
   HoldKindForStatement(AValue, ArcKindOf(AType));
 end;
 
-{ A slot of the frame the unwinder does not know, nil on entry. }
-function TLowerBase.NewPlainHold: string;
-begin
-  Inc(FPlainSlots);
-  Result := 'hp' + IntToStr(FPlainSlots);
-  B.AddSlot(Result, 8, 8);
-  if not B.ClearAtEntry(Result) then
-    Unsupported('temporary kept to the end of a statement, in a routine with no place to clear its slot');
-end;
-
 { A temporary that lives until the statement ends.  It is kept in a slot
-  the unwind table lists, so that a fault in the statement gives it back;
-  or, where upstream's unwinder would not (FHoldPlain), in one it does not
-  list, with the listed one left empty. }
+  the unwind table lists, so that a fault in the statement gives it back. }
 procedure TLowerBase.HoldKindForStatement(AValue: TMirOperand; AKind: TMirArcKind);
-var
-  Plain: string;
 begin
-  Plain := '';
-  if FHoldPlain then
-  begin
-    Plain := NewPlainHold();
-    B.Store(mtPtr, Dup(AValue), B.R(B.SlotAddr(Plain), mtPtr));
-    FStmtHeld.Add(NewTempKind(B.Imm(0, mtPtr), AKind));
-  end
-  else
-    FStmtHeld.Add(NewTempKind(AValue, AKind));
-  while FHeldPlain.Count < FStmtHeld.Count - 1 do
-    FHeldPlain.Add('');
-  while FHeldPlain.Count > FStmtHeld.Count - 1 do
-    FHeldPlain.Delete(FHeldPlain.Count - 1);
-  FHeldPlain.Add(Plain);
+  FStmtHeld.Add(NewTempKind(AValue, AKind));
   SetLength(FStmtKinds, FStmtHeld.Count);
   FStmtKinds[FStmtHeld.Count - 1] := AKind;
 end;
@@ -1622,33 +1582,12 @@ procedure TLowerBase.EndFullExpression;
 var
   I: Int;
 begin
-  for I := FStmtHeld.Count - 1 downto FHeldBase do
+  for I := FStmtHeld.Count - 1 downto 0 do
   begin
     ReleaseTemp(FStmtHeld.Strings[I], FStmtKinds[I]);
     GiveBack(FStmtHeld.Strings[I], FStmtKinds[I]);
   end;
-  while FStmtHeld.Count > FHeldBase do
-    FStmtHeld.Delete(FStmtHeld.Count - 1);
-  while FHeldPlain.Count > FStmtHeld.Count do
-    FHeldPlain.Delete(FHeldPlain.Count - 1);
-end;
-
-{ A jump leaves the statements that keep the temporaries from AFrom up to
-  their own end.  Upstream releases those where each statement ends in the
-  text, which the jump never reaches: they are lost.  Here the slots are
-  emptied without a release, so that nothing gives them back later either. }
-procedure TLowerBase.AbandonHeld(AFrom: Int);
-var
-  I: Int;
-begin
-  if not FOpen then
-    Exit;
-  for I := AFrom to FHeldBase - 1 do
-  begin
-    B.Store(mtPtr, B.Imm(0, mtPtr), B.R(B.SlotAddr(FStmtHeld.Strings[I]), mtPtr));
-    if FHeldPlain.Strings[I] <> '' then
-      B.Store(mtPtr, B.Imm(0, mtPtr), B.R(B.SlotAddr(FHeldPlain.Strings[I]), mtPtr));
-  end;
+  FStmtHeld.Clear();
 end;
 
 function TLowerBase.SelfValue: TMirOperand;

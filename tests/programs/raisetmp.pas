@@ -5,7 +5,6 @@ type
   TParam = class
     TypeName: string;
     Name: string;
-    destructor Destroy; override;
   end;
   TMember = class
     Params: TList<TParam>;
@@ -13,11 +12,6 @@ type
     constructor Create();
     function First(): TParam;
   end;
-destructor TParam.Destroy;
-begin
-  WriteLn('param gone ', Name);
-  inherited Destroy();
-end;
 constructor TMember.Create();
 begin
   Params := TList<TParam>.Create();

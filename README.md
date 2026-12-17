@@ -38,7 +38,7 @@ target/blaise-mir --source prog.pas --output prog --mir-own
 
 ## How it is checked
 
-Upstream is the oracle. Every check compares against it: same program output, same number of heap blocks allocated and freed, same bytes where bytes can be compared.
+Upstream is the oracle. Every check compares against it: same program output, same number of heap blocks allocated and freed (but for memory upstream leaks and blaise-mir frees, declared case by case), same bytes where bytes can be compared.
 
 ```sh
 ./tests/unit.sh && ./tests/check.sh --self    # a few minutes

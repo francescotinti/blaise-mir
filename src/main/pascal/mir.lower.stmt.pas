@@ -27,9 +27,6 @@ type
     procedure LowerFor(AStmt: TForStmt);
     procedure LowerCaseStmt(AStmt: TCaseStmt);
     procedure NoteLoop;
-    function DeferHeld(ACond: TASTExpr; ALoop: Boolean; out ASaved: Int): Boolean;
-    function HoldsLost(AStmt: TASTStmt): Boolean;
-    procedure EndDeferred(ADeferred: Boolean; ASaved: Int);
     procedure PopExcFrame;
     procedure LeaveTries(ADepth: Int);
     procedure LowerFinally(ABody: TCompoundStmt);
@@ -1674,17 +1671,19 @@ var
   Value: TASTExpr;
   I, J, C, Sel32: Int;
   ElseL, Done, Next, Mid: string;
+  SelOwned: Boolean;
 begin
+  SelOwned := False;
   if AStmt.IsStringCase then
   begin
     { over a string: each label is compared by the runtime, in order.  The
-      selector is read once and kept as it is: upstream takes no reference
-      on it, and one a call or a concatenation made for the occasion it
-      never gives back, so neither does this }
+      selector is read once and kept as it is, with no reference taken.
+      One a call or a concatenation made for the occasion is given back
+      once the branch is chosen; upstream never releases it (UPSTREAM.md) }
     Sel := LowerExpr(AStmt.Selector);
     if Sel.Typ <> mtPtr then
       Unsupported('case over a string whose selector is not one');
-    LoseFresh(Sel);
+    SelOwned := FOwned;
     FOwned := False;
     Sel32 := B.Copy(mtPtr, Sel);
     EndFullExpression();
@@ -1746,10 +1745,14 @@ begin
     for I := 0 to AStmt.Branches.Count - 1 do
     begin
       StartBlock(Labels.Strings[I]);
+      if SelOwned then
+        B.Release(akString, B.R(Sel32, mtPtr));
       LowerStmt(TCaseBranch(AStmt.Branches.Items[I]).Stmt);
       Jump(Done);
     end;
     StartBlock(ElseL);
+    if SelOwned then
+      B.Release(akString, B.R(Sel32, mtPtr));
     LowerStmt(AStmt.ElseStmt);
     Jump(Done);
     StartBlock(Done);
@@ -1762,128 +1765,6 @@ procedure TLowerStmt.NoteLoop;
 begin
   SetLength(FLoopTry, FBreakTo.Count);
   FLoopTry[FBreakTo.Count - 1] := FTries.Count;
-  SetLength(FLoopHeld, FBreakTo.Count);
-  FLoopHeld[FBreakTo.Count - 1] := FHeldBase;
-end;
-
-{ The temporaries a condition held, once its value is known.  Upstream
-  releases them before the branch only when the condition is one it expects
-  to hold something (ExprMayDeferTransientBase); what any other condition
-  held it releases where the whole statement ends in the text.  So a loop
-  writes over the one of the turn before without releasing it, and a jump
-  out of the statement loses it.  True when they are kept that way: the
-  statements inside then leave them alone, and EndDeferred releases them.
-
-  Upstream's unwinder releases such a temporary only when the fault is
-  between the place in the text where it was stored and the place where it
-  is released.  A loop's body is written before its condition, so nothing
-  in the body is between them: once the condition is known the value goes
-  to a slot the unwinder does not know.  The arms of an if are between
-  them; but a raise statement written in them takes the temporary out of
-  the unwinder's hands for the whole statement (see HoldsLost). }
-function TLowerStmt.DeferHeld(ACond: TASTExpr; ALoop: Boolean; out ASaved: Int): Boolean;
-var
-  I, V: Int;
-  Slot, Yes, No: string;
-begin
-  ASaved := FHeldBase;
-  Result := (FStmtHeld.Count > FHeldBase) and not ExprMayDeferTransientBase(ACond);
-  if not Result then
-  begin
-    EndFullExpression();
-    Exit;
-  end;
-  if ALoop then
-    for I := FHeldBase to FStmtHeld.Count - 1 do
-      if FHeldPlain.Strings[I] = '' then
-      begin
-        { a turn that did not reach the operand keeps what the one before
-          left }
-        Slot := NewPlainHold();
-        FHeldPlain.Strings[I] := Slot;
-        Yes := NewLabel('held');
-        No := NewLabel('kept');
-        V := B.Load(mtPtr, B.R(B.SlotAddr(FStmtHeld.Strings[I]), mtPtr));
-        Branch(B.R(B.Compare(moICmp, mcNe, B.R(V, mtPtr), B.Imm(0, mtPtr)), mtI8), Yes, No);
-        StartBlock(Yes);
-        V := B.Load(mtPtr, B.R(B.SlotAddr(FStmtHeld.Strings[I]), mtPtr));
-        B.Store(mtPtr, B.R(V, mtPtr), B.R(B.SlotAddr(Slot), mtPtr));
-        B.Store(mtPtr, B.Imm(0, mtPtr), B.R(B.SlotAddr(FStmtHeld.Strings[I]), mtPtr));
-        Jump(No);
-        StartBlock(No);
-      end;
-  FHeldBase := FStmtHeld.Count;
-end;
-
-procedure TLowerStmt.EndDeferred(ADeferred: Boolean; ASaved: Int);
-var
-  I, P, V: Int;
-begin
-  if not ADeferred then
-    Exit;
-  for I := FHeldBase - 1 downto ASaved do
-    if FHeldPlain.Strings[I] <> '' then
-    begin
-      P := B.SlotAddr(FHeldPlain.Strings[I]);
-      V := B.Load(mtPtr, B.R(P, mtPtr));
-      B.Store(mtPtr, B.Imm(0, mtPtr), B.R(P, mtPtr));
-      B.Release(FStmtKinds[I], B.R(V, mtPtr));
-    end;
-  FHeldBase := ASaved;
-  EndFullExpression();
-end;
-
-{ Whether a raise statement is written in AStmt.  Upstream ends at each
-  one every stretch of the text in which its unwinder releases a temporary
-  an enclosing statement keeps, and marks the stretch as releasing nothing:
-  so a temporary an if keeps to its end is never given back by the unwinder
-  when one of its arms holds a raise, wherever the fault is.  A bare raise,
-  which sends on the exception being handled, ends nothing. }
-function TLowerStmt.HoldsLost(AStmt: TASTStmt): Boolean;
-var
-  I: Int;
-begin
-  Result := False;
-  if AStmt = nil then
-    Exit;
-  if AStmt is TRaiseStmt then
-    Exit(TRaiseStmt(AStmt).Expr <> nil);
-  if AStmt is TCompoundStmt then
-  begin
-    for I := 0 to TCompoundStmt(AStmt).Stmts.Count - 1 do
-      if HoldsLost(TASTStmt(TCompoundStmt(AStmt).Stmts.Items[I])) then
-        Exit(True);
-  end
-  else if AStmt is TIfStmt then
-    Result := HoldsLost(TIfStmt(AStmt).ThenStmt) or HoldsLost(TIfStmt(AStmt).ElseStmt)
-  else if AStmt is TWhileStmt then
-    Result := HoldsLost(TWhileStmt(AStmt).Body)
-  else if AStmt is TRepeatStmt then
-    Result := HoldsLost(TRepeatStmt(AStmt).Body)
-  else if AStmt is TForStmt then
-    Result := HoldsLost(TForStmt(AStmt).Body)
-  else if AStmt is TForInStmt then
-    Result := HoldsLost(TForInStmt(AStmt).Body)
-  else if AStmt is TCaseStmt then
-  begin
-    for I := 0 to TCaseStmt(AStmt).Branches.Count - 1 do
-      if HoldsLost(TCaseBranch(TCaseStmt(AStmt).Branches.Items[I]).Stmt) then
-        Exit(True);
-    Result := HoldsLost(TCaseStmt(AStmt).ElseStmt);
-  end
-  else if AStmt is TTryFinallyStmt then
-    Result := HoldsLost(TTryFinallyStmt(AStmt).TryBody) or
-      HoldsLost(TTryFinallyStmt(AStmt).FinallyBody)
-  else if AStmt is TTryExceptStmt then
-  begin
-    if HoldsLost(TTryExceptStmt(AStmt).TryBody) or HoldsLost(TTryExceptStmt(AStmt).ElseBody) or
-       HoldsLost(TTryExceptStmt(AStmt).ExceptBody) then
-      Exit(True);
-    if TTryExceptStmt(AStmt).Handlers <> nil then
-      for I := 0 to TTryExceptStmt(AStmt).Handlers.Count - 1 do
-        if HoldsLost(TExceptHandlerClause(TTryExceptStmt(AStmt).Handlers.Items[I]).Body) then
-          Exit(True);
-  end;
 end;
 
 procedure TLowerStmt.PopExcFrame;
@@ -2241,7 +2122,7 @@ procedure TLowerStmt.LowerRaise(AStmt: TRaiseStmt);
 var
   E: TMirOperand;
   V: TLocal;
-  Cur, I: Int;
+  Cur: Int;
   Fetch, Send: string;
   GAddr: Int;
   Owned: Boolean;
@@ -2299,16 +2180,15 @@ begin
     FNoRecvHold := False;
   end;
   { what the expression read through a temporary (the object a call
-    returned, whose field went into the message) upstream keeps for the
-    statement's end, which a raise never reaches; and at the raise it ends
-    the stretch in which its unwinder would release it.  So it is lost:
-    here its slot is emptied, and nobody releases it either }
+    returned, whose field went into the message) is kept for the
+    statement's end, which a raise never reaches: it is given back here,
+    once the exception has its own reference.  Upstream never releases it
+    (UPSTREAM.md) }
   Owned := FOwned;
-  for I := FHeldBase to FStmtHeld.Count - 1 do
-    B.Store(mtPtr, B.Imm(0, mtPtr), B.R(B.SlotAddr(FStmtHeld.Strings[I]), mtPtr));
-  FOwned := Owned;
-  if not FOwned then
+  if not Owned then
     B.Retain(akClass, E);
+  EndFullExpression();
+  FOwned := Owned;
   B.Call('_Raise', mtVoid, [Dup(E)]);
 end;
 
@@ -2343,8 +2223,8 @@ var
   Call: TProcCall;
   MS: TMethodCallStmt;
   Base: TFieldInfo;
-  Own, Deferred, Quiet: Boolean;
-  RecMark, RecIdx, HeldSaved: Int;
+  Own, Quiet: Boolean;
+  RecMark, RecIdx: Int;
 begin
   if AStmt = nil then
     Exit;
@@ -2383,15 +2263,12 @@ begin
   else if AStmt is TIfStmt then
   begin
     RecMark := FRecLive.Count;
-    Own := FHoldPlain;
-    FHoldPlain := (not ExprMayDeferTransientBase(TIfStmt(AStmt).Condition)) and
-      (HoldsLost(TIfStmt(AStmt).ThenStmt) or HoldsLost(TIfStmt(AStmt).ElseStmt));
-    try
-      Cond := LowerCondition(TIfStmt(AStmt).Condition);
-    finally
-      FHoldPlain := Own;
-    end;
-    Deferred := DeferHeld(TIfStmt(AStmt).Condition, False, HeldSaved);
+    Cond := LowerCondition(TIfStmt(AStmt).Condition);
+    { what the condition held is given back once its value is known.
+      Upstream does so only for some conditions and keeps the rest to the
+      statement's end in the text, where a loop's next turn writes over it
+      and a jump out loses it (UPSTREAM.md) }
+    EndFullExpression();
     { what a record the condition's calls returned holds is given up before
       the branch, as upstream gives it up once the comparison is made: a
       jump out of either arm then leaves nothing behind.  Not what a call
@@ -2419,7 +2296,6 @@ begin
       Jump(Join);
     end;
     StartBlock(Join);
-    EndDeferred(Deferred, HeldSaved);
   end
   else if AStmt is TForInStmt then
     LowerForInString(TForInStmt(AStmt))
@@ -2431,7 +2307,7 @@ begin
     Jump(Head);
     StartBlock(Head);
     Cond := LowerCondition(TWhileStmt(AStmt).Condition);
-    Deferred := DeferHeld(TWhileStmt(AStmt).Condition, True, HeldSaved);
+    EndFullExpression();
     Branch(Cond, Body, Done);
     StartBlock(Body);
     FBreakTo.Add(Done);
@@ -2442,7 +2318,6 @@ begin
     FContinueTo.Delete(FContinueTo.Count - 1);
     Jump(Head);
     StartBlock(Done);
-    EndDeferred(Deferred, HeldSaved);
   end
   else if AStmt is TRepeatStmt then
   begin
@@ -2460,10 +2335,9 @@ begin
     Jump(Head);
     StartBlock(Head);
     Cond := LowerCondition(TRepeatStmt(AStmt).Condition);
-    Deferred := DeferHeld(TRepeatStmt(AStmt).Condition, True, HeldSaved);
+    EndFullExpression();
     Branch(Cond, Done, Body);
     StartBlock(Done);
-    EndDeferred(Deferred, HeldSaved);
   end
   else if AStmt is TForStmt then
     LowerFor(TForStmt(AStmt))
@@ -2477,7 +2351,6 @@ begin
       Unsupported('Exit with a value the analyser did not lower');
     if FInFinally > 0 then
       Unsupported('Exit inside a finally block');
-    AbandonHeld(0);
     LeaveTries(0);
     Jump('exit');
   end
@@ -2487,7 +2360,6 @@ begin
       Unsupported('Break outside a loop');
     if (FInFinally > 0) and (FBreakTo.Count <= FFinallyLoops) then
       Unsupported('Break out of a finally block');
-    AbandonHeld(FLoopHeld[FBreakTo.Count - 1]);
     LeaveTries(FLoopTry[FBreakTo.Count - 1]);
     Jump(FBreakTo.Strings[FBreakTo.Count - 1]);
   end
@@ -2497,7 +2369,6 @@ begin
       Unsupported('Continue outside a loop');
     if (FInFinally > 0) and (FBreakTo.Count <= FFinallyLoops) then
       Unsupported('Continue out of a finally block');
-    AbandonHeld(FLoopHeld[FBreakTo.Count - 1]);
     LeaveTries(FLoopTry[FBreakTo.Count - 1]);
     Jump(FContinueTo.Strings[FContinueTo.Count - 1]);
   end
@@ -2690,7 +2561,7 @@ begin
   else
     Unsupported('statement ' + AStmt.ClassName);
   { a simple statement is done: a compound one has let go already }
-  if FStmtHeld.Count > FHeldBase then
+  if FStmtHeld.Count > 0 then
     EndFullExpression();
 end;
 

@@ -1,0 +1,20 @@
+# Programs in which blaise-mir frees blocks upstream never frees.
+# Each form is listed among upstream's defects in docs/UPSTREAM.md.
+# The heap checks (check.sh, own.sh) require every other program to allocate
+# and free exactly as upstream's build does, and these to free exactly the
+# number of blocks given here more; leak.sh lets their leak report be
+# shorter than upstream's, never longer or different.
+#
+# program     more-frees  form
+casestr       12          selector of a case over a string made by a call or a concatenation
+chars         1           UpCase of a string a call returned
+condheld      26          object a call returned, read in the condition of a loop or of an if that raises
+condrecord2   3           field of a record a call returned, read in a condition
+globalrecv    2           PChar of a string a call returned
+holdends      52          object a call returned, read in a condition
+holdrecs      17          field of a record a call returned, read in a condition
+mrecords      1           field of a record a call returned, read in a condition
+raisetmp      9           raise whose expression reads through the object a call returned
+recjump       2           field of a record a call returned, read in a condition whose statement a Break or an Exit leaves
+subidx        5           string made on the spot and subscripted with an index that runs code
+tail1         21          UpCase of a string a call returned

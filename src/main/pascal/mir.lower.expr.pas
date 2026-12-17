@@ -894,10 +894,14 @@ begin
     S := LowerExpr(AExpr.StrExpr);
     if S.Typ <> mtPtr then
       Unsupported('subscript of something that is not a string');
-    { a string made here (S + 'z') is not given back: on this path upstream
-      evaluates it after the index and releases nothing, and so does this }
-    LoseFresh(S);
-    FOwned := False;
+    { a string made here (S + 'z') lives until the statement ends, as on
+      the other path; on this one upstream evaluates it after the index and
+      never releases it (UPSTREAM.md) }
+    if FOwned then
+    begin
+      HoldForStatement(S, AExpr.StrExpr.ResolvedType);
+      FOwned := False;
+    end;
   end
   else
   begin

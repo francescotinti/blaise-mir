@@ -166,7 +166,9 @@ rm -f tries.dbg.up tries.dbg.plain tries.dbg.mir
 # Output alone does not show a reference that is never released, least of
 # all a string, which has no destructor to print.  So each program is run
 # again under gdb, counting entries to the runtime's allocation and release
-# routines: the IR build must allocate and free exactly as upstream's does.
+# routines: the IR build must allocate and free exactly as upstream's does,
+# but for the blocks upstream leaks and the IR build frees, which
+# heap-differences.txt lists program by program.
 if command -v gdb > /dev/null; then
   N=0
   for P in *.mir; do
@@ -174,13 +176,13 @@ if command -v gdb > /dev/null; then
     [ -x "$P.up" ] || continue
     U="$("$HERE/tests/heapcount.sh" "./$P.up")"
     M="$("$HERE/tests/heapcount.sh" "./$P.mir")"
-    if [ "$U" != "$M" ]; then
+    if ! "$HERE/tests/heapsame.sh" "$P" "$U" "$M"; then
       echo "FAIL heap: $P allocates and frees differently: upstream $U, IR $M"
       exit 1
     fi
     N=$((N + 1))
   done
-  echo "ok  heap: $N programs allocate and free the same number of blocks in both builds"
+  echo "ok  heap: $N programs allocate and free as upstream's builds do ($(grep -c '^[a-z]' "$HERE/tests/heap-differences.txt") of them free what upstream leaks, as declared)"
 else
   echo "skip heap: gdb not found, allocations and frees not compared"
 fi
@@ -197,7 +199,8 @@ if [ "$1" = "--self" ]; then
   cmp blaise.up blaise.byir
   echo "ok  self: the compiler with IR routines ($(grep 'routine(s) through' self.rep)) rebuilds the compiler identically"
   # The same compiler with and without IR routines, compiling one program,
-  # must allocate and free exactly as many blocks.  Both outputs exist
+  # must allocate exactly as many blocks, and free no fewer: the IR routines
+  # free what upstream's leak (docs/UPSTREAM.md).  Both outputs exist
   # before either runs: the compiler lists the working directory, at three
   # allocations a file, so a file one run leaves behind would show in the
   # other's count.
@@ -208,12 +211,12 @@ if [ "$1" = "--self" ]; then
     ./blaise.ir --source formats.pas --unit-path "$STD" --rtl-src "$SRC" --no-incremental --output heap.ir > /dev/null
     U="$("$HERE/tests/heapcount.sh" ./blaise.up --source formats.pas --unit-path "$STD" --rtl-src "$SRC" --no-incremental --output heap.up)"
     M="$("$HERE/tests/heapcount.sh" ./blaise.ir --source formats.pas --unit-path "$STD" --rtl-src "$SRC" --no-incremental --output heap.ir)"
-    if [ "$U" != "$M" ] || [ -z "$U" ]; then
+    if [ -z "$U" ] || ! echo "$U $M" | awk '{ exit !($1 == $5 && $2 == $6 && $7 >= $3 && $8 >= $4 && $7 <= $5 && $8 <= $6) }'; then
       echo "FAIL heap: the compiler with IR routines allocates and frees differently: without $U, with $M"
       exit 1
     fi
     cmp heap.up heap.ir
-    echo "ok  heap: the compiler with IR routines allocates and frees as many blocks in a compilation ($U)"
+    echo "ok  heap: the compiler with IR routines allocates as many blocks in a compilation and frees no fewer (without $U, with $M)"
   fi
   if command -v objdump > /dev/null; then
     "$HERE/tests/frames.sh" blaise.up blaise.ir 8192 > frames.out || { cat frames.out; echo "FAIL: a routine's frame is far above upstream's"; exit 1; }
