@@ -129,8 +129,14 @@ begin
   if (FDecl.EnvCaptured <> nil) and (FDecl.EnvCaptured.IndexOf('Self') >= 0) and
      ((FDecl.OwnerTypeName = '') or FDecl.IsStatic) and (not FDecl.IsAnonThunk) then
     Unsupported('routine whose closures use a Self it does not have');
-  if Body.TypeDecls.Count > 0 then
-    Unsupported('routine with local types');
+  { a type of the routine's own that is only a name for values: nothing is
+    emitted for it.  A class, a record or an interface has tables and
+    routines of its own, and stays upstream's. }
+  for I := 0 to Body.TypeDecls.Count - 1 do
+    if (not (TTypeDecl(Body.TypeDecls.Items[I]).ResolvedDesc is TTypeDesc)) or
+       (TTypeDesc(TTypeDecl(Body.TypeDecls.Items[I]).ResolvedDesc).Kind in
+        [tyClass, tyRecord, tyInterface]) then
+      Unsupported('routine with local types');
 
   Ret := mtVoid;
   RecRet := False;
@@ -179,8 +185,6 @@ begin
     NCapVars := 0;
     if (FDecl.EnclosingDecl <> nil) and (not FDecl.IsAnonThunk) and (FDecl.CapturedVars <> nil) then
     begin
-      if FDecl.EnclosingDecl.EnclosingDecl <> nil then
-        Unsupported('routine nested more than one deep');
       NCaps := FDecl.CapturedVars.Count;
       if NCaps > 24 then
         Unsupported('nested routine that uses more than 24 variables of its parent');
@@ -222,7 +226,7 @@ begin
     for I := 0 to Body.Decls.Count - 1 do
     begin
       D := TVarDecl(Body.Decls.Items[I]);
-      if D.IsGlobal or D.IsThreadVar or D.IsBlockScoped or (D.InitConst <> nil) or
+      if D.IsGlobal or D.IsThreadVar or (D.InitConst <> nil) or
          D.IsWeak or D.IsUnretained then
         Unsupported('local declaration that is not a plain variable');
       if (not IsPlainStaticArray(D.ResolvedType)) and (not IsIntf(D.ResolvedType)) and
@@ -249,11 +253,37 @@ begin
         if (J < 0) or (FVarNames.Strings[J] = 'result') then
           Unsupported('closure that shares ' + FDecl.EnvCaptured.Strings[I]);
         V := TLocal(FVars.Items[J]);
-        if V.ByRef or V.IsOpen or (KindOf(V.Desc) = vkNone) then
+        { a record with nothing counted in it lives there too, when it is
+          a local: reached by its address as any record is }
+        if V.ByRef or V.IsOpen or
+           ((KindOf(V.Desc) = vkNone) and not ((J >= Params) and IsPlainRecord(V.Desc))) then
           Unsupported('closure that shares ' + FDecl.EnvCaptured.Strings[I]);
         if J >= Params then
           V.InEnv := True;
       end;
+    end;
+    if FDecl.BlockEnvTypes <> nil then
+    begin
+      { the environments of blocks, after the routine's as upstream has
+        them; a variable one holds has no place in the frame }
+      for I := 0 to FDecl.BlockEnvTypes.Count - 1 do
+      begin
+        if (FEnv = nil) or not FEnv.HasSymbol('_FieldCleanup_' +
+             CodegenMangle(TRecordTypeDesc(FDecl.BlockEnvTypes.Items[I]).Name)) then
+          Unsupported('routine whose locals a closure captures');
+        B.AddManagedSlot('l.__envp_b' + IntToStr(I), akClass);
+      end;
+      if FDecl.BlockEnvCaptured <> nil then
+        for I := 0 to FDecl.BlockEnvCaptured.Count - 1 do
+        begin
+          J := FVarNames.IndexOf(LowerCase(FDecl.BlockEnvCaptured.Strings[I]));
+          if (J < Params) or (FVarNames.Strings[J] = 'result') then
+            Unsupported('closure that shares ' + FDecl.BlockEnvCaptured.Strings[I]);
+          V := TLocal(FVars.Items[J]);
+          if V.ByRef or V.IsOpen or (KindOf(V.Desc) = vkNone) then
+            Unsupported('closure that shares ' + FDecl.BlockEnvCaptured.Strings[I]);
+          V.InEnv := True;
+        end;
     end;
     for I := Params to FVars.Count - 1 do
     begin
@@ -294,6 +324,12 @@ begin
       CapDesc := nil;
       CapRef := False;
       CapConst := False;
+      { the variable is the nearest enclosing routine's that declares it:
+        one further out reaches this routine through the places the ones
+        between were handed and pass on }
+      Outer := FDecl.EnclosingDecl;
+      while Outer <> nil do
+      begin
       for J := 0 to Outer.Params.Count - 1 do
         if SameText(TMethodParam(Outer.Params.Items[J]).ParamName, FDecl.CapturedVars.Strings[I]) then
         begin
@@ -302,7 +338,7 @@ begin
             TMethodParam(Outer.Params.Items[J]).IsOutParam;
           CapConst := TMethodParam(Outer.Params.Items[J]).IsConstParam;
           if TMethodParam(Outer.Params.Items[J]).IsOpenArray then
-            CapDesc := nil;
+            Unsupported('open array ' + FDecl.CapturedVars.Strings[I] + ' of the parent used by a nested routine');
         end;
       if (CapDesc = nil) and SameText(FDecl.CapturedVars.Strings[I], 'Result') then
         CapDesc := Outer.ResolvedReturnType;
@@ -311,6 +347,10 @@ begin
           if (Outer.Body.Decls.Items[J] is TVarDecl) and
              (TVarDecl(Outer.Body.Decls.Items[J]).Names.IndexOf(FDecl.CapturedVars.Strings[I]) >= 0) then
             CapDesc := TVarDecl(Outer.Body.Decls.Items[J]).ResolvedType;
+        if (CapDesc <> nil) or Outer.IsAnonThunk then
+          Break;
+        Outer := Outer.EnclosingDecl;
+      end;
       { what the parent can hand over the address of (CaptureAddress) }
       if (CapDesc = nil) or ((KindOf(CapDesc) = vkNone) and not IsManaged(CapDesc)) or
          (CapDesc.Kind = tyRecord) or (FindVar(FDecl.CapturedVars.Strings[I]) <> nil) then
@@ -677,12 +717,24 @@ begin
         Inc(NCapVars);
       end;
     end;
+    if FDecl.BlockEnvCaptured <> nil then
+      for I := 0 to FDecl.BlockEnvCaptured.Count - 1 do
+      begin
+        { where the variable is changes each time its block is entered:
+          the statement that declares it says where }
+        V := FindVar(FDecl.BlockEnvCaptured.Strings[I]);
+        V.Reg := B.Copy(mtPtr, B.Imm(0, mtPtr));
+        V.ByRef := True;
+      end;
     B.ArmMark();
     LowerStmts(Body.Stmts);
     Jump('exit');
     StartBlock('exit');
     if FEnvSlot <> '' then
       B.Release(akClass, SlotValue(FEnvSlot));
+    if FDecl.BlockEnvTypes <> nil then
+      for I := 0 to FDecl.BlockEnvTypes.Count - 1 do
+        B.Release(akClass, SlotValue('l.__envp_b' + IntToStr(I)));
     for I := Params to FVars.Count - NCapVars - 1 do
     begin
       V := TLocal(FVars.Items[I]);
