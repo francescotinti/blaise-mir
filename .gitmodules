@@ -1,3 +1,6 @@
 [submodule "upstream"]
 	path = upstream
 	url = https://github.com/graemeg/blaise.git
+[submodule "pascalscript"]
+	path = pascalscript
+	url = https://github.com/francescotinti/pascal-server-pages.git

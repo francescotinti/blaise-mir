@@ -1777,7 +1777,7 @@ Variables in hybrid-mode debug builds.
 
 ## 91. A program from outside, and `case` over a string (17 December 2026)
 
-Until now every program built with `--mir-own` was either upstream's (the compiler, the standard library and its tests) or written here. [pascalscript](https://github.com/francescotinti/pascalscript) was used as a compile test: the first program not written for this purpose.
+Until now every program built with `--mir-own` was either upstream's (the compiler, the standard library and its tests) or written here. [pascalscript](https://github.com/francescotinti/pascal-server-pages) (the `pascalscript` submodule) was used as a compile test: the first program not written for this purpose.
 
 ### Where it stood
 
