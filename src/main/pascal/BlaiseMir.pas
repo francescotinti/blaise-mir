@@ -23,7 +23,7 @@ uses
   blaise.codegen.native.driver,
   uUnitLoader, uUnitInterface, uUnitInterfaceIO, uSemanticExport,
   uConfig, uToolchain, uDebugOPDF, uDebugFacts,
-  mir.splice, mir.unwind, mir.instr, mir.print, mir.verify, mir.lower.base, mir.lower, mir.homes, mir.live, mir.arc, mir.emit.x86_64;
+  mir.splice, mir.unwind, mir.instr, mir.print, mir.verify, mir.lower.base, mir.lower, mir.synth, mir.homes, mir.live, mir.arc, mir.emit.x86_64;
 
 procedure Fail(const AMsg: string);
 begin
@@ -138,11 +138,13 @@ end;
 
 var
   MirEnabled, EmitMir, MirReport, MirSymbols: Boolean;
+  MirMakes: Boolean;                { build the routines no declaration stands for }
   MirOnly: string;
   MirFrom, MirUpTo, MirSeen: Int;   { --mir-range: the routines, counted in
                                       the order met, the IR may take }
   MirDone, MirSkipped: Int;
   MirHandAsm: Int;                  { routines written in assembly: copied as they are }
+  MirMade, MirMadeKept: Int;        { routines no declaration stands for: built, and left }
   MirDebugLines: TStringList;       { with --debug-opdf: 'routine|label=line'
                                       for each line marker the IR emitted }
 
@@ -267,6 +269,96 @@ begin
   Result := Module.HasLabel(AName);
 end;
 
+{ A routine built without a declaration takes the place of upstream's.  The
+  function is freed here. }
+procedure MirInstall(Fn: TMirFunction; AModule: TAsmModule; ACPU: TTargetCPU);
+var
+  Errs, Body: TStringList;
+  Unw: TUnwRoutine;
+  Why, Name: string;
+begin
+  Why := '';
+  Name := Fn.Name;
+  Body := TStringList.Create();
+  try
+    try
+      Errs := TStringList.Create();
+      MirVerifyFunction(Fn, Errs);
+      if Errs.Count > 0 then
+        Fail('the making of ' + Name + ' produced invalid IR:' + LineEnding +
+          Errs.Text + MirFunctionText(Fn));
+      Errs.Free();
+      if ACPU <> cpuX86_64 then
+        Why := 'no emitter for this CPU yet'
+      else
+      begin
+        Unw := TUnwRoutine.Create();
+        EmitX86_64(Fn, 1000000 + MirMade, Body, Unw);
+        AModule.ReplaceRoutine(Name, Body, Unw);
+        if EmitMir then
+          WriteLn(MirFunctionText(Fn));
+      end;
+    except
+      on E: EMirEmitUnsupported do
+        Why := 'emitter: ' + E.Message;
+      on E: ESpliceError do
+        Why := E.Message;
+    end;
+  finally
+    Body.Free();
+    Fn.Free();
+  end;
+  if Why = '' then
+  begin
+    Inc(MirMade);
+    if MirReport then
+      WriteLn(StdErr, 'made  ', Name);
+  end
+  else
+  begin
+    Inc(MirMadeKept);
+    if MirReport then
+      WriteLn(StdErr, 'keepm ', Name, ': ', Why);
+  end;
+end;
+
+{ The cleanup of a class, or of the record of variables a routine shares
+  with its closures, when upstream emitted one under this name here. }
+procedure MirCleanup(const AStem: string; AType: TRecordTypeDesc; AModule: TAsmModule;
+  ACPU: TTargetCPU);
+var
+  Sym, Destroy: string;
+begin
+  if (not MirMakes) or (MirOnly <> '') then
+    Exit;
+  Sym := '_FieldCleanup_' + AStem;
+  if (MirWalked.IndexOf(Sym) >= 0) or (AModule.Find(Sym) = nil) then
+    Exit;
+  MirWalked.Add(Sym);
+  Destroy := CleanupDestroySymbol(AType);
+  MirInstall(SynthFieldCleanup(Sym, AType, Destroy), AModule, ACPU);
+end;
+
+{ The stem of a class's symbols: behind its unit's name when the unit
+  declares it, as upstream has it; found by asking which was emitted. }
+function CleanupStem(AType: TTypeDesc; AModule: TAsmModule): string;
+var
+  I: Int;
+begin
+  Result := '';
+  if (AType.OwningUnit <> '') and (Pos('<', AType.Name) < 0) then
+  begin
+    for I := 0 to Length(AType.OwningUnit) - 1 do
+      if Copy(AType.OwningUnit, I, 1) = '.' then
+        Result := Result + '_'
+      else
+        Result := Result + Copy(AType.OwningUnit, I, 1);
+    Result := Result + '_' + CodegenMangle(AType.Name);
+  end;
+  if (Result = '') or (AModule.Find('_FieldCleanup_' + Result) = nil) then
+    Result := CodegenMangle(AType.Name);
+end;
+
 procedure MirRoutine(ADecl: TMethodDecl; AModule: TAsmModule; ACPU: TTargetCPU);
 var
   Fn: TMirFunction;
@@ -290,6 +382,14 @@ begin
   if MirWalked.IndexOf(Shown) >= 0 then
     Exit;
   MirWalked.Add(Shown);
+  { what the routine shares with its closures has a cleanup of its own }
+  if (ADecl.EnvType is TRecordTypeDesc) and (not ADecl.IsAnonThunk) then
+    MirCleanup(CodegenMangle(TRecordTypeDesc(ADecl.EnvType).Name),
+      TRecordTypeDesc(ADecl.EnvType), AModule, ACPU);
+  if ADecl.BlockEnvTypes <> nil then
+    for K := 0 to ADecl.BlockEnvTypes.Count - 1 do
+      MirCleanup(CodegenMangle(TRecordTypeDesc(ADecl.BlockEnvTypes.Items[K]).Name),
+        TRecordTypeDesc(ADecl.BlockEnvTypes.Items[K]), AModule, ACPU);
   { the routines declared inside this one are routines of their own }
   if ADecl.Body.ProcDecls <> nil then
     for K := 0 to ADecl.Body.ProcDecls.Count - 1 do
@@ -396,6 +496,11 @@ var
 begin
   if AClasses <> nil then
     for I := 0 to AClasses.Count - 1 do
+      if TGenericInstance(AClasses.Items[I]).TypeDesc is TRecordTypeDesc then
+        MirCleanup(CodegenMangle(TGenericInstance(AClasses.Items[I]).TypeName),
+          TRecordTypeDesc(TGenericInstance(AClasses.Items[I]).TypeDesc), AModule, ACPU);
+  if AClasses <> nil then
+    for I := 0 to AClasses.Count - 1 do
       if TGenericInstance(AClasses.Items[I]).ClassDef <> nil then
         for J := 0 to TGenericInstance(AClasses.Items[I]).ClassDef.Methods.Count - 1 do
           MirRoutine(TMethodDecl(TGenericInstance(AClasses.Items[I]).ClassDef.Methods.Items[J]),
@@ -426,6 +531,9 @@ begin
     if TTypeDecl(ABlock.TypeDecls.Items[I]).Def is TClassTypeDef then
     begin
       Cls := TClassTypeDef(TTypeDecl(ABlock.TypeDecls.Items[I]).Def);
+      if TTypeDecl(ABlock.TypeDecls.Items[I]).ResolvedDesc is TRecordTypeDesc then
+        MirCleanup(CleanupStem(TTypeDesc(TTypeDecl(ABlock.TypeDecls.Items[I]).ResolvedDesc), AModule),
+          TRecordTypeDesc(TTypeDecl(ABlock.TypeDecls.Items[I]).ResolvedDesc), AModule, ACPU);
       for J := 0 to Cls.Methods.Count - 1 do
         MirRoutine(TMethodDecl(Cls.Methods.Items[J]), AModule, ACPU);
     end
@@ -462,6 +570,7 @@ begin
   if (ParamCount() > 0) and (ParamStr(1) = '--backend') then
     DelegateToUpstream();
   MirEnabled := False;
+  MirMakes := True;
   EmitMir := False;
   MirReport := False;
   MirSymbols := False;
@@ -473,6 +582,8 @@ begin
   MirDone := 0;
   MirSkipped := 0;
   MirHandAsm := 0;
+  MirMade := 0;
+  MirMadeKept := 0;
   SourceFile := '';
   OutputFile := '';
   EmitAsm := False;
@@ -532,6 +643,9 @@ begin
       MirEnabled := True;
       MirReport := True;
     end
+    else if Arg = '--mir-no-made' then
+      { the routines a backend makes up stay upstream's: for finding a fault }
+      MirMakes := False
     else if Arg = '--mir-no-registers' then
       { every value in the frame: for finding a fault in the promotion }
       MirHomesPromote := False
@@ -694,6 +808,9 @@ begin
     MirBlock(Prog.Block, Module, Opts.Target.CPU);
     MirInstances(Prog.GenericInstances, Prog.GenericRecordInstances,
       Prog.GenericMethodInstances, Module, Opts.Target.CPU);
+    { the two classes every program has, which have nothing to clean }
+    MirCleanup('TObject', nil, Module, Opts.Target.CPU);
+    MirCleanup('TCustomAttribute', nil, Module, Opts.Target.CPU);
     if MirReport then
     begin
       { what the assembly holds that the walk never met: the count above is
@@ -707,7 +824,10 @@ begin
           Rec := Module.Routine(I).Name;
           if (Copy(Rec, 0, 14) = '_FieldCleanup_') or (Copy(Rec, 0, 11) = '__DynElems_') or
              (Copy(Rec, 0, 5) = 'itab_') or (Rec = 'main') then
-            Inc(K)
+          begin
+            Inc(K);
+            WriteLn(StdErr, 'upstr ', Rec);
+          end
           else
           begin
             Inc(J);
@@ -715,7 +835,7 @@ begin
           end;
         end;
       WriteLn(StdErr, Module.RoutineCount(), ' routine(s) in the assembly: ', K,
-        ' made by the backend, ', MirHandAsm, ' written in assembly, ', J,
+        ' made by the backend and left, ', MirMade, ' made here, ', MirHandAsm, ' written in assembly, ', J,
         ' others the walk did not meet');
       WriteLn(StdErr, MirDone, ' routine(s) through the IR, ', MirSkipped, ' kept from upstream');
     end;
