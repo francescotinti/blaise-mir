@@ -36,6 +36,7 @@ type
     procedure LowerTryExcept(AStmt: TTryExceptStmt);
     procedure LowerFree(AStmt: TMethodCallStmt);
     procedure LowerForInString(AStmt: TForInStmt);
+    procedure LowerForInEnum(AStmt: TForInStmt);
     procedure LowerRaise(AStmt: TRaiseStmt);
     procedure LowerStmts(AStmts: TObjectList);
     procedure LowerStmt(AStmt: TASTStmt);
@@ -963,6 +964,75 @@ end;
   in a variable the semantic pass added for it, so that the body may change
   S; the variable gives it up when the loop ends, and the routine's exit
   does for a loop left by Exit or an exception. }
+{ for X in Coll, Coll a class with an enumerator: the enumerator the
+  collection hands over is kept in a variable the front end made for it and
+  given back when the routine leaves; each turn asks it to move on and, if
+  it did, takes what it stands on.  A collection a call returned is kept
+  the same way.  As upstream has it. }
+procedure TLowerStmt.LowerForInEnum(AStmt: TForInStmt);
+var
+  V, E, CV: TLocal;
+  Coll, Res: TMirOperand;
+  GetE, MoveN, Cur: TMethodDecl;
+  CurT: TTypeDesc;
+  Head, Body, Done: string;
+begin
+  GetE := TMethodDecl(AStmt.GetEnumDecl);
+  MoveN := TMethodDecl(AStmt.MoveNextDecl);
+  Cur := TMethodDecl(AStmt.CurrentDecl);
+  V := FindVar(AStmt.VarName);
+  E := FindVar(AStmt.EnumVarName);
+  CurT := Cur.ResolvedReturnType;
+  if AStmt.VarIsGlobal or (V = nil) or V.ByRef or (V.Desc = nil) or
+     (E = nil) or (E.Slot = '') or E.ByRef or (E.Desc = nil) or (E.Desc.Kind <> tyClass) or
+     (CurT = nil) or (CurT.Kind in [tyRecord, tyInterface, tyStaticArray]) or
+     IsMethodPtr(CurT) or IsRefProc(CurT) or (KindOf(CurT) = vkNone) or
+     (KindOf(V.Desc) <> KindOf(CurT)) or (IsManaged(V.Desc) <> IsManaged(CurT)) or
+     (IsManaged(CurT) and not (CurT.Kind in [tyString, tyClass])) or
+     (GetE.Params.Count <> 0) or (MoveN.Params.Count <> 0) or (Cur.Params.Count <> 0) or
+     (KindOf(MoveN.ResolvedReturnType) <> vkBool) or
+     (AStmt.CollExpr.ResolvedType = nil) or (AStmt.CollExpr.ResolvedType.Kind <> tyClass) then
+    Unsupported('for-in over an enumerator of a kind not covered');
+  Coll := LowerExpr(AStmt.CollExpr);
+  if Coll.Typ <> mtPtr then
+    Unsupported('for-in over an enumerator of a kind not covered');
+  if FOwned then
+  begin
+    CV := FindVar(AStmt.CollVarName);
+    if (AStmt.CollVarName = '') or (CV = nil) or (CV.Slot = '') or CV.ByRef then
+      Unsupported('for-in over a collection a call returned, with nowhere to keep it');
+    Coll := B.R(B.Copy(mtPtr, Coll), mtPtr);
+    WriteVar(CV, Dup(Coll), True, 'for-in');
+  end;
+  Res := LowerCall(GetE, FNoArgs, GetE.Name, Coll, GetE.VTableSlot >= 0);
+  if (Res = nil) or (Res.Typ <> mtPtr) then
+    Unsupported('for-in over an enumerator of a kind not covered');
+  WriteVar(E, Res, True, 'for-in');
+  Head := NewLabel('ficond');
+  Body := NewLabel('fibody');
+  Done := NewLabel('fiend');
+  Jump(Head);
+  StartBlock(Head);
+  Res := LowerCall(MoveN, FNoArgs, MoveN.Name, ReadVar(E), MoveN.VTableSlot >= 0);
+  if Res = nil then
+    Unsupported('for-in over an enumerator of a kind not covered');
+  Branch(B.R(B.Compare(moICmp, mcNe, Res, B.Imm(0, Res.Typ)), mtI8), Body, Done);
+  StartBlock(Body);
+  Res := LowerCall(Cur, FNoArgs, Cur.Name, ReadVar(E), Cur.VTableSlot >= 0);
+  if Res = nil then
+    Unsupported('for-in over an enumerator of a kind not covered');
+  { what the enumerator hands over is the variable's: no reference more }
+  WriteVar(V, Res, IsManaged(CurT), 'for-in');
+  FBreakTo.Add(Done);
+  FContinueTo.Add(Head);
+  NoteLoop();
+  LowerStmt(AStmt.Body);
+  FBreakTo.Delete(FBreakTo.Count - 1);
+  FContinueTo.Delete(FContinueTo.Count - 1);
+  Jump(Head);
+  StartBlock(Done);
+end;
+
 procedure TLowerStmt.LowerForInString(AStmt: TForInStmt);
 var
   V, Coll, Idx: TLocal;
@@ -970,6 +1040,13 @@ var
   Len, Ch: Int;
   Head, HasLen, Test, Body, Next, Done: string;
 begin
+  if (not AStmt.IsStringIter) and (not AStmt.IsArrayIter) and (not AStmt.IsDynArrayIter) and
+     (not AStmt.IsOpenArrayIter) and (not AStmt.IsCodePointIter) and (not AStmt.IsSetIter) and
+     (AStmt.GetEnumDecl <> nil) and (AStmt.MoveNextDecl <> nil) and (AStmt.CurrentDecl <> nil) then
+  begin
+    LowerForInEnum(AStmt);
+    Exit;
+  end;
   if not AStmt.IsStringIter then
     Unsupported('statement TForInStmt');
   V := FindVar(AStmt.VarName);
