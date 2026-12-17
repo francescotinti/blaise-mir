@@ -1288,11 +1288,19 @@ begin
     begin
       { C.Create(...) where C holds a class: the instance is made from the
         class it holds when running }
-      if (not MC.IsConstructorCall) or MC.IsGlobal or MC.IsVarParam or
-         (MC.ResolvedClassType = nil) then
+      if (not MC.IsConstructorCall) or MC.IsVarParam or (MC.ResolvedClassType = nil) or
+         (MC.IsGlobal and (MC.ObjExpr <> nil)) then
         Unsupported('call through a metaclass');
       if MC.ObjExpr <> nil then
         Inner := LowerExpr(MC.ObjExpr)
+      else if MC.IsGlobal then
+      begin
+        { the class a module-level variable holds }
+        if FindVar(MC.ObjectName) <> nil then
+          Unsupported('call through a metaclass');
+        Inner := B.R(B.Load(mtPtr, GlobalAddr(MC.ObjectName)), mtPtr);
+        FOwned := False;
+      end
       else
       begin
         V := FindVar(MC.ObjectName);
@@ -1812,7 +1820,19 @@ begin
   if (not FRecvRecord) and not PlaceHolds(RecvType, FA.IsClassAccess) then
     Unsupported('field of a value of type ' + RecvType.Name);
   if FOwned then
-    Unsupported(AWhat + ' of a field of a call''s result');
+  begin
+    { an array that is a field of the object a call gave: the object is
+      kept to the statement's end, as upstream keeps it, and the array is
+      read where it is }
+    if (AField.TypeDesc = nil) or not (AField.TypeDesc.Kind in [tyDynArray, tyStaticArray]) or
+       (RecvType = nil) or (RecvType.Kind <> tyClass) or (Recv.Typ <> mtPtr) or
+       ((FA.PropIndexExpr <> nil) and not QuietIndex(FA.PropIndexExpr)) then
+      Unsupported(AWhat + ' of a field of a call''s result');
+    HoldForStatement(Recv, RecvType);
+    FOwned := False;
+    { what is read from the array is borrowed, whoever owned the object }
+    FCallOwned := False;
+  end;
   Result := FieldAddr(Recv, AField);
 end;
 

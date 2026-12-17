@@ -1775,13 +1775,13 @@ Lines are compared sorted, because the report's order follows the addresses and 
 
 Variables in hybrid-mode debug builds.
 
-## 91. A program from outside: Pascal Server Pages, and `case` over a string (17 December 2026)
+## 91. A program from outside, and `case` over a string (17 December 2026)
 
-Until now every program built with `--mir-own` was either upstream's (the compiler, the standard library and its tests) or written here. [Pascal Server Pages](https://github.com/francescotinti/pascalscript) is the first written by someone else for Blaise: a page interpreter, an HTTP server, database drivers, three example sites; seven programs, about 3,300 routines.
+Until now every program built with `--mir-own` was either upstream's (the compiler, the standard library and its tests) or written here. [pascalscript](https://github.com/francescotinti/pascalscript) was used as a compile test: the first program not written for this purpose.
 
 ### Where it stood
 
-In hybrid mode (`--mir`) all seven build and the project's own checks pass as they do for upstream's build of the same commit: 200 unit tests with PostgreSQL, MariaDB and MySQL, the two scripts that drive the live server (90 and 213 checks), the generator's output byte for byte. In `--mir-own` mode none builds: 65 routines use forms the lowering refuses, for eight reasons.
+In hybrid mode (`--mir`) it builds. In `--mir-own` mode it does not: 65 routines use forms the lowering refuses, for eight reasons.
 
 | Reason | Routines |
 |---|---|
@@ -1794,15 +1794,48 @@ In hybrid mode (`--mir`) all seven build and the project's own checks pass as th
 | call through a metaclass | 1 |
 | argument to `Create` converted to an interface | 1 |
 
-A refused routine names its first reason only, so more may appear behind these. The plan: cover them one at a time, each with a test program of its own, then build the seven programs with `--mir-own` and run the same checks.
+A refused routine names its first reason only, so more may appear behind these. The plan: cover them one at a time, each with a test program of its own, then build it again with `--mir-own`.
 
 ### `case` over a string
 
 Upstream evaluates the selector once and keeps the pointer in a register; each label is compared with `_StringEquals(selector, label)`, in order, a branch's labels one after the other; no reference is taken on the selector. `LowerCaseStmt` now does the same, sharing the dispatch with the ordinal form.
 
-A selector that a call or a concatenation makes is never given back by upstream: the block is leaked each time the statement runs (measured on `tests/programs/casestr.pas`: 34 blocks allocated, 20 freed, in both builds). The IR reproduces it, as it does for `UpCase` and `PChar` (§45–§48), and in a `--debug` build `LoseFresh` keeps the report equal to upstream's (§90). It is listed among upstream's defects in [UPSTREAM.md](UPSTREAM.md). The project's owner has asked that blaise-mir stop reproducing upstream's leaks; that is a step of its own, after the eight reasons, because the heap-count checks compare for equality today.
+A selector that a call or a concatenation makes is never given back by upstream: the block is leaked each time the statement runs (measured on `tests/programs/casestr.pas`: 34 blocks allocated, 20 freed, in both builds). The IR reproduces it, as it does for `UpCase` and `PChar` (§45–§48), and in a `--debug` build `LoseFresh` keeps the report equal to upstream's (§90). It is listed among upstream's defects in [UPSTREAM.md](UPSTREAM.md). Whether blaise-mir should go on reproducing upstream's leaks is a step of its own, after the eight reasons, because the heap-count checks compare for equality today.
 
 ### Verification
 
 `casestr.pas`: same output, same heap counts and same leak report in the three builds. Full chain green, with 129 programs.
+
+## 92. The compile test builds on its own (17 December 2026)
+
+The seven reasons left after §91, each with a test program of its own in `tests/programs/`. No further reason appeared behind them: the compile test of §91 now builds with `--mir-own`, with no routine refused.
+
+### Interfaces as parameters and arguments (`intfargs.pas`)
+
+- **A parameter's two words and the six registers.** The callee's check counted a receiver and a result buffer as always present and refused an interface in fourth place. It now counts what the routine has: a receiver, the address of a result that comes through a buffer, the parameters before it; the two words must both find a register.
+- **`nil`** goes as two zero words.
+- **An object where an interface is wanted** goes as the object and the table of its declared class for that interface (`itab_<Class>_<Intf>`), lent: upstream takes no reference. An object a call made for the occasion (`Page(..., TDisk.Create())`) is released when the call returns, like any owned argument.
+
+### A record result through a receiver that is a call (`recvrec.pas`)
+
+`Result := Need().Get(Name)`: the place the record is to come back in was taken by the first call lowered, which is the receiver's, and that call does not return a record. `LowerMemberCall` now keeps the place aside while it lowers the receiver. Upstream gives up what the place held and clears it before evaluating anything of the call, the receiver included; when the receiver runs code the place is therefore cleared first here too.
+
+### `raise` with a temporary held (`raisetmp.pas`)
+
+In `raise E.Create(M.Params[I].Name)` the object `M.Params[I]` returns is kept until the statement ends. A raise never reaches its statement's end, and upstream closes at the raise every stretch in which its unwinder would release such a temporary (§ on `HoldsLost`): the object is never released. Measured: 22 blocks allocated, 11 freed, in both builds. The IR empties the temporary's slot before `_Raise`, so that neither the unwinder nor anyone else releases it. Listed in [UPSTREAM.md](UPSTREAM.md).
+
+### An array that is a field of the object a call returned (`arrcall.pas`)
+
+- **Read** (`Pick(I).Fields[S]`, `Length(Fresh().Nums)`, `SetLength(List[I].Fields, 0)`): the object is kept to the statement's end, as upstream keeps it, and the array is read where it is. Only when the index runs no code: the order of the two calls is not yet verified otherwise.
+- **Write** (`Pick(I).Fields[S] := V`): upstream calls for the object once, first, then the index and its check, the value, and the array read again from the same object and checked again. `StoreElement` does the same; dynamic arrays only.
+
+One mistake found on the way: after the object was held, the flag saying "the last call's result is owned" was still set, and the element's address was then held and released as if it were an object, corrupting the record it pointed at. The test program caught it (a field read back as 4294967294).
+
+### A constructor through a module-level class reference (`metaglob.pas`)
+
+`Chosen.Create()` where `Chosen` is a variable of the unit: the class is read from the variable's address; the rest was there for local variables and fields.
+
+### Verification
+
+Each of the five programs: same output and same heap counts as upstream's build, in `--mir-own` and in hybrid mode. Full chain green with 134 programs. Three of the five return a record through a buffer, so their `pdr` sessions show `Result` by its type where upstream shows an address (the first of the differences listed in [DEBUGGER.md](DEBUGGER.md)): they join the sessions left out for that reason, now 29 of 134.
 

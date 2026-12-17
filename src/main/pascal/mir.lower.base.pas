@@ -897,8 +897,17 @@ begin
         Unsupported('interface parameter ' + P.ParamName + ' that is not by value');
       if (ADecl.CapturedVars <> nil) and (ADecl.CapturedVars.Count > 0) then
         Unsupported('interface parameter ' + P.ParamName + ' of a nested routine');
-      { a result buffer and a receiver may come first }
-      if I + 2 > 4 then
+      { its two words must both find a register among the six: a receiver
+        and the address of a result that comes through a buffer go first }
+      J := I;
+      if ADecl.OwnerTypeName <> '' then
+        Inc(J);
+      if (ADecl.ResolvedReturnType <> nil) and
+         ((ADecl.ResolvedReturnType.Kind in [tyRecord, tyStaticArray, tySet]) or
+          IsIntf(ADecl.ResolvedReturnType) or IsRefProc(ADecl.ResolvedReturnType) or
+          IsMethodPtr(ADecl.ResolvedReturnType)) then
+        Inc(J);
+      if J + 2 > 6 then
         Unsupported('interface parameter ' + P.ParamName + ' that may be passed on the stack');
       for J := 0 to I - 1 do
         if IsIntf(TMethodParam(ADecl.Params.Items[J]).ResolvedType) or

@@ -45,6 +45,6 @@ In hybrid mode, `--mir-range FROM UPTO` sends only some routines through the IR.
 
 ## Test sources
 
-- `tests/programs/`: 128 programs, each written for one family of constructs; every check that says "every test program" runs all of them.
+- `tests/programs/`: 134 programs, each written for one family of constructs; every check that says "every test program" runs all of them.
 - `tests/broken.pas`, `tests/faulty.pas`: sources with errors, for the checks of how errors are reported.
 - `tests/upstream-bugs/`: see [UPSTREAM.md](UPSTREAM.md).

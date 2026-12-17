@@ -27,7 +27,7 @@ The routines are written in the module in upstream's order (methods, instances o
 
 ## What is checked
 
-`tests/debug.sh`, for each of the 128 test programs, built here and by upstream:
+`tests/debug.sh`, for each of the 134 test programs, built here and by upstream:
 
 - the image is the one upstream's linker writes from the same objects, `.opdf` included;
 - the routines are in upstream's order;
@@ -76,7 +76,7 @@ Blaise leak report:
 
 The tracker is the runtime's (`runtime.arc`), unchanged. What blaise-mir adds is what upstream's backend adds: a call to `_LeakTrackerRegister` after each object is allocated, with the class's name from its type information, the unit's name and the line (for the methods of a generic record, the unit that declares the record, as upstream has it), and `_LeakTrackerEnable` at the start of the program. The report is printed through libc's `__cxa_atexit`, so `--debug` asks for a dynamic link unless `--static` is given, with upstream's note; blaise-mir's own linker does it.
 
-`tests/leak.sh` checks that the 128 test programs and one written for the purpose print the same lines and end the same in the three builds, and that the compiler built with `--debug` reports the same 118 leaks after a compilation as upstream's built the same way. Lines are compared sorted: the report walks a table keyed by address, and upstream's own report changes order from run to run.
+`tests/leak.sh` checks that the 134 test programs and one written for the purpose print the same lines and end the same in the three builds, and that the compiler built with `--debug` reports the same 118 leaks after a compilation as upstream's built the same way. Lines are compared sorted: the report walks a table keyed by address, and upstream's own report changes order from run to run.
 
 ### One difference in the code, none in the report
 
