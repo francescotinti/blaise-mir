@@ -1,0 +1,46 @@
+# Status
+
+As of 17 December 2026, against upstream commit `1d36ee84`. Target: Linux x86-64 only.
+
+## What works
+
+In `--mir-own` mode nothing of upstream's backend, assembler or linker takes part in a build:
+
+| Stage | Written here | How it is checked |
+|---|---|---|
+| Code | Every routine is lowered from upstream's AST to the IR and emitted as x86-64 assembly, including generic instances, nested routines, closures, `main`, unit initialisation and the routines a backend makes up (field cleanup, interface thunks). | Same output and same heap block counts as upstream's build, for 128 test programs, the compiler and both upstream test suites. |
+| Data | String pool, type information, vtables, interface tables, published-method tables, globals, thread variables, unwind tables, imports. | Block by block against upstream's assembly text (`tests/data.sh`). |
+| Assembler | `mir.encode.x86_64`, `mir.obj`: assembly text to an ELF object. | Byte-identical to upstream's assembler on the same text. |
+| Linker | `mir.link.elf`: static executables and position-independent executables linked against libc and other shared libraries. | Byte-identical to upstream's linker on the same objects. |
+| Runtime | Upstream's runtime sources, compiled by blaise-mir (`--mir-unit`), cached beside the binary. | Same global definitions as upstream's objects; programs run the same. |
+| Self-hosting | blaise-mir compiles itself; generations 2 and 3 are the same file. | `tests/selfhost.sh`, with no upstream binary reachable. |
+
+Numbers from the last full run:
+
+- the Blaise compiler: 4375 routines through the IR, none left to upstream; built this way it rebuilds itself byte-identically to upstream's binary;
+- the standard library's tests: 1210 tests pass, the same as upstream's build;
+- the compiler's tests: 6369 tests, 1 failure — the same failure in upstream's own build;
+- 33 compiler workloads (other targets, incremental builds, dumps, faulty sources) write the same files, streams and exit codes.
+
+## What does not
+
+- **Debug information in `--mir-own` mode.** `--debug-opdf` works only in the hybrid `--mir` mode, where upstream writes the OPDF data and blaise-mir adds line records for its routines (variables of those routines are not described). With `--mir-own` it is refused.
+- **The leak report** (upstream's `--debug`). There is no such option here.
+- **Other targets.** arm64, macOS and Windows are not started, and the driver has no `--target` option: it builds for the host.
+- **GOT-relative relocations** in the linker (`GOTPCREL`). Neither the generated code nor the runtime uses them; an object that does is refused.
+- **Incremental builds.** The driver follows the whole-program path only: every unit is analysed and generated into one module. Prebuilt unit objects on the search path are not used.
+- **Optimisation.** The IR has a register promotion pass, a liveness analysis and a few instruction-selection rules. There is no general optimiser yet. Generated code is larger than upstream's.
+
+## Known differences from upstream
+
+- **A string leaked by a built-in `raise`.** In one form upstream's code never releases a string; the IR releases it. Output is the same, the heap count differs by that block. Recorded in the design log, section 82. Everywhere else the IR reproduces upstream's behaviour exactly, including the places where upstream leaks.
+- **Runtime objects are not byte-identical to upstream's.** They define the same symbols and behave the same, but upstream's backend emits a few calls the IR does not need (a divide-by-zero check on a constant divisor, `_OrdAt` on a literal).
+
+## What stays upstream's, by design
+
+Lexer, parser, semantic analysis, unit loading, and the sources of the runtime and the standard library. An own front end or runtime is out of scope.
+
+## Open decisions
+
+- Whether, and how, to offer any of this upstream. Nothing has been proposed or sent.
+- How often to move the upstream pin: see [UPSTREAM.md](UPSTREAM.md).
