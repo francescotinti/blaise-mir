@@ -1251,3 +1251,14 @@ Programmi di prova: `intfplaces`, `intfglobal`. Catena completa verde (84 progra
 Nelle due suite: 114 routine rimaste a upstream (93 + 21).
 
 Programmi di prova: `ctorstmt`, `cdeclptr`. Catena completa verde (86 programmi).
+
+## 64. Variabili di thread contate, radice e funzioni matematiche, esterne `varargs` (17 dicembre 2026)
+
+- **Variabile di thread che tiene un valore contato** (oggetto, stringa) o che è un record: upstream le dà un nodo (`_tvn_<etichetta>`) e ogni routine che la nomina, su qualunque percorso, chiama all'ingresso `_ThreadVarArm` con quel nodo, così il thread restituisce il valore quando finisce. Il costruttore dell'IR segna il punto d'ingresso (`ArmMark`) e vi inserisce una chiamata per nodo (`ArmNode`) quando il lowering incontra la variabile. La presenza del nodo nell'assembly dice se serve armare. Lettura, scrittura e chiamata di metodo seguono poi le regole di una variabile di modulo, all'indirizzo nel thread.
+- **`Sqrt`**: nuova operazione `fsqrt` dell'IR (`sqrtsd`, come upstream). **`Ln`, `Cos`, `Sin`, `Exp`**: le routine del runtime (`_BlaiseLn`…).
+- **Esterna `varargs`** (`fcntl`): gli argomenti oltre quelli dichiarati passano a larghezza piena, solo interi e indirizzi (upstream non imposta il conteggio dei float in `%al`).
+- **Record con campi contati passato come `out`** da un campo o da una locale: upstream passa solo l'indirizzo; tolto il rifiuto.
+
+Nelle due suite: 95 routine rimaste a upstream (74 + 21).
+
+Programmi di prova: `threadobj`, `threadrec`, `mathcalls`. Catena completa verde (89 programmi).

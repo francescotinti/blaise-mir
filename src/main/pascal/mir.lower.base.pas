@@ -660,7 +660,7 @@ begin
     by the name it is bound to, when it takes and returns plain values: a
     record by value would travel as the C convention says, and a counted
     result would come with an ownership nobody stated. }
-  if ADecl.IsVarArgs or (ADecl.IsExternal and not AIsCallee) then
+  if (ADecl.IsVarArgs and not ADecl.IsExternal) or (ADecl.IsExternal and not AIsCallee) then
     Unsupported('external routine ' + ADecl.Name);
   if ADecl.IsExternal then
   begin
@@ -1334,6 +1334,10 @@ begin
     Lbl := FEnv.ThreadLabel(AName, FFunc.Name);
   if Lbl = '' then
     Unsupported('thread variable ' + AName + ' whose label is not certain');
+  { one that holds a counted value has a node, which the routine arms on
+    entry so that the thread gives the value back when it ends }
+  if FEnv.HasSymbol('_tvn_' + Lbl) and not B.ArmNode('_tvn_' + Lbl) then
+    Unsupported('thread variable ' + AName + ' that is to be armed');
   Result := B.R(B.TlsAddr(Lbl), mtPtr);
 end;
 
@@ -1344,6 +1348,9 @@ begin
   Lbl := '';
   if FEnv <> nil then
     Lbl := FEnv.GlobalLabel(AName, FFunc.Name);
+  { a thread variable reached as a receiver comes here too }
+  if (Lbl = '') and (FEnv <> nil) and (FEnv.ThreadLabel(AName, FFunc.Name) <> '') then
+    Exit(ThreadAddr(AName));
   if Lbl = '' then
     Unsupported('global variable ' + AName + ' whose label is not certain');
   Result := B.R(B.SymAddr(Lbl), mtPtr);

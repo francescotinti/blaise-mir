@@ -1063,11 +1063,8 @@ begin
         Result := LoadAt(GlobalAddr(Id.Name), Id.ResolvedType, 'global variable')
       else if Id.IsGlobal and Id.IsThreadVar and (not Id.IsMetaclassRef) and
               (Id.QualifierUnit = '') and (Id.ResolvedType <> nil) and
-              (KindOf(Id.ResolvedType) <> vkNone) and (Id.ResolvedType.Kind <> tyClass) and
-              not IsManaged(Id.ResolvedType) then
-        { a thread variable holding a plain value: the same, at its place
-          in the running thread.  One that holds a counted value is armed by
-          upstream for the thread's end, and is left to it. }
+              (KindOf(Id.ResolvedType) <> vkNone) then
+        { a thread variable: the same, at its place in the running thread }
         Result := LoadAt(ThreadAddr(Id.Name), Id.ResolvedType, 'thread variable')
       else
       begin

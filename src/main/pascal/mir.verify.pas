@@ -138,6 +138,8 @@ begin
       Ok := (S = mtF32) and (D = mtF64);
     moFPTrunc:
       Ok := (S = mtF64) and (D = mtF32);
+    moFSqrt:
+      Ok := (S = mtF64) and (D = mtF64);
   else
     Ok := (S <> D) and (S <> mtVoid) and (D <> mtVoid) and
       (MirTypeSize(S) = MirTypeSize(D));

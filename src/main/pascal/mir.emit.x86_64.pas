@@ -674,6 +674,13 @@ begin
         Ins('cvtsd2ss %xmm0, %xmm0');
         Ins('movd %xmm0, %eax');
       end;
+    moFSqrt:
+      begin
+        { the square root, by the processor's own instruction as upstream }
+        ToXmm(AInstr.Arg(0), '%xmm0');
+        Ins('sqrtsd %xmm0, %xmm0');
+        Ins('movq %xmm0, %rax');
+      end;
     moFPExt:
       begin
         if (AInstr.Arg(0).Typ <> mtF32) or (AInstr.Typ <> mtF64) then
@@ -873,7 +880,7 @@ begin
     case AInstr.Op of
       moFCmp:
         EmitFloatCompare(AInstr);
-      moSIToFP, moFPToSI, moFPRound, moFPTrunc, moFPExt:
+      moSIToFP, moFPToSI, moFPRound, moFPTrunc, moFPExt, moFSqrt:
         EmitFloatConvert(AInstr);
       moFConst:
         begin
@@ -1026,7 +1033,7 @@ begin
     end;
   { only these leave in rax a value FInRax describes }
   if not (MirIsIntBinary(AInstr.Op) or MirIsFloatBinary(AInstr.Op) or
-          (AInstr.Op in [moFCmp, moSIToFP, moFPToSI, moFPRound, moFPTrunc, moFPExt, moFConst]) or
+          (AInstr.Op in [moFCmp, moSIToFP, moFPToSI, moFPRound, moFPTrunc, moFPExt, moFSqrt, moFConst]) or
           (AInstr.Op in [moCopy, moSExt, moZExt, moTrunc, moBitcast, moICmp, moLine,
                          moSlotAddr, moSymAddr, moTlsAddr, moLoad, moStore, moCondBr, moCall, moCallInd,
                          moCallHi, moRetain, moRelease])) then
