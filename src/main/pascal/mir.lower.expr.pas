@@ -574,6 +574,7 @@ begin
     Sub := TStringSubscriptExpr(Inner);
     if (Sub.StrExpr.ResolvedType = nil) or (Sub.IndexExpr = nil) or
        not ((Sub.StrExpr.ResolvedType.Kind = tyDynArray) or
+            ((Sub.StrExpr.ResolvedType.Kind = tyOpenArray) and IsIndexCheck(Sub.IndexExpr)) or
             IsPlainStaticArray(Sub.StrExpr.ResolvedType)) or
        (ElemTypeOf(Sub.StrExpr.ResolvedType) = nil) or
        IsManaged(ElemTypeOf(Sub.StrExpr.ResolvedType)) then
@@ -1346,6 +1347,14 @@ begin
       AArr := AExpr.ResolvedType;
       Exit(B.R(B.SymAddr(TIdentExpr(AExpr).ConstArraySymbol), mtPtr));
     end;
+    if (AExpr is TIdentExpr) and (AExpr.ResolvedType <> nil) and
+       (AExpr.ResolvedType.Kind = tyOpenArray) then
+    begin
+      { an open array this routine received: the caller's elements }
+      V := OpenArrayVar(AExpr);
+      AArr := V.Desc;
+      Exit(B.R(V.Reg, mtPtr));
+    end;
     if (AExpr is TIdentExpr) and TIdentExpr(AExpr).IsGlobal and (FindVar(TIdentExpr(AExpr).Name) = nil) and
        (AExpr.ResolvedType <> nil) and (AExpr.ResolvedType.Kind in [tyDynArray, tyStaticArray]) and
        (ElemTypeOf(AExpr.ResolvedType) <> nil) then
@@ -1400,6 +1409,13 @@ begin
     StartBlock(Check);
     Len := B.Load(mtI64, B.R(B.Binary(moSub, mtPtr, Dup(P), B.Imm(8, mtPtr)), mtPtr));
     Branch(B.R(B.Compare(moICmp, mcULt, Dup(AIdx), B.R(Len, mtI64)), mtI8), Ok, Fail);
+    Rel := AIdx;
+  end
+  else if AArr.Kind = tyOpenArray then
+  begin
+    { the check is around the index, made against the last one }
+    Size := ElemTypeOf(AArr).RawSize();
+    P := AStorage;
     Rel := AIdx;
   end
   else

@@ -469,6 +469,22 @@ begin
   begin
     { a local dynamic array, or one that came by reference }
     Local := FindVar(ASub.ArrayName);
+    if (Local <> nil) and Local.IsOpen then
+    begin
+      { an element of an open array, which is the caller's: the index and
+        its check, the value, then the store, as upstream has them }
+      if (ASub.IndexExpr = nil) or (not IsIndexCheck(ASub.IndexExpr)) or
+         (not QuietIndex(ASub.IndexExpr)) then
+        Unsupported('element write to an open array without its check');
+      Arr := ElemTypeOf(Local.Desc);
+      Idx := LowerInt(ASub.IndexExpr, 'array index');
+      Value := LowerValueOf(ASub.ValueExpr, Arr);
+      Owned := FOwned;
+      Addr := B.R(B.Binary(moAdd, mtPtr, B.R(Local.Reg, mtPtr), B.R(B.Convert(moBitcast, mtPtr,
+        B.R(B.Binary(moMul, mtI64, Dup(Idx), B.Imm(Arr.RawSize(), mtI64)), mtI64)), mtPtr)), mtPtr);
+      StoreAt(Addr, Arr, Value, Owned, False, 'array element');
+      Exit;
+    end;
     if (Local <> nil) and (Local.Desc <> nil) and (Local.Desc.Kind = tyPChar) then
     begin
       { a byte through a raw pointer: the index, the byte, then the pointer }
@@ -748,6 +764,8 @@ begin
      (TStringSubscriptExpr(ACall.Args.Items[0]).StrExpr.ResolvedType <> nil) and
      (TStringSubscriptExpr(ACall.Args.Items[0]).IndexExpr <> nil) and
      ((TStringSubscriptExpr(ACall.Args.Items[0]).StrExpr.ResolvedType.Kind = tyDynArray) or
+      ((TStringSubscriptExpr(ACall.Args.Items[0]).StrExpr.ResolvedType.Kind = tyOpenArray) and
+       IsIndexCheck(TStringSubscriptExpr(ACall.Args.Items[0]).IndexExpr)) or
       IsPlainStaticArray(TStringSubscriptExpr(ACall.Args.Items[0]).StrExpr.ResolvedType)) and
      (KindOf(ElemTypeOf(TStringSubscriptExpr(ACall.Args.Items[0]).StrExpr.ResolvedType)) = vkInt) then
   begin

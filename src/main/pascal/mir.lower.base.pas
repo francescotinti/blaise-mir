@@ -207,6 +207,7 @@ type
     function ElemAddr(AStorage: TMirOperand; AArr: TTypeDesc; AIdx: TMirOperand): TMirOperand; virtual; abstract;
     function OpenArrayVar(AExpr: TASTExpr): TLocal; virtual; abstract;
     function OpenElemCovered(AElem: TTypeDesc): Boolean;
+    function OpenElemReached(AElem: TTypeDesc): Boolean;
   public
     FEnv: TMirEnv;                { not owned; may be nil }
     FAddrTaken: TStringList;      { not owned: the variables, in lower case,
@@ -314,7 +315,8 @@ end;
 function IsPlainStaticArray(AType: TTypeDesc): Boolean;
 begin
   Result := (AType <> nil) and (AType.Kind = tyStaticArray) and
-    (ElemTypeOf(AType) <> nil) and (KindOf(ElemTypeOf(AType)) <> vkNone) and
+    (ElemTypeOf(AType) <> nil) and
+    ((KindOf(ElemTypeOf(AType)) <> vkNone) or IsPlainRecord(ElemTypeOf(AType))) and
     (not (ElemTypeOf(AType).Kind in [tyClass, tyString, tyDynArray])) and
     not ArcTypeHasManagedContent(AType);
 end;
@@ -550,6 +552,8 @@ function ElemTypeOf(AArr: TTypeDesc): TTypeDesc;
 begin
   if AArr.Kind = tyDynArray then
     Result := TDynArrayTypeDesc(AArr).ElementType
+  else if AArr.Kind = tyOpenArray then
+    Result := TOpenArrayTypeDesc(AArr).ElementType
   else
     Result := TStaticArrayTypeDesc(AArr).ElementType;
 end;
@@ -743,10 +747,9 @@ begin
       { two words: where the elements start, and the last index.  The
         routine reads the caller's elements and never keeps them, const or
         not: upstream makes no copy of one passed by value. }
-      if P.IsVarParam or P.IsOutParam or
+      if P.IsOutParam or
          not (P.ResolvedType is TOpenArrayTypeDesc) or
-         not (OpenElemCovered(TOpenArrayTypeDesc(P.ResolvedType).ElementType) or
-              (KindOf(TOpenArrayTypeDesc(P.ResolvedType).ElementType) = vkPtr)) then
+         not OpenElemReached(TOpenArrayTypeDesc(P.ResolvedType).ElementType) then
         Unsupported('open-array parameter ' + P.ParamName);
       if (ADecl.CapturedVars <> nil) and (ADecl.CapturedVars.Count > 0) then
         Unsupported('open-array parameter ' + P.ParamName + ' of a nested routine');
@@ -801,6 +804,14 @@ function TLowerBase.OpenElemCovered(AElem: TTypeDesc): Boolean;
 begin
   Result := (AElem <> nil) and
     ((AElem.Kind = tyString) or (KindOf(AElem) in [vkInt, vkBool]));
+end;
+
+{ What the elements of an open array a routine receives, or passes on
+  whole, may be: the routine reaches each one where the caller keeps it. }
+function TLowerBase.OpenElemReached(AElem: TTypeDesc): Boolean;
+begin
+  Result := OpenElemCovered(AElem) or
+    ((AElem <> nil) and ((KindOf(AElem) in [vkPtr, vkFloat, vkF32]) or (AElem.Kind = tyRecord)));
 end;
 
 { The counted fields of a record, in the order upstream's backend walks

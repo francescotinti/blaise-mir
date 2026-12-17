@@ -1214,3 +1214,15 @@ Programmi di prova: `closureenv`, `closureenv2`, `arrayaddr`. Catena completa ve
 Nelle due suite: 300 routine rimaste a upstream (277 + 23).
 
 Programmi di prova: `pairresult`, `float32conv`. Catena completa verde (80 programmi).
+
+## 61. Array aperti: `var`, elementi float e record; array fissi di record (17 dicembre 2026)
+
+- **Parametro `var` ad array aperto**: stessa forma degli altri (inizio degli elementi, ultimo indice); la scrittura di un elemento fa indice e controllo, poi il valore, poi la scrittura, nell'ordine di upstream. `Inc`/`Dec` e `@` su un elemento.
+- **Elementi `Float64`, `Float32`, record** letti dove li tiene il chiamante.
+- Il **controllo dell'indice** che il passo semantico mette attorno all'indice di un array aperto (`__IndexCheck(I, High(A))`) è abbassato come quello degli array fissi: vale ovunque serva l'indice.
+- **Un array fisso passato a un parametro ad array aperto**: il suo indirizzo e l'ultimo indice contato da zero. Lista di float scritta alla chiamata.
+- **Array fissi di record semplici** (locali, campi, parametri): trattati come gli array fissi di valori semplici.
+
+Nelle due suite: 258 routine rimaste a upstream (237 + 21).
+
+Programmi di prova: `openarr7`, `fixedrecarr`. Catena completa verde (82 programmi).
