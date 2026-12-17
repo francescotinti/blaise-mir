@@ -30,7 +30,7 @@ unit mir.splice;
 interface
 
 uses
-  Classes, SysUtils, contnrs, Generics.Collections, mir.unwind;
+  Classes, SysUtils, StrUtils, contnrs, Generics.Collections, mir.unwind;
 
 type
   ESpliceError = class(Exception);
@@ -920,6 +920,7 @@ function TAsmModule.DataBlock(const AName: string): string;
 var
   I, First, Last, N: Int;
   L: string;
+  SB: TStringBuilder;
 begin
   Result := '';
   if not FLabelLine.TryGetValue(AName, I) then
@@ -943,8 +944,20 @@ begin
       Break;
   end;
   FLabelSec.TryGetValue(AName, Result);
-  for N := First to Last do
-    Result := Result + #10 + FLines.Strings[N];
+  { a block can be a whole embedded file, a line a byte: joined in one
+    buffer, not by a concatenation per line }
+  SB := TStringBuilder.Create();
+  try
+    SB.Append(Result);
+    for N := First to Last do
+    begin
+      SB.AppendByte(10);
+      SB.Append(FLines.Strings[N]);
+    end;
+    Result := SB.ToString();
+  finally
+    SB.Free();
+  end;
 end;
 
 function TAsmModule.HeadOf(const AName: string): string;

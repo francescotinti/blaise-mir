@@ -336,14 +336,9 @@ begin
       FSection.Arg0 := B.AddParam(mtI64);
       FSection.Arg1 := B.AddParam(mtPtr);
     end;
-    { the caller's buffer for a record result comes first of all }
-    if RecSret or IntfRet then
-      SretReg := B.AddParam(mtPtr);
-    { a static method has no receiver }
-    if (FDecl.OwnerTypeName <> '') and (not FDecl.IsStatic) then
-      FSelfReg := B.AddParam(mtPtr);    { borrowed: the caller keeps it alive }
     { a routine declared inside another: the places of the variables of
-      that one it uses come ahead of its own parameters }
+      that one it uses come ahead of everything, the buffer for a record
+      result included, as upstream passes them }
     NCaps := 0;
     NCapVars := 0;
     if (FDecl.EnclosingDecl <> nil) and (not FDecl.IsAnonThunk) and (FDecl.CapturedVars <> nil) then
@@ -354,6 +349,12 @@ begin
       for I := 0 to NCaps - 1 do
         CapReg[I] := B.AddParam(mtPtr);
     end;
+    { the caller's buffer for a record result comes first of the rest }
+    if RecSret or IntfRet then
+      SretReg := B.AddParam(mtPtr);
+    { a static method has no receiver }
+    if (FDecl.OwnerTypeName <> '') and (not FDecl.IsStatic) then
+      FSelfReg := B.AddParam(mtPtr);    { borrowed: the caller keeps it alive }
     for I := 0 to FDecl.Params.Count - 1 do
     begin
       P := TMethodParam(FDecl.Params.Items[I]);
@@ -595,14 +596,12 @@ begin
       if (V.Desc <> nil) and (V.Desc.Kind = tyRecord) and (not V.ByRef) and
          not IsPlainRecord(V.Desc) then
       begin
-        if TMethodParam(FDecl.Params.Items[I]).IsConstParam then
-        begin
-          { the caller's record, borrowed with what it holds }
-          V.ByRef := True;
-          V.IsConst := True;
-        end
-        else
-          V.Fields := RecordFields(V.Desc);
+        { by value or const, the routine works on a copy of its own: the
+          caller may pass the same variable as an out parameter beside it
+          (Back(L, L)).  The copy holds references of its own.  Upstream's
+          copy of a const record holds none, and is left pointing at what
+          the out parameter's assignment released (UPSTREAM.md) }
+        V.Fields := RecordFields(V.Desc);
       end;
       if (IsMethodPtr(V.Desc) or IsRefProc(V.Desc)) and (not V.ByRef) then
       begin
