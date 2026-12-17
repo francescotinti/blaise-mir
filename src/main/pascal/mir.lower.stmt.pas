@@ -569,6 +569,8 @@ var
   IndexExpr, ValueExpr: TASTExpr;
   Local: TLocal;
   GlobalName: string;
+  HeldSlot: string;
+  HeldType: TTypeDesc;
   Uniq: Int;
   LFail, LOk, LChk: string;
 
@@ -578,6 +580,8 @@ var
     RecvType: TTypeDesc;
     Base: TFieldInfo;
   begin
+    if HeldSlot <> '' then
+      Exit(B.R(B.SlotAddr(HeldSlot), mtPtr));
     if Local <> nil then
       Exit(AddrOf(Local));
     if GlobalName <> '' then
@@ -649,6 +653,7 @@ var
 begin
   Local := nil;
   GlobalName := '';
+  HeldSlot := '';
   if (ASub <> nil) and (ASub.BaseExpr <> nil) and (ASub.BaseExpr.ResolvedType <> nil) and
      (ASub.BaseExpr.ResolvedType.Kind = tyString) and IsFieldPlace(ASub.BaseExpr) and
      (ASub.PropWriteInfo = nil) and (ASub.SetterCall = nil) then
@@ -742,6 +747,23 @@ begin
     Arr := ASub.ResolvedArrayType;
     IndexExpr := ASub.IndexExpr;
     ValueExpr := ASub.ValueExpr;
+  end
+  else if (ASub <> nil) and (ASub.BaseExpr <> nil) and (ASub.BaseExpr.ResolvedType <> nil) and
+          (ASub.BaseExpr.ResolvedType.Kind = tyDynArray) and
+          (ASub.BaseExpr is TStringSubscriptExpr) and (ASub.PropWriteInfo = nil) and
+          (ASub.SetterCall = nil) and (ElemTypeOf(ASub.BaseExpr.ResolvedType) <> nil) then
+  begin
+    { a dynamic array that is an element of another array: upstream reads
+      it once, before the index and the value, and writes through what it
+      read; kept in a word of the frame for the two checks }
+    Arr := ASub.BaseExpr.ResolvedType;
+    IndexExpr := ASub.IndexExpr;
+    ValueExpr := ASub.ValueExpr;
+    Addr := ArrayStorage(ASub.BaseExpr, HeldType);
+    Inc(FFormats);
+    HeldSlot := 'arr' + IntToStr(FFormats);
+    B.AddSlot(HeldSlot, 8, 8);
+    B.Store(mtPtr, B.R(B.Load(mtPtr, Addr), mtPtr), B.R(B.SlotAddr(HeldSlot), mtPtr));
   end
   else if ASub <> nil then
   begin

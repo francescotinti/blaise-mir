@@ -29,6 +29,7 @@ type
     function LowerFloatBinary(AExpr: TBinaryExpr): TMirOperand;
     function LowerCondition(AExpr: TASTExpr): TMirOperand;
     function IsFieldPlace(AExpr: TASTExpr): Boolean; override;
+    function LowerBigSet(AExpr: TASTExpr; AType: TTypeDesc = nil): TMirOperand;
     function ArrayStorage(AExpr: TASTExpr; out AArr: TTypeDesc): TMirOperand; override;
     function LowerSetLiteral(ALit: TArrayLiteralExpr): TMirOperand;
     function ElemAddr(AStorage: TMirOperand; AArr: TTypeDesc; AIdx: TMirOperand): TMirOperand; override;
@@ -935,7 +936,23 @@ begin
     { a set held somewhere: the member first, then the mask; the bit the
       member names, and nothing for a member past the set's width }
     if SetType.IsJumbo() then
-      Unsupported('in over a set of more than 64 members that is not a literal');
+    begin
+      { more than 64 members: the member, where the bitmap is, and the
+        runtime's answer; nothing for a member past the set's width }
+      L := LowerInt(AExpr.Left, 'in');
+      M := B.R(B.Copy(mtPtr, LowerBigSet(AExpr.Right)), mtPtr);
+      Inside := NewLabel('inset');
+      Done := NewLabel('insetdone');
+      Res := B.Copy(mtI8, B.Imm(0, mtI8));
+      Branch(B.R(B.Compare(moICmp, mcULt, Dup(L), B.Imm(SetType.BitCount, mtI64)), mtI8),
+        Inside, Done);
+      StartBlock(Inside);
+      B.CopyTo(Res, mtI8, B.R(B.Call('_SetIn', mtI8, [M, Dup(L)]), mtI8));
+      Jump(Done);
+      StartBlock(Done);
+      FOwned := False;
+      Exit(B.R(Res, mtI8));
+    end;
     L := LowerInt(AExpr.Left, 'in');
     M := LowerInt(AExpr.Right, 'set');
     Inside := NewLabel('inset');
@@ -1373,7 +1390,9 @@ end;
 { AExpr as the value of a place of type ADest. }
 function TLowerExpr.LowerValueOf(AExpr: TASTExpr; ADest: TTypeDesc): TMirOperand;
 begin
-  if KindOf(ADest) = vkFloat then
+  if IsBigSet(ADest) then
+    Result := LowerBigSet(AExpr, ADest)
+  else if KindOf(ADest) = vkFloat then
     Result := LowerFloat(AExpr, 'value of a float')
   else if KindOf(ADest) = vkF32 then
   begin
@@ -1431,11 +1450,97 @@ end;
 { Where an array is kept: for a static array the address of its elements,
   for a dynamic one the address of the variable that points to them (nil
   when it is empty).  Only an array that is a field, so far. }
+{ A set of more than 64 members: where its bitmap is.  One written out is
+  built in a block of the frame, member by member; a union goes to a block
+  of its own; one a call returns comes in the block the call was given. }
+function TLowerExpr.LowerBigSet(AExpr: TASTExpr; AType: TTypeDesc = nil): TMirOperand;
+var
+  Slot: string;
+  A, I: Int;
+  M, L, R: TMirOperand;
+  V: TLocal;
+  Field: TFieldInfo;
+  Lit: TArrayLiteralExpr;
+begin
+  Result := nil;
+  if AType = nil then
+    AType := AExpr.ResolvedType;
+  if not IsBigSet(AType) then
+    Unsupported('set expression of a kind not covered');
+  if AExpr is TArrayLiteralExpr then
+  begin
+    Lit := TArrayLiteralExpr(AExpr);
+    Inc(FFormats);
+    Slot := 'set' + IntToStr(FFormats);
+    B.AddSlot(Slot, ((AType.RawSize() + 7) div 8) * 8, 8);
+    A := B.SlotAddr(Slot);
+    B.Call('memset', mtVoid, [B.R(A, mtPtr), B.Imm(0, mtI64), B.Imm(AType.RawSize(), mtI64)]);
+    for I := 0 to Lit.Elements.Count - 1 do
+    begin
+      M := LowerInt(TASTExpr(Lit.Elements.Items[I]), 'set member');
+      B.Call('_SetInclude', mtVoid, [B.R(A, mtPtr), M]);
+    end;
+    FOwned := False;
+    Exit(B.R(A, mtPtr));
+  end;
+  if (AExpr is TBinaryExpr) and (TBinaryExpr(AExpr).Op = boAdd) then
+  begin
+    L := B.R(B.Copy(mtPtr, LowerBigSet(TBinaryExpr(AExpr).Left, AType)), mtPtr);
+    R := B.R(B.Copy(mtPtr, LowerBigSet(TBinaryExpr(AExpr).Right, AType)), mtPtr);
+    Inc(FFormats);
+    Slot := 'set' + IntToStr(FFormats);
+    B.AddSlot(Slot, ((AType.RawSize() + 7) div 8) * 8, 8);
+    A := B.SlotAddr(Slot);
+    B.Call('_SetUnion', mtVoid, [B.R(A, mtPtr), L, R, B.Imm(AType.RawSize(), mtI64)]);
+    FOwned := False;
+    Exit(B.R(A, mtPtr));
+  end;
+  if (not IsBigSet(AExpr.ResolvedType)) or (AExpr.ResolvedType.RawSize() <> AType.RawSize()) then
+    Unsupported('set expression of a kind not covered');
+  if IsFieldPlace(AExpr) then
+  begin
+    Result := FieldPlace(AExpr, 'set', Field);
+    FOwned := False;
+    Exit;
+  end;
+  if IsGlobalPlace(AExpr) then
+  begin
+    FOwned := False;
+    Exit(GlobalAddr(TIdentExpr(AExpr).Name));
+  end;
+  if AExpr is TIdentExpr then
+  begin
+    V := FindVar(TIdentExpr(AExpr).Name);
+    if (V = nil) or TIdentExpr(AExpr).IsGlobal or TIdentExpr(AExpr).IsImplicitSelfMethod or
+       TIdentExpr(AExpr).IsConstant or (TIdentExpr(AExpr).QualifierUnit <> '') or
+       (not V.ByRef) or (V.Slot <> '') or not IsBigSet(V.Desc) then
+      Unsupported('set expression of a kind not covered');
+    FOwned := False;
+    Exit(B.R(V.Reg, mtPtr));
+  end;
+  if ((AExpr is TFuncCallExpr) and (TFuncCallExpr(AExpr).ResolvedDecl <> nil) and
+      (not TFuncCallExpr(AExpr).IsTypeCast)) or
+     ((AExpr is TMethodCallExpr) and (TMethodCallExpr(AExpr).ResolvedMethod <> nil)) then
+  begin
+    Result := LowerExpr(AExpr);
+    if (not Result.IsReg) or (Result.Typ <> mtPtr) then
+      Unsupported('set expression of a kind not covered');
+    FOwned := False;
+    Exit;
+  end;
+  Unsupported('set expression of a kind not covered');
+end;
+
 function TLowerExpr.ArrayStorage(AExpr: TASTExpr; out AArr: TTypeDesc): TMirOperand;
 var
   Field: TFieldInfo;
   V: TLocal;
 begin
+  if IsBigSet(AExpr.ResolvedType) then
+  begin
+    AArr := AExpr.ResolvedType;
+    Exit(LowerBigSet(AExpr));
+  end;
   if not IsFieldPlace(AExpr) then
   begin
     { a local or a parameter: the variable's own place in the frame, or the
@@ -1466,6 +1571,20 @@ begin
       { a module-level array, a table of constants among them }
       AArr := AExpr.ResolvedType;
       Exit(GlobalAddr(TIdentExpr(AExpr).Name));
+    end;
+    if (AExpr is TStringSubscriptExpr) and (AExpr.ResolvedType <> nil) and
+       (AExpr.ResolvedType.Kind in [tyDynArray, tyStaticArray]) and
+       (ElemTypeOf(AExpr.ResolvedType) <> nil) and
+       (TStringSubscriptExpr(AExpr).StrExpr.ResolvedType <> nil) and
+       (TStringSubscriptExpr(AExpr).StrExpr.ResolvedType.Kind in [tyDynArray, tyStaticArray]) and
+       QuietIndex(TStringSubscriptExpr(AExpr).IndexExpr) then
+    begin
+      { an array that is an element of another: where that element is }
+      Result := ArrayStorage(TStringSubscriptExpr(AExpr).StrExpr, AArr);
+      Result := ElemAddr(Result, AArr,
+        LowerInt(TStringSubscriptExpr(AExpr).IndexExpr, 'array index'));
+      AArr := AExpr.ResolvedType;
+      Exit;
     end;
     if (AExpr is TIdentExpr) and (not TIdentExpr(AExpr).IsGlobal) then
       V := FindVar(TIdentExpr(AExpr).Name);
