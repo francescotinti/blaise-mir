@@ -4,7 +4,7 @@
 
 The Blaise repository is a git submodule in `upstream/`, pinned to one commit. blaise-mir adds units and its own driver, and uses upstream's units through their public interfaces. **No upstream file is ever edited**, so updating upstream cannot produce a merge conflict.
 
-Used from upstream, as a library: the lexer, parser, semantic analysis, unit loader and unit interfaces. Used as sources: the runtime and the standard library. Used only by the tests, as the oracle: the backend, the assembler and the linker.
+Used from upstream, as a library: the lexer, parser, semantic analysis, unit loader and unit interfaces, and the writer of the debugger's section (`uDebugOPDF`, fed with facts gathered here). Used as sources: the runtime and the standard library. Used only by the tests, as the oracle: the backend, the assembler and the linker.
 
 ## What ties this to upstream's internals
 
@@ -15,6 +15,7 @@ No file is edited, but the generated code has to work with upstream's runtime an
 - the layout of the unwind table and of the string-literal pool;
 - symbol names (`typeinfo_…`, `vtable_…`, `__sN`, routine names), field offsets and vtable slots;
 - the runtime's entry points and their calling conventions;
+- the order in which upstream writes the routines of a module, which a debugger's answers depend on, and the `InCodegen` flag upstream's backend sets on the symbol table while it writes code;
 - for byte-identical checks only: the assembler's encodings and the linker's layout.
 
 A new upstream commit can change any of them. In the hybrid mode such a change arrives for free. In the independent mode it has to be redone by hand, and a mismatch shows up at run time, not at compile time. Likewise a new language construct is a compile error in `--mir-own` until the lowering covers it.

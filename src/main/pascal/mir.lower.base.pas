@@ -26,6 +26,8 @@ type
   public
     { Asks for a line marker before each statement, for debug information. }
     WantLines: Boolean;
+    WantVars: Boolean;            { the function is to say where each variable
+                                    of the source lives }
     { The label of the pooled literal AValue, '' when there is none. }
     function StringLabel(const AValue: string): string; virtual;
     function HasSymbol(const AName: string): Boolean; virtual;
@@ -84,6 +86,7 @@ type
 
   TLocal = class
   public
+    Name: string;        { as the source spells it }
     Reg: Int;            { the value, or its address when ByRef }
     Desc: TTypeDesc;     { not owned }
     ByRef: Boolean;
@@ -1169,6 +1172,7 @@ function TLowerBase.AddVar(const AName: string; AReg: Int; ADesc: TTypeDesc;
   AByRef: Boolean): TLocal;
 begin
   Result := TLocal.Create();
+  Result.Name := AName;
   Result.Reg := AReg;
   Result.Desc := ADesc;
   Result.ByRef := AByRef;

@@ -13,6 +13,7 @@ In `--mir-own` mode nothing of upstream's backend, assembler or linker takes par
 | Assembler | `mir.encode.x86_64`, `mir.obj`: assembly text to an ELF object. | Byte-identical to upstream's assembler on the same text. |
 | Linker | `mir.link.elf`: static executables and position-independent executables linked against libc and other shared libraries. | Byte-identical to upstream's linker on the same objects. |
 | Runtime | Upstream's runtime sources, compiled by blaise-mir (`--mir-unit`), cached beside the binary. | Same global definitions as upstream's objects; programs run the same. |
+| Debug information | `--debug-opdf`: lines, routine extents and the place of every variable, handed to upstream's OPDF writer; the routines in upstream's order. See [DEBUGGER.md](DEBUGGER.md). | Upstream's records but for nine listed cases; 102 `pdr` sessions print the same as on upstream's builds (`tests/debug.sh`). |
 | Self-hosting | blaise-mir compiles itself; generations 2 and 3 are the same file. | `tests/selfhost.sh`, with no upstream binary reachable. |
 
 Numbers from the last full run:
@@ -24,8 +25,8 @@ Numbers from the last full run:
 
 ## What does not
 
-- **Debug information in `--mir-own` mode.** `--debug-opdf` works only in the hybrid `--mir` mode, where upstream writes the OPDF data and blaise-mir adds line records for its routines (variables of those routines are not described). With `--mir-own` it is refused.
 - **The leak report** (upstream's `--debug`). There is no such option here.
+- **Variables in hybrid-mode debug builds.** With `--mir --debug-opdf` upstream writes the OPDF data and blaise-mir adds line records for the routines it replaces; the variables of those routines are not described. In `--mir-own` mode they are.
 - **Other targets.** arm64, macOS and Windows are not started, and the driver has no `--target` option: it builds for the host.
 - **GOT-relative relocations** in the linker (`GOTPCREL`). Neither the generated code nor the runtime uses them; an object that does is refused.
 - **Incremental builds.** The driver follows the whole-program path only: every unit is analysed and generated into one module. Prebuilt unit objects on the search path are not used.
@@ -35,6 +36,8 @@ Numbers from the last full run:
 
 - **A string leaked by a built-in `raise`.** In one form upstream's code never releases a string; the IR releases it. Output is the same, the heap count differs by that block. Recorded in the design log, section 82. Everywhere else the IR reproduces upstream's behaviour exactly, including the places where upstream leaks.
 - **Runtime objects are not byte-identical to upstream's.** They define the same symbols and behave the same, but upstream's backend emits a few calls the IR does not need (a divide-by-zero check on a constant divisor, `_OrdAt` on a literal).
+
+- **Debug information is not identical to upstream's.** Where upstream describes a variable wrongly or not at all (nine cases, among them a record `Result` and `Self` in a record's method), blaise-mir describes it. The list, with examples, is in [DEBUGGER.md](DEBUGGER.md).
 
 ## What stays upstream's, by design
 

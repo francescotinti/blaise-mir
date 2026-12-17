@@ -302,6 +302,17 @@ begin
       end;
     end;
   end;
+  { a variable a debugger is told of keeps a cell of its own, for as long
+    as the routine runs }
+  if AFunc.DebugVars <> nil then
+    for I := 0 to AFunc.DebugVars.Count - 1 do
+    begin
+      if TMirDebugVar(AFunc.DebugVars.Items[I]).Reg >= 0 then
+        Own[TMirDebugVar(AFunc.DebugVars.Items[I]).Reg] := True;
+      if TMirDebugVar(AFunc.DebugVars.Items[I]).IsOpen and
+         (TMirDebugVar(AFunc.DebugVars.Items[I]).HighReg >= 0) then
+        Own[TMirDebugVar(AFunc.DebugVars.Items[I]).HighReg] := True;
+    end;
   if MirHomesPromote then
     for R := 0 to N - 1 do
       if (not Own[R]) and (DefBlock[R] >= 0) and (Reads[R] = 1) and (LastUse[R] = DefPos[R] + 1) then

@@ -69,6 +69,7 @@ type
   private
     procedure Unsupported(const AWhat: string);
     procedure Ins(const AText: string);
+    procedure PlaceDebugVars();
     function Home(AReg: Int): string;
     function LabelOf(const ABlock: string): string;
     procedure CheckType(ATyp: TMirType);
@@ -133,6 +134,12 @@ end;
 procedure TEmitter.Ins(const AText: string);
 begin
   FOut.Add(#9 + AText);
+  { A raise does not come back, and the address it would come back to is
+    what a debugger takes for the place of the raise: it must not be the
+    first of the next statement. }
+  if (FDebugLines <> nil) and
+     ((Copy(AText, 0, 12) = 'callq _Raise') or (Copy(AText, 0, 14) = 'callq _Reraise')) then
+    FOut.Add(#9'nop');
 end;
 
 { The machine registers a call preserves, in the order cells take them. }
@@ -164,6 +171,50 @@ begin
     Result := MachineReg(FHomes.Machine[C])
   else
     Result := IntToStr(-8 * (FHomes.MachineUsed + FHomes.Frame[C] + 1)) + '(%rbp)';
+end;
+
+{ Where a debugger finds each variable of the source: the offset of its
+  slot, or of the cell of its register.  One that is in neither -- a
+  register nothing defines, or one kept in a machine register -- is left
+  out rather than described wrongly. }
+procedure TEmitter.PlaceDebugVars();
+var
+  I, J: Int;
+  V: TMirDebugVar;
+
+  function CellOffset(AReg: Int; out AOfs: Int): Boolean;
+  var
+    C: Int;
+  begin
+    Result := False;
+    if (AReg < 0) or (AReg >= FFunc.RegCount) then
+      Exit;
+    C := FHomes.Cell[AReg];
+    if (C < 0) or (FHomes.Machine[C] >= 0) then
+      Exit;
+    AOfs := -8 * (FHomes.MachineUsed + FHomes.Frame[C] + 1);
+    Result := True;
+  end;
+
+begin
+  for I := 0 to FFunc.DebugVars.Count - 1 do
+  begin
+    V := TMirDebugVar(FFunc.DebugVars.Items[I]);
+    V.Placed := False;
+    if V.Slot <> '' then
+    begin
+      for J := 0 to FFunc.Slots.Count - 1 do
+        if TMirSlot(FFunc.Slots.Items[J]).Name = V.Slot then
+        begin
+          V.Offset := FSlotOfs[J];
+          V.Placed := True;
+        end;
+    end
+    else
+      V.Placed := CellOffset(V.Reg, V.Offset);
+    if V.Placed and V.IsOpen then
+      V.Placed := CellOffset(V.HighReg, V.HighOffset);
+  end;
 end;
 
 function TEmitter.LabelOf(const ABlock: string): string;
@@ -1274,6 +1325,8 @@ begin
     FSlotOfs[I] := -Ofs;
   end;
   FFrame := ((Ofs + 15) div 16) * 16;
+  if FFunc.DebugVars <> nil then
+    PlaceDebugVars();
 
   { not when lines are marked for a debugger: a breakpoint on a line of the
     short way would not be reached }

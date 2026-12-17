@@ -14,6 +14,7 @@ Run after every change, in this order. About 40 minutes in all.
 | `./tests/unit.sh` | unit tests of the IR, the lowering and the splicer |
 | `./tests/encode.sh` | **assembler**: the object written here is byte-identical to the one upstream's assembler writes, for every test program, the compiler, the standard library's tests and each runtime unit; unknown texts are refused |
 | `./tests/link.sh` | **linker**: the executable written here is byte-identical to the one upstream's linker writes from the same objects — static and dynamic — for every test program, the compiler, the standard library's tests and hand-written objects; the programs run as upstream's builds do; the runtime objects define what upstream's define |
+| `./tests/debug.sh` | **debugger**: every test program built on its own with `--debug-opdf` has upstream's routine order and upstream's debug records but for the cases listed in [DEBUGGER.md](DEBUGGER.md); with `PDR` set, `pdr` prints the same on the two builds |
 | `./tests/selfhost.sh` | **self-hosting**: blaise-mir built by itself builds itself again to the same bytes; with no upstream binary reachable it builds the runtime, every test program and upstream's compiler, which rebuilds itself identically |
 | `./tests/check.sh --self` | **hybrid mode**: every test program built through the IR prints, allocates and frees as upstream's build does; the upstream compiler built through blaise-mir rebuilds itself byte-identically; frame sizes stay within bounds |
 | `./tests/own.sh` | **independent mode**: the same, with the module written without upstream's code generator |
@@ -35,7 +36,7 @@ The suites reach code the self-rebuild never runs: the arm64 backend, the Mach-O
 
 ## Debugger check
 
-When `pdr` (from [opdebugger](https://github.com/graemeg/opdebugger)) is found at `$PDR`, `check.sh` steps through a program built in hybrid mode with `--debug-opdf`.
+`tests/debug.sh` needs `python3`. Its sessions need `pdr` (from [opdebugger](https://github.com/graemeg/opdebugger), built unmodified) named by `$PDR`; without it the records and the routine order are still compared. With `$PDR` set, `check.sh` also steps through a program built in hybrid mode with `--debug-opdf`.
 
 ## Finding the routine behind a difference
 

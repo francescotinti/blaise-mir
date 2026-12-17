@@ -1691,3 +1691,60 @@ Left to upstream, which reports them: `--static` on a program that links librari
 - `tests/selfhost.sh`: the 44 runtime objects in the two profiles (25 + 19) and a program linked for the loader are the same bytes from the self-built compiler and from `target/blaise-mir`.
 
 With this, on Linux x86-64 no test program goes through upstream's generator, assembler, linker or objects any more.
+
+## 88. The debugger: plan (17 December 2026)
+
+Level B left one thing to upstream: a program built with `--mir-own` could not be debugged, and `--debug-opdf` was refused there. The plan, in seven steps:
+
+1. The assembler and the linker carry the `.opdf` section.
+2. Lines and routine extents in `--mir-own` mode: breakpoints, stepping, the call stack.
+3. Local variables and parameters: position, type, value or address, open arrays with their `High`.
+4. Nested routines, closures, `Self`, `Result`, generic instances.
+5. Globals, types and constants.
+6. The leak report (`--debug`).
+7. Tests, this log, the status pages.
+
+Two choices: upstream's OPDF writer (`uDebugOPDF`) is used as a library, fed with debug facts gathered here, instead of writing a second writer; and the leak report comes last. The criterion was: the same `pdr` commands on upstream's build and on ours print the same, addresses aside, and the section holds the same records, offsets aside.
+
+## 89. The debugger: steps 1 to 5 (17 December 2026)
+
+### Step 1 was already there
+
+The assembler writes upstream's OPDF text to the same bytes as upstream's, and the linker links it to the same image; an absolute address in `.opdf` is treated like any other.
+
+### Lines and extents
+
+`--mir-own --debug-opdf` creates a `TDbgFacts`. For each routine the driver calls `BeginFunc`, gives it the source file of its unit, an end label (`OwnText` writes it after the routine) and one line record for each marker the emitter wrote. The IR instruction `line` now carries the column above the line (`line + column * 10,000,000`): upstream's records have both. Of the routines made up here only `main` is described, as upstream describes `main` and not a unit's initialisation. After `callq _Raise…` the emitter writes a `nop` when lines are marked: the address the call would return to is what `pdr` reports as the place of the raise, and it must not be the next statement's first.
+
+A property write that the semantic pass turned into its setter's call was marked twice, once for the statement and once for the call: the second is now silent.
+
+### Variables
+
+`TMirFunction.DebugVars` lists, when asked for (`TAsmEnv.WantVars`), every variable of the source: name as written, type, the register or the slot that holds it, whether what is held is its address, the parameter flags, and for an open array the register of its last index. `TLowering.TellVars` fills it at the end of the lowering, in upstream's order: what is reached outside the routine, `Self`, the parameters, `Result`, the locals. `mir.homes` gives each listed register a cell of its own; the emitter reports each offset (`PlaceDebugVars`); the driver turns the list into `TDbgVar`s. With `--debug-opdf` nothing is promoted to a machine register and `MirDropDeadCopies` is skipped, so that a variable shows its first value from the routine's first line, as upstream's does.
+
+A routine that shares variables with its closures keeps, when variables are asked for, the address of each shared variable in a frame slot (`d.name`), stored when the environment is made: upstream has such a slot and describes the variable through it.
+
+### The order of the routines
+
+`pdr` finds the line of an address by taking the nearest line record at or below it. At a breakpoint on a routine's name the address is the routine's first instruction, which is on no statement, so the answer is the last line of whatever precedes the routine in memory. In upstream's module that is a routine of the same file, and stepping from there works; in ours it was often a line of another unit, and `next` found nothing to step to. A line record on the routine's first instruction was tried and withdrawn: a breakpoint on the first line then stops before the frame exists, and every variable reads as garbage.
+
+So the module now has upstream's order: `MirBlock` walks a block's methods and its other routines separately (methods, instances of generic types, then the rest), `MirRoutine` declares a routine after the routines nested in it, and the cleanups (`MirCleanup`) wait in `MirLater` until the program's body is written. This holds with or without `--debug-opdf`.
+
+### The symbol table during code generation
+
+Upstream's backend sets `TSymbolTable.InCodegen` when it starts writing code and leaves it set; a lookup then finds the classes of a unit's implementation section. In hybrid mode it was therefore already set when blaise-mir's walk ran; in `--mir-own` mode it was not, and upstream's OPDF writer, which names a class's vtable by the unit the table gives for it, wrote `vtable_TPlistReader` for `vtable_blaise_entitlements_TPlistReader`: the compiler did not link with `--debug-opdf`. The driver now sets the flag before its walk, as upstream's backend does.
+
+### Where the criterion was not kept
+
+The plan asked for the same records and the same sessions as upstream's. In nine cases upstream's description of a variable is wrong or missing, and blaise-mir describes the variable instead of reproducing it; they are listed, each with an example, in [DEBUGGER.md](DEBUGGER.md). This was decided during the work and confirmed afterwards by the project's owner ("keep the corrections for now"); it can be reversed case by case. The test compares the records with those cases accepted and leaves 26 of the 128 sessions out, each with its reason.
+
+### Verification (`tests/debug.sh`)
+
+- 128 programs built with `--mir-own --debug-opdf`: the image is the one upstream's linker writes; the routines are in upstream's order; the records are upstream's but for the listed cases (the variables of routines written in assembly, in `asmproc`, are not compared);
+- 102 sessions of `pdr` print what they print for upstream's builds;
+- the Blaise compiler built this way: 4376 routines in upstream's order, upstream's records plus three types, and a session inside `TLexer.Next` that differs only in `Result` (case 1).
+
+### Not done
+
+Step 6, the leak report. In hybrid mode the variables of the replaced routines are still not described.
+
