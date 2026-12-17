@@ -120,9 +120,10 @@ begin
   end;
   { with a base written out, the base says where the object is, whatever
     the first name of the chain is }
-  if AExpr.IsGlobal and (AExpr.Base = nil) and (AExpr.IsMethodCall or (AExpr.PropRead <> nil) or
+  if AExpr.IsGlobal and (AExpr.Base = nil) and (not AExpr.IsClassNameAccess) and
+     (AExpr.IsMethodCall or (AExpr.PropRead <> nil) or
      (AExpr.FieldInfo = nil) or AExpr.IsImplicitSelf) then
-    Unsupported('member of a global variable');
+    Unsupported('member ' + AExpr.FieldName + ' of the global variable ' + AExpr.RecordName);
   if (AExpr.PropIndexExpr <> nil) and
      ((AExpr.PropRead = nil) or (AExpr.PropReadDecl = nil) or AExpr.IsCharAccess or
       AExpr.IsArrayAccess or (AExpr.LoweredSubscript <> nil)) then
@@ -146,14 +147,17 @@ begin
     Exit(LoadAt(B.R(B.SymAddr(AExpr.ClassVarEmitName), mtPtr), AExpr.ResolvedType,
       'static variable'));
   if AExpr.IsClassNameAccess and (AExpr.ResolvedType <> nil) and
-     (AExpr.ResolvedType.Kind = tyString) and (not AExpr.IsGlobal) then
+     (AExpr.ResolvedType.Kind = tyString) and
+     ((not AExpr.IsGlobal) or ((AExpr.Base = nil) and not AExpr.IsImplicitSelf)) then
   begin
     { Obj.ClassName: the object's vtable, its type information, and the
       name kept 16 bytes in: an immortal string }
     Base := nil;
     if AExpr.IsImplicitSelf then
       Base := AExpr.ImplicitBaseInfo;
-    Recv := LowerReceiver(AExpr.RecordName, AExpr.Base, Base, RecvType);
+    { of the object a module-level variable holds, too }
+    Recv := LowerReceiver(AExpr.RecordName, AExpr.Base, Base, RecvType,
+      GlobalKind(AExpr.IsGlobal, True));
     if (RecvType <> nil) and (RecvType.Kind <> tyClass) then
       Unsupported('ClassName of something that is not an object');
     if FOwned then

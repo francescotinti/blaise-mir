@@ -582,6 +582,76 @@ begin
   end;
 end;
 
+{ The routines the runtime calls, after every unit's end, to give up the
+  static variables of generic instances: the value released as the
+  program's end releases a variable, then every byte zero, so that a second
+  call does nothing (upstream's EmitGenStaticReleaseRoutines). }
+procedure MirStaticReleases(AInstances, ARecInstances: TObjectList; AModule: TAsmModule;
+  ACPU: TTargetCPU);
+
+  procedure Fields(AFields: TObjectList);
+  var
+    J, Size: Int;
+    F: TFieldDecl;
+    N: string;
+    T: TTypeDesc;
+    Plan: TSectionPlan;
+  begin
+    if AFields = nil then
+      Exit;
+    for J := 0 to AFields.Count - 1 do
+    begin
+      F := TFieldDecl(AFields.Items[J]);
+      if (not F.IsClassVar) or (F.ClassVarEmitName = '') or (F.ResolvedType = nil) or
+         (not GenericStaticNeedsRelease(F)) then
+        Continue;
+      N := F.ClassVarEmitName;
+      T := F.ResolvedType;
+      if (AModule.Find(N + '_release') = nil) or (MirWalked.IndexOf(N + '_release') >= 0) then
+        Continue;
+      MirWalked.Add(N + '_release');
+      Plan := TSectionPlan.Create(N + '_release', False);
+      try
+        if T.Kind = tyInterface then
+        begin
+          Plan.AddGlobalRelease(Plan.Post, N + '_obj', T, False);
+          Plan.AddZero(Plan.Post, N + '_obj', 8);
+          Plan.AddZero(Plan.Post, N + '_itab', 8);
+        end
+        else
+        begin
+          Plan.AddGlobalRelease(Plan.Post, N, T, False);
+          if T.Kind in [tyRecord, tyStaticArray] then
+            Size := T.RawSize()
+          else if (T.Kind = tyProcedural) and
+                  (TProceduralTypeDesc(T).IsMethodPtr or TProceduralTypeDesc(T).IsReference) then
+            Size := 16
+          else
+            Size := 8;
+          Plan.AddZero(Plan.Post, N, Size);
+        end;
+        MirInstall(SynthPlain(Plan), AModule, ACPU);
+      finally
+        Plan.Free();
+      end;
+    end;
+  end;
+
+var
+  I: Int;
+begin
+  if (not MirMakes) or (MirOnly <> '') then
+    Exit;
+  if AInstances <> nil then
+    for I := 0 to AInstances.Count - 1 do
+      if TGenericInstance(AInstances.Items[I]).ClassDef <> nil then
+        Fields(TGenericInstance(AInstances.Items[I]).ClassDef.Fields);
+  if ARecInstances <> nil then
+    for I := 0 to ARecInstances.Count - 1 do
+      if TGenericRecordInstance(ARecInstances.Items[I]).RecordDef <> nil then
+        Fields(TGenericRecordInstance(ARecInstances.Items[I]).RecordDef.Fields);
+end;
+
 { The routines that give up a thread's copy of the thread variables ABlock
   declares, for those upstream emitted one for. }
 procedure MirThreadFinis(ABlock: TBlock; const AUnit: string; AModule: TAsmModule;
@@ -1203,6 +1273,12 @@ begin
           Opts.Target.CPU);
       end;
     MirThreadFinis(Prog.Block, '', Module, Opts.Target.CPU);
+    if Units <> nil then
+      for I := 0 to Units.Count - 1 do
+        MirStaticReleases(TUnit(Units.Items[I]).GenericInstances,
+          TUnit(Units.Items[I]).GenericRecordInstances, Module, Opts.Target.CPU);
+    MirStaticReleases(Prog.GenericInstances, Prog.GenericRecordInstances, Module,
+      Opts.Target.CPU);
     { the routines the lowering asked for, for the elements of the arrays
       it resizes: made last, since any routine may ask.  Making one asks
       for nothing. }
