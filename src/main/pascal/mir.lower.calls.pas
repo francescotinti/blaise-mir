@@ -20,6 +20,8 @@ type
       ADecl: TMethodDecl; AArgs: TObjectList; const AMember: string;
       AGlobalClass: TTypeDesc = nil; AIsGlobal: Boolean = False): TMirOperand;
     procedure DiscardResult(AValue: TMirOperand; ADecl: TMethodDecl);
+    function LowerGetterByName(const AName: string; AExpr: TASTExpr; AImplicitBase: TFieldInfo;
+      AOwner: TTypeDesc; const AMethod: string; AVSlot: Int; ARet: TTypeDesc): TMirOperand;
     function LowerIndirectCall(AProc: TObject; const AName: string; AGlobal: Boolean;
       AArgs: TObjectList; AField: TFieldInfo = nil; APlace: Int = -1): TMirOperand;
     function MethodPtrArgument(AExpr: TASTExpr; const AName: string;
@@ -122,10 +124,15 @@ function TLowerCalls.LowerMemberCall(const AName: string; AExpr: TASTExpr;
 var
   Recv: TMirOperand;
   RecvType: TTypeDesc;
-  Dest, IDest: Int;
+  Dest, IDest, Mark: Int;
+  Virt, Getter: Boolean;
 begin
   if ADecl = nil then
     Unsupported('call to unresolved method ' + AMember);
+  Virt := (ADecl.VTableSlot >= 0) and not FGetterStatic;
+  FGetterStatic := False;
+  Getter := FGetterCall;
+  FGetterCall := False;
   if AIsGlobal then
   begin
     { the object a module-level variable holds: borrowed, like a field's }
@@ -138,7 +145,7 @@ begin
       Unsupported('member of a global variable');
     { read after the arguments and kept alive for the call, as upstream
       has it: the call may give the variable another object }
-    Exit(LowerCall(ADecl, AArgs, AMember, nil, ADecl.VTableSlot >= 0, AName));
+    Exit(LowerCall(ADecl, AArgs, AMember, nil, Virt, AName));
   end
   else
   begin
@@ -169,6 +176,19 @@ begin
     Exit(LowerCall(ADecl, AArgs, AMember, Recv, False));
   if (RecvType <> nil) and (RecvType.Kind <> tyClass) then
     Unsupported('method call on a value of type ' + RecvType.Name);
+  if FOwned and Getter and (RecvType <> nil) and (RecvType.Kind = tyClass) and (Recv.Typ = mtPtr) then
+  begin
+    { a property read on an object a call handed over: upstream gives the
+      object back as soon as the getter has returned, where a method's
+      receiver lasts the statement }
+    Mark := FHeld.Count;
+    HoldKind(Dup(Recv), akClass);
+    Result := LowerCall(ADecl, AArgs, AMember, Recv, Virt);
+    Dest := Ord(FCallOwned);
+    DropTemps(Mark);
+    FCallOwned := Dest <> 0;
+    Exit;
+  end;
   if FOwned then
     HoldForStatement(Recv, RecvType)
   else if (not FNoRecvHold) and (RecvType <> nil) and (RecvType.Kind = tyClass) and
@@ -182,7 +202,51 @@ begin
     B.Retain(akClass, Dup(Recv));
     HoldForStatement(Recv, RecvType);
   end;
-  Result := LowerCall(ADecl, AArgs, AMember, Recv, ADecl.VTableSlot >= 0);
+  Result := LowerCall(ADecl, AArgs, AMember, Recv, Virt);
+end;
+
+{ Obj.Prop read through a getter whose declaration the semantic pass did
+  not find (the property's class is declared in a unit this one reaches
+  only through another): upstream calls it by the owner's symbol, or
+  through the vtable, with the receiver treated as any method's. }
+function TLowerCalls.LowerGetterByName(const AName: string; AExpr: TASTExpr;
+  AImplicitBase: TFieldInfo; AOwner: TTypeDesc; const AMethod: string; AVSlot: Int;
+  ARet: TTypeDesc): TMirOperand;
+var
+  Recv: TMirOperand;
+  RecvType: TTypeDesc;
+  Ret: TMirType;
+  VT, Fn, Reg, Mark: Int;
+begin
+  if (ARet = nil) or (KindOf(ARet) = vkNone) or IsIntf(ARet) or IsRefProc(ARet) or
+     IsMethodPtr(ARet) or (ARet.Kind = tyRecord) or (FRecDestReg >= 0) or (FIntfDestReg >= 0) then
+    Unsupported('property ' + AMethod + ' read through a getter by name, of a type not covered');
+  Recv := LowerReceiver(AName, AExpr, AImplicitBase, RecvType);
+  if (RecvType = nil) or (RecvType.Kind <> tyClass) or (Recv.Typ <> mtPtr) then
+    Unsupported('property ' + AMethod + ' read through a getter by name, on something not an object');
+  Mark := FHeld.Count;
+  if FOwned then
+    { an object a call handed over is given back as soon as the getter has
+      returned: upstream's order here, not the end of the statement }
+    HoldKind(Dup(Recv), akClass)
+  else if (not FNoRecvHold) and not RecvHeld(AName, AExpr, AImplicitBase) then
+  begin
+    B.Retain(akClass, Dup(Recv));
+    HoldForStatement(Recv, RecvType);
+  end;
+  Ret := OwnedType(ARet, 'result');
+  if AVSlot >= 0 then
+  begin
+    VT := B.Load(mtPtr, Dup(Recv));
+    Fn := B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(VT, mtPtr),
+      B.Imm((AVSlot + 1) * 8, mtPtr)), mtPtr));
+    Reg := B.CallInd(B.R(Fn, mtPtr), Ret, [Dup(Recv)]);
+  end
+  else
+    Reg := B.Call(ClassStem(AOwner) + '_' + CodegenMangle(AMethod), Ret, [Dup(Recv)]);
+  DropTemps(Mark);
+  Result := Narrow(B.R(Reg, Ret), ARet);
+  FCallOwned := IsManaged(ARet);
 end;
 
 { A function called as a statement: the reference it returns is dropped. }
@@ -205,7 +269,9 @@ var
   PT: TProceduralTypeDesc;
   P: TProcParamInfo;
   Ops, Parts, AO: TObjectList;
-  I, Mark, RMark, Reg, Fld, Pass: Int;
+  I, Mark, RMark, Reg, Fld, Pass, RDest, Given: Int;
+  RecRet, RecSret: Boolean;
+  RLo, RHi: TMirType;
   Op, Callee: TMirOperand;
   Want, Ret: TMirType;
   V: TLocal;
@@ -213,6 +279,8 @@ var
   MP: TMethodParam;
 begin
   Result := nil;
+  Given := FCalleeReg;
+  FCalleeReg := -1;
   if FRecDestReg >= 0 then
     Unsupported('record assigned from a call through ' + AName);
   if not (AProc is TProceduralTypeDesc) then
@@ -241,8 +309,33 @@ begin
        (TProcParamInfo(PT.Params.Items[I]).TypeDesc <> nil) and
        TProcParamInfo(PT.Params.Items[I]).TypeDesc.IsString() then
       PinPlain := True;
-  if (PT.ReturnType <> nil) and (KindOf(PT.ReturnType) = vkNone) then
+  { a record comes back in a block of the frame of its own, cleared first,
+    whatever is being assigned: upstream gives such a call a place of its
+    own and copies from it afterwards.  One with counted fields is the
+    frame's until the statement or the call it is an argument of is over,
+    as the result of any other call is. }
+  RecRet := (PT.ReturnType <> nil) and (PT.ReturnType.Kind = tyRecord);
+  RecSret := False;
+  RDest := -1;
+  if (PT.ReturnType <> nil) and (KindOf(PT.ReturnType) = vkNone) and not RecRet then
     Unsupported('call through ' + AName + ' with a result of type ' + PT.ReturnType.Name);
+  if RecRet then
+  begin
+    RecSret := RecordResultBySret(PT.ReturnType);
+    if IsPlainRecord(PT.ReturnType) then
+    begin
+      Inc(FRecTemps);
+      B.AddSlot('rt' + IntToStr(FRecTemps), ((PT.ReturnType.RawSize() + 7) div 8) * 8, 8);
+      RDest := B.SlotAddr('rt' + IntToStr(FRecTemps));
+    end
+    else
+    begin
+      RDest := NewRecordTemp(PT.ReturnType);
+      ReleaseFields(RecordFields(PT.ReturnType), RDest);
+    end;
+    B.Call('memset', mtVoid, [B.R(RDest, mtPtr), B.Imm(0, mtI64),
+      B.Imm(PT.ReturnType.RawSize(), mtI64)]);
+  end;
   Ops := TObjectList.Create(False);
   Parts := nil;
   Mark := FHeld.Count;
@@ -264,9 +357,27 @@ begin
            (TProcParamInfo(PT.Params.Items[I]).TypeDesc.Kind = tyString), PinPlain) <> (Pass = 0) then
         Continue;
       P := TProcParamInfo(PT.Params.Items[I]);
-      if (P.TypeDesc = nil) or
-         ((P.TypeDesc.Kind <> tyRecord) and (KindOf(P.TypeDesc) = vkNone)) then
+      if P.TypeDesc = nil then
         Unsupported('argument of a kind not covered in a call through ' + AName);
+      { a closure, a method pointer, an interface: their two words, as in
+        any other call }
+      if (not P.IsVarParam) and IsRefProc(P.TypeDesc) then
+      begin
+        AO.Add(ClosureArgument(TASTExpr(AArgs.Items[I]), AName));
+        Continue;
+      end;
+      if (not P.IsVarParam) and IsMethodPtr(P.TypeDesc) then
+      begin
+        AO.Add(MethodPtrArgument(TASTExpr(AArgs.Items[I]), AName));
+        Continue;
+      end;
+      if (not P.IsVarParam) and IsIntf(P.TypeDesc) then
+      begin
+        IntfArgument(TASTExpr(AArgs.Items[I]), P.TypeDesc, AName, AO);
+        Continue;
+      end;
+      if (P.TypeDesc.Kind <> tyRecord) and (KindOf(P.TypeDesc) = vkNone) then
+        Unsupported('argument of type ' + P.TypeDesc.Name + ' in a call through ' + AName);
       if P.IsVarParam then
       begin
         { by reference, var or out alike (the type does not say which):
@@ -339,6 +450,9 @@ begin
         Callee := B.R(B.Load(mtPtr, B.R(V.Reg, mtPtr)), mtPtr);
       end;
     end
+    else if Given >= 0 then
+      { the address an expression gave, worked out before the arguments }
+      Callee := B.R(Given, mtPtr)
     else if APlace >= 0 then
       { a routine's address in a field: read once the arguments are ready }
       Callee := B.R(B.Load(mtPtr, B.R(APlace, mtPtr)), mtPtr)
@@ -354,12 +468,24 @@ begin
       Callee := ReadVar(V);
     end;
     Ret := mtVoid;
-    if PT.ReturnType <> nil then
+    if RecSret then
+      { the buffer's address ahead of everything, the object included }
+      Ops.Insert(0, B.R(RDest, mtPtr))
+    else if RecRet then
+    begin
+      RecordResultWords(PT.ReturnType, RLo, RHi);
+      Ret := RecordResultType(RLo);
+    end
+    else if PT.ReturnType <> nil then
       Ret := OwnedType(PT.ReturnType, 'result');
     Reg := B.CallIndList(Callee, Ret, Ops);
+    if RecRet and not RecSret then
+      StoreRecordResult(PT.ReturnType, RDest, Reg);
     FlushRecordTemps(RMark);
     DropTemps(Mark);
-    if Ret <> mtVoid then
+    if RecRet then
+      Result := B.R(RDest, mtPtr)
+    else if Ret <> mtVoid then
       Result := Narrow(B.R(Reg, Ret), PT.ReturnType);
     FCallOwned := IsManaged(PT.ReturnType);
   finally
@@ -386,9 +512,11 @@ begin
   end;
   Result := FindVar(N);
   { a const parameter's two words are in the frame too, lent by the caller;
-    those of the parent's variable are in the parent's frame }
+    those of the parent's variable are in the parent's frame; those of an
+    interface Result are the caller's }
   if (Result = nil) or (not IsIntf(Result.Desc)) or
-     ((Result.Fields = '') and (not Result.IsConst) and not Result.HasPlace) or not Result.ByRef then
+     ((Result.Fields = '') and (not Result.IsConst) and (not Result.HasPlace) and
+      not (SameText(N, 'Result') and IsIntf(FDecl.ResolvedReturnType))) or not Result.ByRef then
     Unsupported(AWhat + ' that is not a variable of this routine');
 end;
 
@@ -467,7 +595,10 @@ begin
   V := IntfVar(nil, N, AWhat);
   AObj := V.Reg;
   ATab := B.Binary(moAdd, mtPtr, B.R(V.Reg, mtPtr), B.Imm(8, mtPtr));
-  AHeld := (V.Fields <> '') and not V.Shared;
+  { Result counts as kept alive by the routine, as upstream has it
+    (RecvNameIsHeld) }
+  AHeld := ((V.Fields <> '') and not V.Shared) or
+    (SameText(N, 'Result') and IsIntf(FDecl.ResolvedReturnType));
 end;
 
 { The object behind an interface value, for a cast to a class: the first of
@@ -495,6 +626,28 @@ begin
     end;
     Result := B.R(B.Load(mtPtr, B.R(WObj, mtPtr)), mtPtr);
     HoldKindForStatement(Dup(Result), akClass);
+    FOwned := False;
+    Exit;
+  end;
+  if (AExpr is TFieldAccessExpr) and (TFieldAccessExpr(AExpr).Base <> nil) and
+     (TFieldAccessExpr(AExpr).FieldInfo <> nil) and
+     IsIntf(TFieldAccessExpr(AExpr).FieldInfo.TypeDesc) and
+     (TFieldAccessExpr(AExpr).PropRead = nil) and (not TFieldAccessExpr(AExpr).IsMethodCall) and
+     (TFieldAccessExpr(AExpr).PropIndexExpr = nil) and
+     (TFieldAccessExpr(AExpr).Base.ResolvedType <> nil) and
+     (TFieldAccessExpr(AExpr).Base.ResolvedType.Kind = tyClass) and
+     ExprMayCall(TFieldAccessExpr(AExpr).Base) then
+  begin
+    { a field of an object reached through a call: the object is read
+      first, and one the call handed over lasts until the statement ends }
+    if TFieldAccessExpr(AExpr).FieldInfo.IsWeak and not FWeakIntfOk then
+      Unsupported(AWhat + ' that is a weak field');
+    Op := LowerExpr(TFieldAccessExpr(AExpr).Base);
+    if Op.Typ <> mtPtr then
+      Unsupported(AWhat + ' that is not a variable of this routine');
+    if FOwned then
+      HoldForStatement(Dup(Op), TFieldAccessExpr(AExpr).Base.ResolvedType);
+    Result := B.R(B.Load(mtPtr, FieldAddr(Op, TFieldAccessExpr(AExpr).FieldInfo)), mtPtr);
     FOwned := False;
     Exit;
   end;
@@ -1098,7 +1251,7 @@ begin
   Result := nil;
   if not IsRefProc(AExpr.ResolvedType) then
     Unsupported(AWhat);
-  if (AExpr is TFuncCallExpr) or (AExpr is TMethodCallExpr) then
+  if (AExpr is TFuncCallExpr) or (AExpr is TMethodCallExpr) or IsGetterRead(AExpr) then
   begin
     { what a call returned: two words of the frame that own the
       environment's reference (FOwned says so) }
@@ -1127,7 +1280,8 @@ begin
     V := FindVar(Id.Name);
     if (V = nil) or Id.IsGlobal or Id.IsImplicitSelfMethod or Id.IsConstant or
        (Id.QualifierUnit <> '') or (not IsRefProc(V.Desc)) or
-       not (((not V.ByRef) and (V.Slot = '')) or (V.ByRef and (V.Fields <> ''))) then
+       not (((not V.ByRef) and (V.Slot = '')) or (V.ByRef and (V.Fields <> '')) or
+            (V.ByRef and V.RefParam)) then
       Unsupported(AWhat);
     FOwned := False;
     Exit(B.R(V.Reg, mtPtr));
@@ -1135,6 +1289,26 @@ begin
   if AExpr is TFieldAccessExpr then
   begin
     Result := FieldPlace(AExpr, AWhat, Field);
+    FOwned := False;
+    Exit;
+  end;
+  if (AExpr is TStringSubscriptExpr) and (TStringSubscriptExpr(AExpr).StrExpr.ResolvedType <> nil) and
+     (TStringSubscriptExpr(AExpr).StrExpr.ResolvedType.Kind = tyOpenArray) then
+  begin
+    { an element of an open array the routine received: the caller's }
+    Result := LowerExpr(AExpr);
+    if FOwned or (Result = nil) or (Result.Typ <> mtPtr) then
+      Unsupported(AWhat);
+    FOwned := False;
+    Exit;
+  end;
+  if (AExpr is TDerefExpr) and (TDerefExpr(AExpr).Expr.ResolvedType <> nil) and
+     (TDerefExpr(AExpr).Expr.ResolvedType.Kind = tyPointer) then
+  begin
+    { P^: the two words are where the pointer points }
+    Result := LowerExpr(TDerefExpr(AExpr).Expr);
+    if FOwned or (Result = nil) or (Result.Typ <> mtPtr) then
+      Unsupported(AWhat);
     FOwned := False;
     Exit;
   end;
@@ -1229,7 +1403,7 @@ var
   S: TMirOperand;
   SR, S8, D8, Old: Int;
 begin
-  if (AExpr is TFuncCallExpr) or (AExpr is TMethodCallExpr) then
+  if (AExpr is TFuncCallExpr) or (AExpr is TMethodCallExpr) or IsGetterRead(AExpr) then
   begin
     { what a call returned owns its environment's reference }
     S := ClosurePlace(AExpr, 'closure assigned from a call of a kind not covered');

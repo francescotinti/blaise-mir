@@ -95,7 +95,7 @@ type
     procedure EmitFloatBinary(AInstr: TMirInstr);
     procedure EmitFloatCompare(AInstr: TMirInstr);
     procedure EmitFloatConvert(AInstr: TMirInstr);
-    procedure EmitFloatCall(AInstr: TMirInstr; AFirst: Int);
+    function EmitFloatCall(AInstr: TMirInstr; AFirst: Int): Int;
     function TakesOrGivesFloats: Boolean;
     procedure EmitCall(AInstr: TMirInstr);
     procedure EmitArc(AInstr: TMirInstr);
@@ -792,10 +792,13 @@ begin
 end;
 
 { A call with a float among its arguments: each kind counts its own
-  registers, the floats %xmm0 onwards.  Nothing goes on the stack. }
-procedure TEmitter.EmitFloatCall(AInstr: TMirInstr; AFirst: Int);
+  registers, the floats %xmm0 onwards.  What finds no register of its kind
+  goes on the stack, in the order of the arguments, the first lowest, in a
+  block that keeps the stack aligned to 16; the bytes of that block are
+  the result, for the caller to take back. }
+function TEmitter.EmitFloatCall(AInstr: TMirInstr; AFirst: Int): Int;
 var
-  I, Ints, Floats: Int;
+  I, Ints, Floats, N: Int;
   A: TMirOperand;
 begin
   Ints := 0;
@@ -805,8 +808,46 @@ begin
       Inc(Floats)
     else
       Inc(Ints);
-  if (Ints > 6) or (Floats > 8) then
-    Unsupported('a call with floats and arguments on the stack');
+  Result := 0;
+  N := 0;
+  if Ints > 6 then
+    N := N + Ints - 6;
+  if Floats > 8 then
+    N := N + Floats - 8;
+  if N > 0 then
+  begin
+    { through the working register, which holds nothing an argument still
+      needs: a call of more than six arguments takes none from it
+      (MirTakesFirst) }
+    Result := ((N * 8 + 15) div 16) * 16;
+    Ins('subq $' + IntToStr(Result) + ', %rsp');
+    Ints := 0;
+    Floats := 0;
+    N := 0;
+    for I := AFirst to AInstr.Args.Count - 1 do
+    begin
+      A := AInstr.Arg(I);
+      if MirIsFloat(A.Typ) then
+      begin
+        Inc(Floats);
+        if Floats <= 8 then
+          Continue;
+        if not A.IsReg then
+          Unsupported('a constant float argument');
+      end
+      else
+      begin
+        Inc(Ints);
+        if Ints <= 6 then
+          Continue;
+      end;
+      { a 32-bit float is the low half of its word, as upstream leaves it }
+      LoadTo(A, '%rax');
+      Ins('movq %rax, ' + IntToStr(N * 8) + '(%rsp)');
+      Inc(N);
+    end;
+    FInRax := -1;
+  end;
   { the floats first: none of them is the value the working register may
     be holding for an integer argument (MirTakesFirst) }
   Floats := 0;
@@ -815,6 +856,8 @@ begin
     A := AInstr.Arg(I);
     if not MirIsFloat(A.Typ) then
       Continue;
+    if Floats >= 8 then
+      Break;
     if not A.IsReg then
       Unsupported('a constant float argument');
     if FInRax = A.Reg then
@@ -829,7 +872,7 @@ begin
   end;
   Ints := 0;
   for I := AFirst to AInstr.Args.Count - 1 do
-    if not MirIsFloat(AInstr.Arg(I).Typ) then
+    if (not MirIsFloat(AInstr.Arg(I).Typ)) and (Ints < 6) then
     begin
       LoadTo(AInstr.Arg(I), ArgReg(Ints));
       Inc(Ints);
@@ -850,7 +893,7 @@ begin
       HasFloat := True;
   if HasFloat then
   begin
-    EmitFloatCall(AInstr, First);
+    OnStack := EmitFloatCall(AInstr, First);
     if AInstr.Op = moCallInd then
     begin
       LoadTo(AInstr.Arg(0), '%rax');
@@ -858,6 +901,8 @@ begin
     end
     else
       Ins('callq ' + AInstr.Sym);
+    if OnStack > 0 then
+      Ins('addq $' + IntToStr(OnStack) + ', %rsp');
     FInRax := -1;
     FCallFloat := MirIsFloat(AInstr.Typ);
     if AInstr.Dest >= 0 then
@@ -1351,7 +1396,7 @@ end;
 
 procedure TEmitter.Run;
 var
-  I, J, K, Ofs: Int;
+  I, J, K, Ofs, St: Int;
   AK: TMirArcKind;
   Managed, HasFloat: Boolean;
   S: TMirSlot;
@@ -1411,9 +1456,11 @@ begin
       HasFloat := True;
   if HasFloat then
   begin
-    { each kind counts its own registers }
+    { each kind counts its own registers; what finds none is on the
+      stack, above the return address, in the order of the parameters }
     J := 0;
     K := 0;
+    St := 0;
     for I := 0 to FFunc.Params.Count - 1 do
     begin
       P := TMirParam(FFunc.Params.Items[I]);
@@ -1423,7 +1470,12 @@ begin
         { the low half of the register; what the high half holds is the
           caller's leftovers }
         if K >= 8 then
-          Unsupported('a float parameter on the stack');
+        begin
+          Ins('movl ' + IntToStr(16 + St * 8) + '(%rbp), %eax');
+          Ins('movq %rax, ' + Home(P.Reg));
+          Inc(St);
+          Continue;
+        end;
         Ins('movd %xmm' + IntToStr(K) + ', %eax');
         Ins('movq %rax, ' + Home(P.Reg));
         Inc(K);
@@ -1432,7 +1484,12 @@ begin
       if P.Typ = mtF64 then
       begin
         if K >= 8 then
-          Unsupported('a float parameter on the stack');
+        begin
+          Ins('movq ' + IntToStr(16 + St * 8) + '(%rbp), %rax');
+          Ins('movq %rax, ' + Home(P.Reg));
+          Inc(St);
+          Continue;
+        end;
         if IsMemory(Home(P.Reg)) then
           Ins('movsd %xmm' + IntToStr(K) + ', ' + Home(P.Reg))
         else
@@ -1441,7 +1498,14 @@ begin
         Continue;
       end;
       if J >= 6 then
-        Unsupported('a parameter on the stack beside float parameters');
+      begin
+        Ins('movq ' + IntToStr(16 + St * 8) + '(%rbp), %rax');
+        if (P.Typ <> mtI64) and (P.Typ <> mtPtr) then
+          ZeroExtend(P.Typ);
+        Ins('movq %rax, ' + Home(P.Reg));
+        Inc(St);
+        Continue;
+      end;
       if (P.Typ <> mtI64) and (P.Typ <> mtPtr) then
       begin
         Ins('movq ' + ArgReg(J) + ', %rax');

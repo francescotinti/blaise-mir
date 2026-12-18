@@ -110,6 +110,8 @@ type
     Weak: Boolean;       { a [Weak] object variable: a word of the frame or of
                            the environment that the runtime knows of; it is
                            read as it is and written only by _WeakAssign }
+    RefParam: Boolean;   { a var or out parameter: Reg is the address of the
+                           caller's variable }
     HasPlace: Boolean;   { a variable of the parent, in a nested routine }
     Place: Int;          { for one, the register its place arrived in }
   end;
@@ -164,6 +166,15 @@ type
     FRecDestReg: Int;             { the register with the address the next
                                     record-returning call writes its result
                                     to; -1 for a place of the frame's own }
+    FGetterStatic: Boolean;       { the next member call is a property's
+                                    getter upstream calls by its symbol,
+                                    not through the vtable }
+    FCalleeReg: Int;              { the routine's address the next indirect call
+                                    goes through, already worked out; -1 for none }
+    FGetterCall: Boolean;         { the next member call is a property's
+                                    getter: an object a call handed over
+                                    as its receiver is given back as soon
+                                    as it returns }
     FRecTemps: Int;
     FCastOwned: Boolean;          { the cast just lowered carries the
                                     reference its operand's call handed over }
@@ -300,6 +311,7 @@ function EnvOnlySelf(ADecl: TMethodDecl): Boolean;
 function EnvCovered(ADecl: TMethodDecl): Boolean;
 function EnvRefusal(ADecl: TMethodDecl): string;
 function IsIntfCall(AExpr: TASTExpr): Boolean;
+function IsGetterRead(AExpr: TASTExpr): Boolean;
 function IsIntfRecordCall(AExpr: TASTExpr): Boolean;
 function EnvCleanupSymbol(ADecl: TMethodDecl): string;
 function CountedArrayFields(AType: TTypeDesc): string;
@@ -447,7 +459,23 @@ begin
           (not TMethodCallExpr(AExpr).IsProcFieldCall) then
     Result := IsIntf(AExpr.ResolvedType)
   else if (AExpr is TFieldAccessExpr) and TFieldAccessExpr(AExpr).IsInterfaceCall then
-    Result := IsIntf(AExpr.ResolvedType);
+    Result := IsIntf(AExpr.ResolvedType)
+  else if (AExpr is TFieldAccessExpr) and (TFieldAccessExpr(AExpr).PropRead <> nil) and
+          (TFieldAccessExpr(AExpr).PropReadDecl <> nil) and
+          (TFieldAccessExpr(AExpr).PropIndexExpr = nil) and (not TFieldAccessExpr(AExpr).IsGlobal) then
+    { a property read through its getter }
+    Result := IsIntf(TMethodDecl(TFieldAccessExpr(AExpr).PropReadDecl).ResolvedReturnType)
+  else if (AExpr is TIdentExpr) and TIdentExpr(AExpr).IsImplicitSelfMethod and
+          (TIdentExpr(AExpr).ImplicitMethodDecl <> nil) then
+    { a method of Self called by its bare name }
+    Result := IsIntf(TMethodDecl(TIdentExpr(AExpr).ImplicitMethodDecl).ResolvedReturnType);
+end;
+
+{ Whether AExpr is a property read through its getter: a call. }
+function IsGetterRead(AExpr: TASTExpr): Boolean;
+begin
+  Result := (AExpr is TFieldAccessExpr) and (TFieldAccessExpr(AExpr).PropRead <> nil) and
+    (TFieldAccessExpr(AExpr).PropReadDecl <> nil) and (not TFieldAccessExpr(AExpr).IsGlobal);
 end;
 
 { Whether AExpr is a call through an interface that returns a record. }
@@ -827,6 +855,9 @@ begin
   FClosPre := nil;
   FEnvSlot := '';
   FRecDestReg := -1;
+  FGetterStatic := False;
+  FGetterCall := False;
+  FCalleeReg := -1;
   FIntfDestReg := -1;
   FLabels := 0;
   FOpen := False;
@@ -979,10 +1010,8 @@ begin
     end;
     if IsRefProc(P.ResolvedType) then
     begin
-      { the address of the two words of a closure: passed, by a call that
-        writes the closure there (LowerCall); not received }
-      if P.IsVarParam or P.IsOutParam then
-        Unsupported('parameter ' + P.ParamName + ' that is a closure');
+      { the address of the two words of a closure: the routine's own copy
+        of them is made from it, or, by reference, they are the caller's }
       Continue;
     end;
     if P.IsOpenArray then
@@ -1057,7 +1086,8 @@ end;
 function TLowerBase.OpenElemReached(AElem: TTypeDesc): Boolean;
 begin
   Result := OpenElemCovered(AElem) or
-    ((AElem <> nil) and ((KindOf(AElem) in [vkPtr, vkFloat, vkF32]) or (AElem.Kind = tyRecord)));
+    ((AElem <> nil) and ((KindOf(AElem) in [vkPtr, vkFloat, vkF32]) or (AElem.Kind = tyRecord) or
+      IsRefProc(AElem)));
 end;
 
 { The counted fields of a record, in the order upstream's backend walks

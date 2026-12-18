@@ -2036,3 +2036,33 @@ Sixth step, and one correction to code that was already there.
 
 - Tests: `argorder`, `openflt`, `closvar`, `locresult`, `tests/units/propunit`. 163 programs.
 - The four projects in `--mir-own` mode: 131 routines refused; 11 of the 65 builds complete.
+
+## 101. Floats on the stack; records through a routine's address; getters upstream did not lower; lists of closures; for-in over more arrays (18 December 2026)
+
+Seventh step. One more correction to code that was already there, and several things upstream gets wrong that the four projects happen not to trip over.
+
+**When the receiver of a property's getter is released: a second difference that had gone unseen.** In `Make().Name`, where `Name` is read through a getter, upstream releases the object `Make` returned as soon as the getter returns. The lowering kept it until the statement ended, as it does the receiver of a method (which upstream does keep that long). Seen while writing the getter case below; corrected for every getter. Test: `getown`.
+
+**Floats and arguments on the stack.** A call with floats among its arguments was refused when any argument did not fit a register. Each kind counts its own registers (six integer, eight float); what is left over goes on the stack in the order written, lowest address first, in a block kept 16-aligned. A 32-bit float takes the low half of its word. The routine called reads them above its frame. Test: `fltstack`.
+
+**A record returned by a call through a routine's address** (a procedural variable, a method pointer, a closure). Upstream gives each such call a block of the frame of its own, clears it, has the call fill it (through a hidden address that goes ahead of everything, the object or the environment included, or from the two result registers) and copies from there. A record with counted fields is the frame's until the statement ends. Closures, method pointers and interfaces as arguments of such calls go as in a direct call. Test: `indrec`.
+
+**A property read from a unit that does not see its getter.** The companion of section 100's setter: the read arrives as a field access carrying the getter's name, and upstream calls `Class_Getter` by name. So does the lowering. Upstream decides between a direct call and the method table by the slot the semantic pass recorded for the property, not by the getter's declaration; for a getter it did not find, the slot is missing and a virtual getter is **called directly**, whatever the object's class. The lowering follows it: the same code, the same wrong method. Tests: `tests/units/propunit`, `getown`.
+
+**Interfaces compared.** `A = B`, `A <> nil` on interfaces compare the object's word; either side can be a variable, a field, `Result` or what a call returns, which is held until the statement or the condition ends. Test: `intfcmp`.
+
+**Lists of closures** (`TList<TProc>` and the like, nine routines). The generic list reads and writes its elements through typed pointers, so: `P^ := Closure` and `Closure := P^` (the environment of the one coming in gains a reference, the one going out loses one, two words copied), a closure as a `var` or `out` parameter, an open array of closures received, `for C in List` into a closure variable. Two things in upstream's own code for such lists are wrong:
+
+- `P^ = Value` on closures compares the two *places*, not what they hold, so `IndexOf` never finds a closure. The lowering does the same, and the test prints the `-1`.
+- A closure a call returns, given straight to another closure as its argument (`P(Get(I))`, which is what `ForEach`, `Any`, `All` and `Where` do), is passed as its first word where the address of the two is expected, and its environment is never released. The closure called reads code bytes as a closure: upstream's build of a program that calls `ForEach` on such a list ends with a segmentation fault. Nothing was changed for it and the test keeps away from those four methods.
+
+Test: `closlist`.
+
+**A call through an address an expression gives:** `TKeyRepeats(FKeyRepeats)(Map, Key)`, a plain pointer cast to a routine type where it is called. The address first, then the arguments, as upstream; as a statement, a counted result nobody takes is released. Test: `indexpr`.
+
+**The string an inherited method returns.** Upstream's ownership rule calls the result of `inherited Name(...)` borrowed: every use takes a reference of its own and the one the call gave is never returned. One block lost each time. The lowering treats it as what it is, the result of a call. Test: `inhstr` (7 blocks more freed, declared in `tests/heap-differences.txt`).
+
+**for-in over more arrays.** An open-array parameter (the bound is the parameter's last index; no array header is read); elements that are records, copied whole into the loop's variable with the references of their counted fields adjusted; a dynamic array a call returns, worked out once, kept in a slot the unwind table lists and released when the loop ends. Test: `forinarr`.
+
+- Tests: `fltstack`, `indrec`, `getown`, `intfcmp`, `closlist`, `indexpr`, `inhstr`, `forinarr`; `tests/units/propunit` extended with getters. 171 programs; 129 `pdr` sessions (two more left out: a record's and an interface's `Result`, kinds already listed).
+- The four projects in `--mir-own` mode: 47 routines refused; 18 of the 65 builds complete.
