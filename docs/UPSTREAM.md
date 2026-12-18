@@ -39,7 +39,7 @@ Move the pin only when the chain passes.
 
 ## Things met in upstream on the way
 
-Nothing below has been reported or sent upstream. They were observed at upstream `4b1f5ce3` or `1d36ee84`; details are in the [design log](DESIGN-LOG.md) at the section given.
+Nothing below has been reported or sent upstream from this project. They were observed at upstream `4b1f5ce3` or `1d36ee84`; details are in the [design log](DESIGN-LOG.md) at the section given. At the current pin, `22dca1fc`, the rows that have a test program were run again (design log, section 111): the state column says where the result changed; the rows without a program were not looked at again.
 
 | What | Where | State |
 |---|---|---|
@@ -47,7 +47,7 @@ Nothing below has been reported or sent upstream. They were observed at upstream
 | An object, a string or a record's field that a call returned and a condition reads (`while Make().N > I do`, `until F().Done`, `if G().Name = S then`) is released where the statement ends in the text, unless the condition is of a few shapes released at once. In a loop the next turn writes over the one before without releasing it: one object leaked per turn. A `Break`, `Continue` or `Exit` out of the statement loses it, and so does an exception when an arm of the `if` contains a `raise`. | log §30, §93; `tests/programs/condheld.pas`, `recjump.pas` | measured (26 blocks in `condheld.pas`); blaise-mir frees it |
 | The string produced by `UpCase` or `PChar` applied to a call's result is never released. | log §45–§46, §48 | measured; blaise-mir frees it |
 | The string of a subscript whose index runs code, when the string is made on the spot (`(S + T)[F()]`), is never released. | log §90, §93; `tests/programs/subidx.pas` | measured (5 blocks); blaise-mir frees it |
-| The selector of a `case` over a string, when a call or a concatenation makes it (`case F() of`, `case A + B of`), is never released: one block leaked each time the statement runs. A selector that is a variable is not affected. | log §91 | measured; blaise-mir frees it |
+| The selector of a `case` over a string, when a call or a concatenation makes it (`case F() of`, `case A + B of`), is never released: one block leaked each time the statement runs. A selector that is a variable is not affected. | log §91 | **fixed upstream** (`53e66712`): at `22dca1fc` upstream's build of `casestr.pas` frees what blaise-mir's frees |
 | A `raise` whose expression reads through the object a call returned (`raise E.Create(List[I].Name)`, `raise E.Create(Make().Name)`) never releases that object: it is kept for the end of a statement the raise never reaches, and the unwinder is told to release nothing from the raise on. | log §92 | measured; blaise-mir frees it |
 | A list of records written where an open-array parameter is expected (`Draw([P1, P2], 1.5)`) is made as a dynamic array, which is released after the call only when the list is the call's one argument; with other arguments beside it the array is never released. | log §100; `tests/programs/openflt.pas` | measured (2 blocks); blaise-mir frees it |
 | The string an inherited method returns (`Exit(inherited Tip(P))`, `S := inherited Name()`) is taken for borrowed: each use takes a reference and the call's own is never given back. One block lost each time. | log §101; `tests/programs/inhstr.pas` | measured (7 blocks); blaise-mir frees it |

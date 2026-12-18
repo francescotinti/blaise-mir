@@ -1,6 +1,6 @@
 # Status
 
-As of 18 December 2026, against upstream commit `1d36ee84`. Target: Linux x86-64 only.
+As of 18 December 2026, against upstream commit `22dca1fc`. Target: Linux x86-64 only.
 
 ## What works
 
@@ -8,7 +8,7 @@ In `--mir-own` mode nothing of upstream's backend, assembler or linker takes par
 
 | Stage | Written here | How it is checked |
 |---|---|---|
-| Code | Every routine is lowered from upstream's AST to the IR and emitted as x86-64 assembly, including generic instances, nested routines, closures, `main`, unit initialisation and the routines a backend makes up (field cleanup, interface thunks). | Same output as upstream's build and the same heap block counts, but for the blocks upstream leaks and blaise-mir frees (declared program by program), for 185 test programs, the compiler and both upstream test suites. |
+| Code | Every routine is lowered from upstream's AST to the IR and emitted as x86-64 assembly, including generic instances, nested routines, closures, `main`, unit initialisation and the routines a backend makes up (field cleanup, interface thunks). | Same output as upstream's build and the same heap block counts, but for the blocks upstream leaks and blaise-mir frees (declared program by program), for 186 test programs, the compiler and both upstream test suites. |
 | Data | String pool, type information, vtables, interface tables, published-method tables, globals, thread variables, unwind tables, imports. | Block by block against upstream's assembly text (`tests/data.sh`). |
 | Assembler | `mir.encode.x86_64`, `mir.obj`: assembly text to an ELF object. | Byte-identical to upstream's assembler on the same text. |
 | Linker | `mir.link.elf`: static executables and position-independent executables linked against libc and other shared libraries. | Byte-identical to upstream's linker on the same objects. |
@@ -36,7 +36,7 @@ Numbers from the last full run:
 
 ## Known differences from upstream
 
-- **blaise-mir frees what upstream leaks.** In ten forms upstream's code never releases a string, an object or an array: a temporary read in a condition, `UpCase` and `PChar` of a call's result, a subscript whose index runs code, the selector of a `case` over a string, a `raise` that reads through a call's result, the message of a built-in `raise` (design log, section 82), a list of records written for an open-array parameter beside other arguments (section 100), the string an inherited method returns (section 101), and the closure a field held when one a call returns is written over it (section 102). The IR releases them. Output is the same unless a destructor prints; heap counts differ by those blocks; the `--debug` report is shorter. The list, the one leak still reproduced (`Pointer(F())`) and the reason are in [UPSTREAM.md](UPSTREAM.md#leaks-what-blaise-mir-does); the programs and the block counts are in `tests/heap-differences.txt`.
+- **blaise-mir frees what upstream leaks.** In nine forms upstream's code never releases a string, an object or an array: a temporary read in a condition, `UpCase` and `PChar` of a call's result, a subscript whose index runs code, a `raise` that reads through a call's result, the message of a built-in `raise` (design log, section 82), a list of records written for an open-array parameter beside other arguments (section 100), the string an inherited method returns (section 101), and the closure a field held when one a call returns is written over it (section 102). The IR releases them. Output is the same unless a destructor prints; heap counts differ by those blocks; the `--debug` report is shorter. The list, the one leak still reproduced (`Pointer(F())`) and the reason are in [UPSTREAM.md](UPSTREAM.md#leaks-what-blaise-mir-does); the programs and the block counts are in `tests/heap-differences.txt`.
 - **Runtime objects are not byte-identical to upstream's.** They define the same symbols and behave the same, but upstream's backend emits a few calls the IR does not need (a divide-by-zero check on a constant divisor, `_OrdAt` on a literal).
 - **Debug information is not identical to upstream's.** Where upstream describes a variable wrongly or not at all (ten cases, among them a record `Result` and `Self` in a record's method), blaise-mir describes it. The list, with examples, is in [DEBUGGER.md](DEBUGGER.md).
 
