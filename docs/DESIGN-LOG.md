@@ -2324,3 +2324,23 @@ The figures at the new pin (`tools/measure.sh 3`, idle machine):
 | compiling the compiler (best of 3) | 23.6 s | 17.9 s | 16.6 s |
 
 The three compilers write the same compiler. The compile test outside the repository was run again too: its seven programs build with upstream and with `--mir-own`, and its own checks pass on both builds.
+
+## 113. The pin moves to upstream `e23fa5c0` (18 December 2026)
+
+Eleven upstream commits past `22dca1fc`: generic routines declared forward and exported from a unit, a routine declared and never given a body reported, types of one name in two units (their methods, static members, operators, debug records), the unit of a qualified receiver kept (`Unit.V.F := 1`), a type's array constants exported under the unit's name, a set of a unit-qualified enumeration.
+
+What the move asked of this project:
+
+- **A reference compiler built in two steps.** The compiler the checks compare against was built from the one of the pin before, as always; but a compiler built that way is not the file the new sources give when they build themselves, and "the compiler rebuilds upstream's compiler identically" needs that file. So: the old reference builds the new sources, the result builds them again (7,646,024 bytes, and a third build gives the same bytes). UPSTREAM.md now says so under "Moving the pin". The release binary (v0.16.2) no longer compiles upstream's sources at all; a compiler of `22dca1fc` does.
+- **Nothing to build it**: `./build.sh` and the whole chain passed with the sources as they were.
+
+Checked: the chain plain and with `BLAISE_MIR_OPT=1`, 46 lines `ok` each, no `FAIL`. The compiler: 4448 routines through the IR, none kept; the compiler's tests: 6470, the one failure upstream's build has too. `tests/upstream-bugs/case-selector-temporary.pas` was run again: upstream's build still takes the wrong branch.
+
+**Upstream's new test programs.** The whole programs in the test lines the eleven commits add were taken out and built four ways (upstream, hybrid, `--mir-own`, `--mir-own --mir-opt`), comparing output, exit code and heap counts.
+
+- Programs of one file, 18: 4 are the same in the four builds; 14 are not programs upstream compiles on their own (7 are there to be refused, 7 need the units of another test).
+- Programs of several units, 13: 9 are the same in the four builds; 2 are there to be refused; 2 stop in `--mir-own` with a routine refused, and hybrid builds them, printing what upstream's build prints. One uses a class-level array constant, a form already in the list of STATUS.md. The other is the test of the qualified receiver, and shows the one thing the move took away:
+
+**`Unit.Arr[I] := V` is refused in `--mir-own` at this pin.** Until `90077381` the parser dropped the unit's name and the statement arrived as an element write to a module-level array, which the lowering takes. Now the target arrives as a chain whose base names the unit, and the lowering answers "element write to an array that is not a field". Nothing in the compiler, the standard library, the test suites or the test programs writes that. Eleven other forms through a unit's name were built with the old pair and the new one: none changed. Four of them were refused before and still are: an assignment to another unit's variable (`Unit.X := 1`, the same for a string and a dynamic array) and `Unit.O.Free()`; reads, fields, methods, static members and `Inc` are taken. The next section gives the element write back.
+
+Not done at this pin yet: the four projects, the compile test outside the repository and the figures of `tools/measure.sh`; they follow the change of the next section.

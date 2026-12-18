@@ -28,8 +28,11 @@ What keeps this under control:
 ## Moving the pin
 
 ```sh
+cp upstream/compiler/target/blaise /tmp/blaise-old    # the reference compiler of the pin being left
 git -C upstream fetch && git -C upstream checkout origin/master
-./build.sh --rebuild-upstream
+BOOTSTRAP=/tmp/blaise-old ./build.sh --rebuild-upstream
+cp upstream/compiler/target/blaise /tmp/blaise-step1
+BOOTSTRAP=/tmp/blaise-step1 ./build.sh --rebuild-upstream   # the new compiler built by itself
 # the whole chain of docs/TESTING.md
 git -C upstream rev-parse HEAD > upstream.pin
 git add upstream upstream.pin
@@ -39,7 +42,7 @@ Move the pin only when the chain passes.
 
 ## Things met in upstream on the way
 
-Nothing below has been reported or sent upstream from this project. They were observed at upstream `4b1f5ce3` or `1d36ee84`; details are in the [design log](DESIGN-LOG.md) at the section given. At the current pin, `22dca1fc`, the rows that have a test program were run again (design log, section 111): the state column says where the result changed; the rows without a program were not looked at again.
+Nothing below has been reported or sent upstream from this project. They were observed at upstream `4b1f5ce3` or `1d36ee84`; details are in the [design log](DESIGN-LOG.md) at the section given. At `22dca1fc` the rows that have a test program were run again (design log, section 111): the state column says where the result changed; the rows without a program were not looked at again. At the current pin, `e23fa5c0`, the chain ran those programs once more and `tests/heap-differences.txt` did not change (section 113).
 
 | What | Where | State |
 |---|---|---|
