@@ -69,7 +69,7 @@ Until 17 December 2026 the IR leaked wherever upstream leaks, on purpose, so tha
 - **The leak report of `--debug`** is shorter than upstream's for such a program, never longer.
 - **When each temporary is released:** one a condition holds, as soon as the condition's value is known; the string of `PChar` and of a subscript, when the statement ends; the string of `UpCase`, once the character is read; the selector of a `case`, once the branch is chosen; what a `raise` read through, before the exception is sent; the closure a field held, once the field has the one a call returned.
 
-One leak is still reproduced: `Pointer(F())`. The pointer is all that is left of the value, and a program may keep it and use it after the statement (a list of raw pointers to objects, say): releasing at the statement's end would turn upstream's leak into a dangling pointer. It is left as upstream has it until someone decides what the cast should mean.
+One leak is still reproduced: `Pointer(F())`. The pointer is all that is left of the value, and a program may keep it and use it after the statement (a list of raw pointers to objects, say): releasing at the statement's end would turn upstream's leak into a dangling pointer. It is left as upstream has it, by decision (18 December 2026): what the cast should mean is a question for the language, not for this code generator.
 
 In hybrid mode a routine the lowering refuses keeps upstream's body, leaks included.
 
