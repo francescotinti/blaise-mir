@@ -304,7 +304,7 @@ var
   Dest: Int;
   T: string;
   Op: TMirOp;
-  Src: TMirType;
+  Src, T2: TMirType;
 begin
   Dest := -1;
   if (FTok.Count > 1) and (FTok.Strings[1] = '=') then
@@ -431,14 +431,24 @@ begin
           I.Typ := ParseType();
           if I.Typ <> mtVoid then
             I.Args.Add(ParseOperand(I.Typ));
-          if (I.Typ = mtI64) and (not AtEnd()) and (Peek() = ',') then
+          if (I.Typ in [mtI64, mtF64]) and (not AtEnd()) and (Peek() = ',') then
           begin
             Next();
-            I.Args.Add(ParseOperand(I.Typ));
+            { the second word's type, when it is not the first's }
+            if ParseMirType(Peek(), T2) then
+            begin
+              Next();
+              I.Args.Add(ParseOperand(T2));
+            end
+            else
+              I.Args.Add(ParseOperand(I.Typ));
           end;
         end;
       moCallHi:
-        I.Typ := mtI64;
+        if AtEnd() then
+          I.Typ := mtI64
+        else
+          I.Typ := ParseType();
     else
       ;  { unreachable: nothing follows }
     end;

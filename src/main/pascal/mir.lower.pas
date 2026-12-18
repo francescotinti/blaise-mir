@@ -263,6 +263,8 @@ var
   CapRef, CapConst: Boolean;
   Outer: TMethodDecl;
   RecRet, RecSret, IntfRet, ClosRet: Boolean;
+  RLo, RHi: TMirType;
+  RWord, RWord2: TMirOperand;
   SretReg: Int;
   Body: TBlock;
   V: TLocal;
@@ -301,7 +303,10 @@ begin
     RecRet := True;
     RecSret := RecordResultBySret(FDecl.ResolvedReturnType);
     if not RecSret then
-      Ret := mtI64;
+    begin
+      RecordResultWords(FDecl.ResolvedReturnType, RLo, RHi);
+      Ret := RecordResultType(RLo);
+    end;
   end
   else if IsPlainStaticArray(FDecl.ResolvedReturnType) then
   begin
@@ -939,15 +944,14 @@ begin
         B.Imm(8, mtPtr)), mtPtr));
       B.Ret2(B.R(K, mtI64), B.R(EnvA, mtI64));
     end
-    else if RecRet and (not RecSret) and (FDecl.ResolvedReturnType.RawSize() = 16) then
-    begin
-      K := B.Load(mtI64, B.R(FindVar('Result').Reg, mtPtr));
-      EnvA := B.Load(mtI64, B.R(B.Binary(moAdd, mtPtr, B.R(FindVar('Result').Reg, mtPtr),
-        B.Imm(8, mtPtr)), mtPtr));
-      B.Ret2(B.R(K, mtI64), B.R(EnvA, mtI64));
-    end
     else if RecRet and not RecSret then
-      B.Ret(mtI64, B.R(B.Load(mtI64, B.R(FindVar('Result').Reg, mtPtr)), mtI64))
+    begin
+      RWord := LoadRecordResult(FDecl.ResolvedReturnType, FindVar('Result').Reg, RWord2);
+      if RWord2 <> nil then
+        B.Ret2(RWord, RWord2)
+      else
+        B.Ret(Ret, RWord);
+    end
     else if FSection <> nil then
     begin
       FSection.After(B);

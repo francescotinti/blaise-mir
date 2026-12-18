@@ -336,11 +336,15 @@ begin
               MirTypeName(FFunc.RetType))
           else if T = mtVoid then
             ArgCount(AInstr, 0)
-          else if (T = mtI64) and (AInstr.Args.Count = 2) then
+          else if (T in [mtI64, mtF64]) and (AInstr.Args.Count = 2) then
           begin
-            { a result of two words, in two registers }
+            { a result of two words, in two registers: each an integer or
+              a float }
             CheckUse(AInstr.Arg(0), T);
-            CheckUse(AInstr.Arg(1), T);
+            if AInstr.Arg(1).Typ = mtF64 then
+              CheckUse(AInstr.Arg(1), mtF64)
+            else
+              CheckUse(AInstr.Arg(1), mtI64);
           end
           else if ArgCount(AInstr, 1) then
             CheckUse(AInstr.Arg(0), T);
@@ -348,8 +352,8 @@ begin
       moCallHi:
         begin
           NeedDest(AInstr, True);
-          if T <> mtI64 then
-            Err('callhi yields i64');
+          if not (T in [mtI64, mtF64]) then
+            Err('callhi yields i64 or f64');
           ArgCount(AInstr, 0);
         end;
     else
@@ -386,8 +390,8 @@ begin
       { the second word is in its register only until something else runs }
       if (B.Instr(J).Op = moCallHi) and
          ((J = 0) or (not (B.Instr(J - 1).Op in [moCall, moCallInd])) or
-          (B.Instr(J - 1).Typ <> mtI64)) then
-        Err('callhi does not follow a call that returns i64');
+          (not (B.Instr(J - 1).Typ in [mtI64, mtF64]))) then
+        Err('callhi does not follow a call that returns i64 or f64');
     end;
   end;
   FBlockName := '';

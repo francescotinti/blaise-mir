@@ -1908,3 +1908,35 @@ Code generation needed nothing: units are still appended in the loader's order.
 - Test: `tests/units/` (two units and a program), built by upstream, with `--mir` and with `--mir-own`; `own.sh` compares what the three print. With the previous driver the build stops at the message above.
 - The build tool: builds in hybrid mode, and its 637 tests report the same built by upstream and built here. In `--mir-own` mode 9 routines of the program and 33 of its tests are refused, for four reasons: `SetCurrentDir`, a `for-in` not covered, `Assigned` of a call's result, assignment to a `const` parameter.
 
+## 96. Records in registers, 32-bit float arithmetic, operators (18 December 2026)
+
+Second step of the plan. With the four projects built in `--mir-own` mode, 2,200 routines were refused; the largest group, about 770, returned a small record in registers: a colour of four bytes, a point of two 32-bit floats, a rectangle of four.
+
+**A record returned in registers.** The lowering had the two all-integer shapes that fill their registers (8 bytes in `%rax`, 16 in `%rax:%rdx`). Upstream's backend has six classes (`RecretClassify`, `EmitRecordReturnEpilogue`, `EmitRecordRegReturnCapture`), and they are all here now:
+
+| class | record | where |
+|---|---|---|
+| `rcInt1` | integers, 1, 2, 4 or 8 bytes | `%rax`, a narrower one widened with zeros |
+| `rcSSE1` | floats, 4 or 8 bytes | `%xmm0` |
+| `rcInt2` | integers, 16 bytes | `%rax`, `%rdx` |
+| `rcSSE2` | floats, 16 bytes | `%xmm0`, `%xmm1` |
+| `rcIntSSE` | integers then floats, 16 bytes | `%rax`, `%xmm0` |
+| `rcSSEInt` | floats then integers, 16 bytes | `%xmm0`, `%rax` |
+
+A two-word record of 9 to 15 bytes is still refused: upstream moves sixteen bytes whatever the size, and what it writes past the record has not been looked at.
+
+In the IR, `ret` takes two words of which each is `i64` or `f64` (`ret i64 %1, f64 %2`), and `callhi` has the type of the second word (`%2 = callhi f64`). The emitter gives each word the first free register of its class. One case needs care: after a call whose first word is a float, the emitter moves `%xmm0` to `%rax` to store it, and a second word that came in `%rax` would be lost; when a `callhi` of an integer follows such a call, `%rax` is moved to `%rdx` first, and `callhi` reads it there.
+
+**Arithmetic at 32 bits.** A binary operation whose type is `Float32` was refused. Upstream works it out at 32 bits (`addss`, `subss`, `mulss`, `divss`) when the expression's type is `Float32`, narrowing a side that is wider or an integer first (`EmitXmm0WidthAdjust`), and at 64 bits otherwise; `mod` widens, calls the runtime and narrows; negation turns the sign bit of the 32-bit value. The same here: `fadd f32` and the others, emitted as the 32-bit instructions. Working these out at 64 bits and narrowing would not print the same: 0.1 + 0.2 in `Float32` is 0.300000011920929 and through 64 bits 0.300000004470348.
+
+`Trunc`, `Round`, `Abs` and `Sqrt` of a `Float32` are widened to 64 bits first. For `Trunc` and `Round` the value is unchanged by widening, so the integer is the one upstream's 32-bit conversion gives; `Abs` is what upstream does; for `Sqrt` upstream has the 32-bit instruction, and the root worked out at 53 bits and rounded to 24 is the same number as the root rounded to 24 directly.
+
+**Operators.** A `class operator` of a record was refused both as a routine and where it is used. The semantic pass already writes the use as a call (`LoweredCall`) and names the routine (`TPointF_Add_D_RTPointFRTPointF`); the lowering now follows the call and lowers the routine like any static method. Nothing else was needed.
+
+**`SetCurrentDir`**, a built-in that was missing: the runtime's routine, with a string made for the call released after it.
+
+- Tests: `recregs` (one record of each class, through plain, static, virtual and chained calls), `single`, `floatfns`, `operators`, `chdir`; two IR unit tests for the two-word forms. 144 programs. `recregs` is left out of the debugger sessions for the reason already listed there (upstream does not clear a small record's `Result`).
+- The four projects after this step, in `--mir-own` mode: 1,291 routines refused (from 2,200, counting the build tool's 42 now that it gets that far). Hybrid: the 22 test programs that do not drive the desktop print the same as upstream's builds.
+- Two of the projects' test programs (the X11 and Wayland back ends of the UI library) send key presses and pointer moves to the real desktop. They were run once before this was noticed, and typed into the terminal; they are not run any more, and their results in §94 depend on which window had the focus.
+- What remains is led by closures: 709 of the refused routines are closures that capture `[Weak] Self`, or routines that contain one.
+

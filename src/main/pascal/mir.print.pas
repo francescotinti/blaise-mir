@@ -102,9 +102,16 @@ begin
         else
         begin
           Result := Head + ' ' + T + ' ' + MirOperandText(AInstr.Arg(0));
-          if AInstr.Args.Count = 2 then
+          if (AInstr.Args.Count = 2) and (AInstr.Arg(1).Typ <> AInstr.Typ) then
+            Result := Result + ', ' + MirTypeName(AInstr.Arg(1).Typ) + ' ' + MirOperandText(AInstr.Arg(1))
+          else if AInstr.Args.Count = 2 then
             Result := Result + ', ' + MirOperandText(AInstr.Arg(1));
         end;
+      moCallHi:
+        if AInstr.Typ = mtI64 then
+          Result := Head
+        else
+          Result := Head + ' ' + T;
     else
       Result := Head;
     end;
