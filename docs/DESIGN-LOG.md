@@ -2101,3 +2101,12 @@ Eighth step, and the second pass over what was still refused. After it no routin
 
 - Tests: `arr2d`, `callidx`, `outopen`, `fltmix`, `intfopen`, `indintf`, `intfrecv`, `envkinds`, `nestkinds`, `nestfor`, `setconst`, `weakintf`, `closfld`. 184 programs; 137 `pdr` sessions (five more left out: four for kinds already listed, `nestkinds` for item 10).
 - The four projects in `--mir-own` mode: no routine refused; the 65 builds complete. The test runners of three of them (ten programs, 1542 tests) print the same as upstream's builds of them, in hybrid and in `--mir-own` mode. The runners of the fourth open windows and wait for input, and were not run for this section.
+
+## 103. The fourth project's test runners (18 December 2026)
+
+Run with the user at the desk, one at a time, each as built by upstream and as built in `--mir-own` mode. No code changed.
+
+- Twelve runners (717 tests, some ignored on Linux by both builds) print the same and end with 0.
+- The X11 runner (18 tests) opens windows and sends pointer and key events through XTEST. One test fails in both builds: it reads back the pointer position after a faked move, and the position it reports depends on the session (upstream's build gave two different positions in three runs). In two of the three runs the builds print the same; in the first the reported position differed.
+- The Wayland runner (7 tests) fails one test in both builds, with the same message (the keymap the compositor sent).
+- None of them waits for the user: the windows are opened and closed by the tests, with bounded waits.
