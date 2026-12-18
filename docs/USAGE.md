@@ -78,6 +78,7 @@ Finding a fault:
 | Option | Meaning |
 |---|---|
 | `--mir-range FROM UPTO` | only these routines go through the IR (hybrid mode): bisect to the one behind a difference |
+| `--mir-opt` | run the optimiser (off by default; never on with `--debug-opdf`); see section 104 of the [design log](DESIGN-LOG.md) |
 | `--mir-no-registers` | keep every value in the frame |
 | `--mir-no-made` | leave the routines a backend makes up to upstream |
 | `--mir-data` | write the classes' and interfaces' data here and report every block that differs from upstream's text (what `tests/data.sh` runs) |

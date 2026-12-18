@@ -2110,3 +2110,29 @@ Run with the user at the desk, one at a time, each as built by upstream and as b
 - The X11 runner (18 tests) opens windows and sends pointer and key events through XTEST. One test fails in both builds: it reads back the pointer position after a faked move, and the position it reports depends on the session (upstream's build gave two different positions in three runs). In two of the three runs the builds print the same; in the first the reported position differed.
 - The Wayland runner (7 tests) fails one test in both builds, with the same message (the keymap the compositor sent).
 - None of them waits for the user: the windows are opened and closed by the tests, with bounded waits.
+
+## 104. The optimiser, stage 0: a switch and a measure (18 December 2026)
+
+The code blaise-mir writes is larger than upstream's (section 102's builds: between 4% and 11% more code): every value has a place in the frame, an address is computed as a value before it is used, and a comparison is made into 0 or 1 before the jump tests it. The plan, in stages: addresses folded into the instructions that use them; cleanup of the IR inside a block; register allocation over live intervals; jumps and conditions; retain/release pairs that cancel; then the numbers, and the decision whether the optimiser is on by default. Not in the plan: inlining, loops, vectors, other targets.
+
+The rules for every stage:
+
+- `--mir-opt` turns the optimiser on. Without it the assembly written does not change by a byte: checked at each stage on the 184 test programs in both modes and on the compiler, against the binary of the stage before.
+- With it: the same output and the same heap counts as upstream's builds, and the whole chain run a second time with the optimiser on.
+- With `--debug-opdf` the optimiser is off, so the debug descriptions and the `pdr` sessions stay as they are.
+- The runtime's objects built with the optimiser are cached apart (`rtl/mir-opt`).
+
+`tools/measure.sh` gives the numbers a stage is judged by: the Blaise compiler and blaise-mir, each built by upstream, by `--mir-own` and by `--mir-own --mir-opt`; code size, instructions, and the time each build of the compiler takes to compile the compiler. The start, with a switch that does nothing yet:
+
+| | upstream | `--mir-own` |
+|---|---|---|
+| Blaise compiler, code | 5,806,431 bytes | 6,928,829 bytes (+19%) |
+| Blaise compiler, instructions | 1,324,240 | 1,590,050 (+20%) |
+| blaise-mir, code | 7,173,899 bytes | 8,640,205 bytes (+20%) |
+| blaise-mir, instructions | 1,656,014 | 1,990,459 (+20%) |
+| compiling the compiler (user + system, best of 3) | 25.3 s | 18.8 s |
+
+The three compilers write the same compiler. The `--mir-own` build is larger and yet faster: what it spends on moves to and from the frame it saves elsewhere (values kept in registers across a loop, no push and pop around every operand).
+
+- Files: `mir.opt.pas` (the switch), `BlaiseMir.pas` (the option; off with `--debug-opdf`; the cache apart), `tools/measure.sh`.
+- Checked: without the switch, the assembly of 368 builds (184 programs, two modes) and of the compiler is the one the previous commit writes.

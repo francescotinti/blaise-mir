@@ -58,6 +58,7 @@ All in `src/main/pascal`, about 26,000 lines.
 | `mir.lower.stmt` | assignments, loops, `case`, `try`, `raise` |
 | `mir.synth` | routines no declaration stands for (field cleanup, element release, interface thunks), built straight in the IR |
 | `mir.arc` | removes retains and releases of values known to be immortal or nil |
+| `mir.opt` | the optimiser's switch (`--mir-opt`) and its passes; without the switch the code written is what it was before the optimiser existed |
 | `mir.live`, `mir.homes` | liveness; which values live in machine registers and which in the frame |
 | `mir.emit.x86_64` | IR to x86-64 assembly text |
 | `mir.data` | the data that describes classes and interfaces, written from the declarations in upstream's layout |
