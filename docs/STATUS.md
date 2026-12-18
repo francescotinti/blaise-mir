@@ -8,7 +8,7 @@ In `--mir-own` mode nothing of upstream's backend, assembler or linker takes par
 
 | Stage | Written here | How it is checked |
 |---|---|---|
-| Code | Every routine is lowered from upstream's AST to the IR and emitted as x86-64 assembly, including generic instances, nested routines, closures, `main`, unit initialisation and the routines a backend makes up (field cleanup, interface thunks). | Same output as upstream's build and the same heap block counts, but for the blocks upstream leaks and blaise-mir frees (declared program by program), for 186 test programs, the compiler and both upstream test suites. |
+| Code | Every routine is lowered from upstream's AST to the IR and emitted as x86-64 assembly, including generic instances, nested routines, closures, `main`, unit initialisation and the routines a backend makes up (field cleanup, interface thunks). | Same output as upstream's build and the same heap block counts, but for the blocks upstream leaks and blaise-mir frees (declared program by program), for 188 test programs, the compiler and both upstream test suites. |
 | Data | String pool, type information, vtables, interface tables, published-method tables, globals, thread variables, unwind tables, imports. | Block by block against upstream's assembly text (`tests/data.sh`). |
 | Assembler | `mir.encode.x86_64`, `mir.obj`: assembly text to an ELF object. | Byte-identical to upstream's assembler on the same text. |
 | Linker | `mir.link.elf`: static executables and position-independent executables linked against libc and other shared libraries. | Byte-identical to upstream's linker on the same objects. |
@@ -19,15 +19,15 @@ In `--mir-own` mode nothing of upstream's backend, assembler or linker takes par
 
 Numbers from the last full run:
 
-- the Blaise compiler: 4375 routines through the IR, none left to upstream; built this way it rebuilds itself byte-identically to upstream's binary;
-- the standard library's tests: 1210 tests pass, the same as upstream's build;
-- the compiler's tests: 6369 tests, 1 failure — the same failure in upstream's own build;
+- the Blaise compiler: 4408 routines through the IR, none left to upstream; built this way it rebuilds itself byte-identically to upstream's binary;
+- the standard library's tests: 1240 tests pass, the same as upstream's build;
+- the compiler's tests: 6452 tests, 1 failure — the same failure in upstream's own build;
 - 33 compiler workloads (other targets, incremental builds, dumps, faulty sources) write the same files, streams and exit codes.
 - programs from outside this repository, built in `--mir-own` mode: [pascalscript](https://github.com/francescotinti/pascal-server-pages), used as a compile test, and four other Blaise projects (65 builds, none with a routine refused), whose test runners print what upstream's builds of them print (design log, sections 102 and 103).
 
 ## What does not
 
-- **Not every form of the language.** A construct the lowering has not been checked against upstream for is refused, never approximated: in `--mir-own` mode the build stops and names the routine and the reason (`--mir-report`); in hybrid mode the routine keeps upstream's body. Nothing is refused in the compiler, the standard library, the test suites or the projects named above. One form known to be refused: a nested routine whose closures use `Self`.
+- **Not every form of the language.** A construct the lowering has not been checked against upstream for is refused, never approximated: in `--mir-own` mode the build stops and names the routine and the reason (`--mir-report`); in hybrid mode the routine keeps upstream's body. Nothing is refused in the compiler, the standard library, the test suites or the projects named above. Forms known to be refused: a nested routine whose closures use `Self`; a closure that shares a record or an array of its routine; a routine that declares types of its own; a static array passed or returned by value; the address of a byte of a string that is a record's field; a class-level array constant (design log, section 112, from running the programs of upstream's newest tests).
 - **Variables in hybrid-mode debug builds.** With `--mir --debug-opdf` upstream writes the OPDF data and blaise-mir adds line records for the routines it replaces; the variables of those routines are not described. In `--mir-own` mode they are.
 - **Other targets.** arm64, macOS and Windows are not started, and the driver has no `--target` option: it builds for the host.
 - **GOT-relative relocations** in the linker (`GOTPCREL`). Neither the generated code nor the runtime uses them; an object that does is refused.

@@ -2107,13 +2107,44 @@ end;
   the instances of generic types, the sections, what thread variables and
   the static variables of generic instances need, and the cleanups of the
   two classes every program has, which have nothing to clean. }
+{ The instances of generic routines that are no methods (Pick<T> made for
+  Pick<Int>), each once in the module, after the unit's other routines as
+  upstream writes them. }
+procedure MirFuncInstances(AFuncs: TObjectList; ASeen: TStringList; AModule: TAsmModule;
+  ACPU: TTargetCPU);
+var
+  I: Int;
+  G: TGenericFuncInstance;
+  Saved: string;
+begin
+  if AFuncs = nil then
+    Exit;
+  for I := 0 to AFuncs.Count - 1 do
+  begin
+    G := TGenericFuncInstance(AFuncs.Items[I]);
+    if (G.MethodDecl = nil) or (ASeen.IndexOf(G.MethodDecl.Name) >= 0) then
+      Continue;
+    ASeen.Add(G.MethodDecl.Name);
+    { the body is the template's: it sees what the unit declaring it sees }
+    Saved := MirCurUnit;
+    if G.DefUnitName <> '' then
+      MirCurUnit := G.DefUnitName;
+    MirLeakUnit := G.DefUnitName;
+    MirRoutine(G.MethodDecl, AModule, ACPU, True);
+    MirLeakUnit := '';
+    MirCurUnit := Saved;
+  end;
+end;
+
 procedure MirWalk(AProg: TProgram; AUnits: TObjectList; AModule: TAsmModule;
   const ATarget: TTargetDesc);
 var
   I: Int;
   U: TUnit;
   Later: TObjectList;
+  Seen: TStringList;
 begin
+  Seen := TStringList.Create();
   if MirOwn then
     MirLater := TObjectList.Create(True);
   if AUnits <> nil then
@@ -2132,6 +2163,7 @@ begin
       MirBlock(U.ImplBlock, AModule, ATarget.CPU, U.IntfBlock, IsUnmangledUnit(U.Name), True);
       MirBlock(U.IntfBlock, AModule, ATarget.CPU, nil, IsUnmangledUnit(U.Name), False);
       MirBlock(U.ImplBlock, AModule, ATarget.CPU, U.IntfBlock, IsUnmangledUnit(U.Name), False);
+      MirFuncInstances(U.GenericFuncInstances, Seen, AModule, ATarget.CPU);
     end;
   if MirRootUnit = '' then
   begin
@@ -2141,7 +2173,9 @@ begin
     MirInstances(AProg.GenericInstances, AProg.GenericRecordInstances,
       AProg.GenericMethodInstances, AModule, ATarget.CPU);
     MirBlock(AProg.Block, AModule, ATarget.CPU, nil, False, False);
+    MirFuncInstances(AProg.GenericFuncInstances, Seen, AModule, ATarget.CPU);
   end;
+  Seen.Free();
   MirSections(AProg, AUnits, AModule, ATarget);
   if MirLater <> nil then
   begin
