@@ -35,6 +35,7 @@ type
     procedure HoldEnv(AEnv: Int);
     function ProcFieldCall(const AObj: string; AExpr: TASTExpr; ABase: TFieldInfo;
       AGlobal: Boolean; AField: TFieldInfo; const AName: string; AArgs: TObjectList): TMirOperand;
+    function ArgHoisted(AArg: TASTExpr; AByRef, AOpen, AStrParam, APinPlain: Boolean): Boolean;
     procedure OpenArrayArgument(AExpr: TASTExpr; AParam: TMethodParam; const AName: string;
       out AData, AHigh: TMirOperand);
     function MethodPtrPlace(AExpr: TASTExpr): TMirOperand;
@@ -203,12 +204,13 @@ function TLowerCalls.LowerIndirectCall(AProc: TObject; const AName: string;
 var
   PT: TProceduralTypeDesc;
   P: TProcParamInfo;
-  Ops: TObjectList;
-  I, Mark, RMark, Reg, Fld: Int;
+  Ops, Parts, AO: TObjectList;
+  I, Mark, RMark, Reg, Fld, Pass: Int;
   Op, Callee: TMirOperand;
   Want, Ret: TMirType;
   V: TLocal;
   IsClosure, PinPlain: Boolean;
+  MP: TMethodParam;
 begin
   Result := nil;
   if FRecDestReg >= 0 then
@@ -242,15 +244,44 @@ begin
   if (PT.ReturnType <> nil) and (KindOf(PT.ReturnType) = vkNone) then
     Unsupported('call through ' + AName + ' with a result of type ' + PT.ReturnType.Name);
   Ops := TObjectList.Create(False);
+  Parts := nil;
   Mark := FHeld.Count;
   RMark := FRecLive.Count;
   try
+    { the arguments upstream evaluates ahead of the others go first: see
+      LowerCall }
+    Parts := TObjectList.Create(True);
+    for I := 0 to AArgs.Count - 1 do
+      Parts.Add(TObjectList.Create(False));
+    for Pass := 0 to 1 do
     for I := 0 to AArgs.Count - 1 do
     begin
+      AO := TObjectList(Parts.Items[I]);
+      if ArgHoisted(TASTExpr(AArgs.Items[I]), TProcParamInfo(PT.Params.Items[I]).IsVarParam,
+           (TProcParamInfo(PT.Params.Items[I]).TypeDesc <> nil) and
+           (TProcParamInfo(PT.Params.Items[I]).TypeDesc.Kind = tyOpenArray),
+           (TProcParamInfo(PT.Params.Items[I]).TypeDesc <> nil) and
+           (TProcParamInfo(PT.Params.Items[I]).TypeDesc.Kind = tyString), PinPlain) <> (Pass = 0) then
+        Continue;
       P := TProcParamInfo(PT.Params.Items[I]);
-      if P.IsVarParam or (P.TypeDesc = nil) or
+      if (P.TypeDesc = nil) or
          ((P.TypeDesc.Kind <> tyRecord) and (KindOf(P.TypeDesc) = vkNone)) then
         Unsupported('argument of a kind not covered in a call through ' + AName);
+      if P.IsVarParam then
+      begin
+        { by reference, var or out alike (the type does not say which):
+          the variable's address, as in any other call }
+        MP := TMethodParam.Create();
+        try
+          MP.ParamName := 'argument';
+          MP.IsVarParam := True;
+          MP.ResolvedType := P.TypeDesc;
+          AO.Add(AddressArgument(TASTExpr(AArgs.Items[I]), MP, AName));
+        finally
+          MP.Free();
+        end;
+        Continue;
+      end;
       { a record goes as its address, and the routine called copies it }
       Op := LowerValueOf(TASTExpr(AArgs.Items[I]), P.TypeDesc);
       Want := ValueType(P.TypeDesc, 'argument');
@@ -266,8 +297,11 @@ begin
         B.Retain(akString, Dup(Op));
         HoldTemp(Op, TASTExpr(AArgs.Items[I]).ResolvedType);
       end;
-      Ops.Add(Op);
+      AO.Add(Op);
     end;
+    for I := 0 to Parts.Count - 1 do
+      for Pass := 0 to TObjectList(Parts.Items[I]).Count - 1 do
+        Ops.Add(TObjectList(Parts.Items[I]).Items[Pass]);
     if PT.IsMethodPtr or IsClosure then
     begin
       { the object goes first, and is kept alive for the call: upstream
@@ -329,6 +363,7 @@ begin
       Result := Narrow(B.R(Reg, Ret), PT.ReturnType);
     FCallOwned := IsManaged(PT.ReturnType);
   finally
+    Parts.Free();
     Ops.Free();
   end;
 end;
@@ -547,7 +582,8 @@ function TLowerCalls.LowerIntfCall(const AObjName: string; AObjExpr: TASTExpr;
   ARet: TTypeDesc; ABase: TFieldInfo = nil): TMirOperand;
 var
   Intf: TInterfaceTypeDesc;
-  Params, Ops: TObjectList;
+  Params, Ops, Parts, AO: TObjectList;
+  Pass: Int;
   P: TIntfParamInfo;
   I, Idx, Mark, RMark, N, Obj, Tab, Fn, Reg, WObj, WTab, IDest, RTmp, Dest: Int;
   Held, PinPlain, IntfRet, RecRet, RecSret: Boolean;
@@ -633,6 +669,7 @@ begin
     if TIntfParamInfo(Params.Items[I]).IsVar then
       PinPlain := True;
   Ops := TObjectList.Create(False);
+  Parts := nil;
   Mark := FHeld.Count;
   { a record an argument's call returns is given up when this call returns }
   RMark := FRecLive.Count;
@@ -663,25 +700,36 @@ begin
       B.Store(mtPtr, B.Imm(0, mtPtr),
         B.R(B.Binary(moAdd, mtPtr, B.R(IDest, mtPtr), B.Imm(8, mtPtr)), mtPtr));
     end;
+    { the arguments upstream evaluates ahead of the others go first: see
+      LowerCall }
+    Parts := TObjectList.Create(True);
+    for I := 0 to N - 1 do
+      Parts.Add(TObjectList.Create(False));
+    for Pass := 0 to 1 do
     for I := 0 to N - 1 do
     begin
+      AO := TObjectList(Parts.Items[I]);
+      if ArgHoisted(TASTExpr(AArgs.Items[I]), TIntfParamInfo(Params.Items[I]).IsVar, False,
+           (TASTExpr(AArgs.Items[I]).ResolvedType <> nil) and
+           (TASTExpr(AArgs.Items[I]).ResolvedType.Kind = tyString), PinPlain) <> (Pass = 0) then
+        Continue;
       P := TIntfParamInfo(Params.Items[I]);
       if P.IsOpenArray or (P.TypeDesc = nil) then
         Unsupported('argument of a kind not covered in the interface call ' + AMethod);
       if (not P.IsVar) and IsRefProc(P.TypeDesc) then
       begin
-        Ops.Add(ClosureArgument(TASTExpr(AArgs.Items[I]), AMethod));
+        AO.Add(ClosureArgument(TASTExpr(AArgs.Items[I]), AMethod));
         Continue;
       end;
       if (not P.IsVar) and IsMethodPtr(P.TypeDesc) then
       begin
-        Ops.Add(MethodPtrArgument(TASTExpr(AArgs.Items[I]), AMethod));
+        AO.Add(MethodPtrArgument(TASTExpr(AArgs.Items[I]), AMethod));
         Continue;
       end;
       if (not P.IsVar) and IsIntf(P.TypeDesc) then
       begin
         { two arguments one after the other }
-        IntfArgument(TASTExpr(AArgs.Items[I]), P.TypeDesc, AMethod, Ops);
+        IntfArgument(TASTExpr(AArgs.Items[I]), P.TypeDesc, AMethod, AO);
         Continue;
       end;
       if (KindOf(P.TypeDesc) = vkNone) and (P.TypeDesc.Kind <> tyRecord) then
@@ -694,7 +742,7 @@ begin
           MP.ParamName := 'argument';
           MP.IsVarParam := True;
           MP.ResolvedType := P.TypeDesc;
-          Ops.Add(AddressArgument(TASTExpr(AArgs.Items[I]), MP, AMethod));
+          AO.Add(AddressArgument(TASTExpr(AArgs.Items[I]), MP, AMethod));
         finally
           MP.Free();
         end;
@@ -716,8 +764,11 @@ begin
         B.Retain(akString, Dup(Op));
         HoldTemp(Op, TASTExpr(AArgs.Items[I]).ResolvedType);
       end;
-      Ops.Add(Op);
+      AO.Add(Op);
     end;
+    for I := 0 to Parts.Count - 1 do
+      for Pass := 0 to TObjectList(Parts.Items[I]).Count - 1 do
+        Ops.Add(TObjectList(Parts.Items[I]).Items[Pass]);
     if RTmp >= 0 then
     begin
       Obj := B.Load(mtPtr, B.R(RTmp, mtPtr));
@@ -781,6 +832,7 @@ begin
     FCallOwned := IsManaged(ARet);
     FCallFresh := False;
   finally
+    Parts.Free();
     Ops.Free();
   end;
 end;
@@ -789,6 +841,71 @@ end;
   words, the routine's address and the object.  @Obj.Method builds them in
   a block of the frame, the object borrowed; a variable of this routine
   that holds such a value gives its own. }
+{ Whether upstream evaluates an argument ahead of the others (EmitArgHoist):
+  see LowerCall.  AStrParam: the parameter takes a string by value or const. }
+function TLowerCalls.ArgHoisted(AArg: TASTExpr; AByRef, AOpen, AStrParam,
+  APinPlain: Boolean): Boolean;
+var
+  T: TTypeDesc;
+  IE: TIdentExpr;
+begin
+  Result := False;
+  if AOpen and IsOALitBlock(AArg) then
+    Exit(True);
+  T := AArg.ResolvedType;
+  if AByRef or (T = nil) then
+    Exit;
+  if T.Kind = tyRecord then
+  begin
+    if (AArg is TFuncCallExpr) and
+       ((TFuncCallExpr(AArg).ResolvedDecl <> nil) or
+        (TFuncCallExpr(AArg).IsIndirectCall and (TFuncCallExpr(AArg).ResolvedProcType <> nil))) then
+      Exit(True);
+    if (AArg is TMethodCallExpr) and not TMethodCallExpr(AArg).IsConstructorCall then
+      Exit(True);
+    if (AArg is TFieldAccessExpr) and (TFieldAccessExpr(AArg).PropRead <> nil) and
+       (TFieldAccessExpr(AArg).PropReadDecl <> nil) and
+       (TFieldAccessExpr(AArg).PropIndexExpr = nil) then
+      Exit(True);
+  end;
+  if IsBigSet(T) and (AArg is TFuncCallExpr) and (TFuncCallExpr(AArg).ResolvedDecl <> nil) then
+    Exit(True);
+  if T.Kind = tyInterface then
+  begin
+    if (AArg is TFuncCallExpr) and
+       ((TFuncCallExpr(AArg).ResolvedDecl <> nil) or
+        (TFuncCallExpr(AArg).IsIndirectCall and (TFuncCallExpr(AArg).ResolvedProcType <> nil))) then
+      Exit(True);
+    if IsProcFieldCallExpr(AArg) or (AArg is TAsExpr) or IsFoldedPropSubscript(AArg) or
+       ((AArg is TMethodCallExpr) and (TMethodCallExpr(AArg).ResolvedClassType <> nil)) or
+       (AArg is TIndirectFuncCallExpr) or
+       ((AArg is TInheritedCallExpr) and (TInheritedCallExpr(AArg).ResolvedMethod <> nil)) or
+       ((AArg is TFieldAccessExpr) and
+        (TFieldAccessExpr(AArg).IsClassVarRead or TFieldAccessExpr(AArg).IsStaticPropGet or
+         ((TFieldAccessExpr(AArg).PropRead <> nil) and
+          (TFieldAccessExpr(AArg).PropReadDecl <> nil)))) then
+      Exit(True);
+  end;
+  if (T.Kind = tyClass) and ArcExprOwnsRef(AArg) then
+    Exit(True);
+  if (T.Kind = tyDynArray) and (not AOpen) and ArcExprOwnsRef(AArg) then
+    Exit(True);
+  if not AStrParam then
+    Exit;
+  { upstream's ConstStrShape: all but what it only borrows }
+  if AArg is TStringLiteral then
+    Exit;
+  if AArg is TIdentExpr then
+  begin
+    IE := TIdentExpr(AArg);
+    if IE.IsImplicitSelfMethod then
+      Exit(True);
+    if IE.IsConstant then
+      Exit;
+  end;
+  Result := PinsStringArg(AArg, APinPlain);
+end;
+
 { An argument for an open-array parameter: two operands, where the elements
   start and the last index.
     [A, B, C]: the elements go in a block of the frame (upstream makes room
@@ -819,8 +936,34 @@ begin
     Lit := TArrayLiteralExpr(AExpr);
     { a list of objects or pointers written at the call is not covered:
       only one received or held in a dynamic array is passed on }
+    if (AExpr.ResolvedType <> nil) and (AExpr.ResolvedType.Kind = tyDynArray) then
+    begin
+      { a list of records: the semantic pass types it as a dynamic array,
+        and upstream makes one, fills it and passes its elements.  It is
+        given back when the call has returned.  (Upstream gives it back
+        only when the list is the call's one argument, and loses it
+        otherwise: that loss is not reproduced.) }
+      if Lit.IsConstArray or (not IsPlainRecord(Elem)) or
+         (ElemTypeOf(AExpr.ResolvedType) <> Elem) then
+        Unsupported('open-array argument to ' + AName + ' of a kind not covered');
+      Size := Elem.RawSize();
+      A := B.Call('_DynArraySetLength', mtPtr, [B.Imm(0, mtPtr),
+        B.Imm(Lit.Elements.Count, mtI64), B.Imm(Size, mtI64)]);
+      HoldTemp(B.R(A, mtPtr), AExpr.ResolvedType);
+      for I := 0 to Lit.Elements.Count - 1 do
+      begin
+        Op := LowerValueOf(TASTExpr(Lit.Elements.Items[I]), Elem);
+        if (Op.Typ <> mtPtr) or FOwned then
+          Unsupported('open-array argument to ' + AName + ' with an element of another type');
+        StoreAt(B.R(B.Binary(moAdd, mtPtr, B.R(A, mtPtr), B.Imm(I * Size, mtPtr)), mtPtr),
+          Elem, Op, False, True, 'element');
+      end;
+      AData := B.R(A, mtPtr);
+      AHigh := B.Imm(Lit.Elements.Count - 1, mtI64);
+      Exit;
+    end;
     if Lit.IsConstArray or
-       not (OpenElemCovered(Elem) or (Elem.Kind = tyClass) or (KindOf(Elem) = vkFloat)) then
+       not (OpenElemCovered(Elem) or (Elem.Kind = tyClass) or (KindOf(Elem) in [vkFloat, vkF32])) then
       Unsupported('open-array argument to ' + AName + ' of a kind not covered');
     Size := Elem.RawSize();
     Inc(FRecTemps);
@@ -1549,8 +1692,8 @@ end;
 function TLowerCalls.LowerCall(ADecl: TMethodDecl; AArgs: TObjectList; const AName: string;
   ASelf: TMirOperand; AVirtual: Boolean; const AGlobalSelf: string = ''): TMirOperand;
 var
-  Ops: TObjectList;
-  I, Reg, Mark, RMark, VT, Fn, SelfAt: Int;
+  Ops, Parts, AO: TObjectList;
+  I, Reg, Mark, RMark, VT, Fn, SelfAt, Pass: Int;
   Op: TMirOperand;
   Want, Ret, RLo, RHi: TMirType;
   RecRet, RecSret, IntfRet, PinPlain: Boolean;
@@ -1644,6 +1787,7 @@ begin
        TMethodParam(ADecl.Params.Items[I]).ResolvedType.IsString() then
       PinPlain := True;
   Ops := TObjectList.Create(False);
+  Parts := nil;
   Mark := FHeld.Count;
   try
     if (ADecl.EnclosingDecl <> nil) and (ADecl.CapturedVars <> nil) then
@@ -1656,8 +1800,27 @@ begin
     SelfAt := Ops.Count;
     if ASelf <> nil then
       Ops.Add(ASelf);
+    { Upstream evaluates first, in their order, the arguments it has to keep
+      until the call returns or build aside (EmitArgHoist): a list written
+      for an open array, a record or an interface a call returns, an object
+      or an array a call hands over, a string that is not a literal or a
+      plain variable of the routine.  The others follow, in their order. }
+    Parts := TObjectList.Create(True);
+    for I := 0 to AArgs.Count - 1 do
+      Parts.Add(TObjectList.Create(False));
+    for Pass := 0 to 1 do
     for I := 0 to AArgs.Count - 1 do
     begin
+      AO := TObjectList(Parts.Items[I]);
+      if ((I < ADecl.Params.Count) and
+          ArgHoisted(TASTExpr(AArgs.Items[I]),
+            TMethodParam(ADecl.Params.Items[I]).IsVarParam or
+            TMethodParam(ADecl.Params.Items[I]).IsOutParam,
+            TMethodParam(ADecl.Params.Items[I]).IsOpenArray,
+            (TMethodParam(ADecl.Params.Items[I]).ResolvedType <> nil) and
+            (TMethodParam(ADecl.Params.Items[I]).ResolvedType.Kind = tyString),
+            PinPlain)) <> (Pass = 0) then
+        Continue;
       if I >= ADecl.Params.Count then
       begin
         { past the declared ones, to a routine of C's taking any number: an
@@ -1668,13 +1831,13 @@ begin
         Op := LowerExpr(TASTExpr(AArgs.Items[I]));
         if FOwned or not (Op.Typ in [mtI64, mtPtr]) then
           Unsupported('argument of a kind not covered past the declared ones of ' + AName);
-        Ops.Add(Op);
+        AO.Add(Op);
         Continue;
       end;
       if IsPlainStaticArray(TMethodParam(ADecl.Params.Items[I]).ResolvedType) then
       begin
         { a fixed array goes by its address whatever the mode }
-        Ops.Add(FixedArrayArgument(TASTExpr(AArgs.Items[I]),
+        AO.Add(FixedArrayArgument(TASTExpr(AArgs.Items[I]),
           TMethodParam(ADecl.Params.Items[I]), AName));
         Continue;
       end;
@@ -1682,26 +1845,26 @@ begin
           TMethodParam(ADecl.Params.Items[I]).IsOutParam) and
          not TMethodParam(ADecl.Params.Items[I]).IsOpenArray then
       begin
-        Ops.Add(AddressArgument(TASTExpr(AArgs.Items[I]),
+        AO.Add(AddressArgument(TASTExpr(AArgs.Items[I]),
           TMethodParam(ADecl.Params.Items[I]), AName));
         Continue;
       end;
       if IsRefProc(TMethodParam(ADecl.Params.Items[I]).ResolvedType) then
       begin
-        Ops.Add(ClosureArgument(TASTExpr(AArgs.Items[I]), AName));
+        AO.Add(ClosureArgument(TASTExpr(AArgs.Items[I]), AName));
         Continue;
       end;
       if TMethodParam(ADecl.Params.Items[I]).IsOpenArray then
       begin
         OpenArrayArgument(TASTExpr(AArgs.Items[I]), TMethodParam(ADecl.Params.Items[I]), AName,
           OAData, OAHigh);
-        Ops.Add(OAData);
-        Ops.Add(OAHigh);
+        AO.Add(OAData);
+        AO.Add(OAHigh);
         Continue;
       end;
       if IsMethodPtr(TMethodParam(ADecl.Params.Items[I]).ResolvedType) then
       begin
-        Ops.Add(MethodPtrArgument(TASTExpr(AArgs.Items[I]), AName));
+        AO.Add(MethodPtrArgument(TASTExpr(AArgs.Items[I]), AName));
         Continue;
       end;
       if IsIntf(TMethodParam(ADecl.Params.Items[I]).ResolvedType) then
@@ -1709,7 +1872,7 @@ begin
         { the two words of a variable of this routine, lent for the call:
           the callee takes its own reference }
         IntfArgument(TASTExpr(AArgs.Items[I]), TMethodParam(ADecl.Params.Items[I]).ResolvedType,
-          AName, Ops);
+          AName, AO);
         Continue;
       end;
       Op := LowerValueOf(TASTExpr(AArgs.Items[I]), TMethodParam(ADecl.Params.Items[I]).ResolvedType);
@@ -1727,8 +1890,11 @@ begin
         B.Retain(akString, Dup(Op));
         HoldTemp(Op, TASTExpr(AArgs.Items[I]).ResolvedType);
       end;
-      Ops.Add(Op);
+      AO.Add(Op);
     end;
+    for I := 0 to Parts.Count - 1 do
+      for Pass := 0 to TObjectList(Parts.Items[I]).Count - 1 do
+        Ops.Add(TObjectList(Parts.Items[I]).Items[Pass]);
     if AGlobalSelf <> '' then
     begin
       { the object a module-level variable holds, read once the arguments
@@ -1788,6 +1954,7 @@ begin
       Result := Narrow(B.R(Reg, Ret), ADecl.ResolvedReturnType);
     FCallOwned := IsManaged(ADecl.ResolvedReturnType);
   finally
+    Parts.Free();
     Ops.Free();
   end;
 end;

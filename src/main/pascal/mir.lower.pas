@@ -471,7 +471,10 @@ begin
         B.AddManagedSlot('w.' + FVarNames.Strings[I], akWeak);
         Continue;
       end;
-      if IsManaged(V.Desc) and (FVarNames.Strings[I] <> 'result') then
+      { Result is the routine's result only where there is one: a procedure
+        may name a local so }
+      if IsManaged(V.Desc) and ((FVarNames.Strings[I] <> 'result') or
+         not ((Ret <> mtVoid) or RecRet or IntfRet)) then
       begin
         V.Slot := 'l.' + FVarNames.Strings[I];
         B.AddManagedSlot(V.Slot, ArcKindOf(V.Desc));

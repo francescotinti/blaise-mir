@@ -18,3 +18,4 @@ raisetmp      9           raise whose expression reads through the object a call
 recjump       2           field of a record a call returned, read in a condition whose statement a Break or an Exit leaves
 subidx        5           string made on the spot and subscripted with an index that runs code
 tail1         21          UpCase of a string a call returned
+openflt       2           list of records written for an open-array parameter of a call with other arguments
