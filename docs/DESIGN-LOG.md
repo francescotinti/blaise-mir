@@ -2312,3 +2312,15 @@ Two forms were added.
 In a debugger `genfuncs` shows a known difference, declared in `tests/debug.sh` with the others of its kind: upstream does not clear a small record's `Result` before its first assignment, so `pdr` prints what the frame held.
 
 Checked: the chain plain and with `BLAISE_MIR_OPT=1`; all steps passed but the debugger's on `genfuncs`, for the reason above; that step, run again in both modes with the difference declared, passes (188 programs, 140 sessions compared). The compiler: 4408 routines through the IR, none kept. The four projects were rebuilt with these sources in both modes (65 of 65) and their tests print what upstream's builds print.
+
+The figures at the new pin (`tools/measure.sh 3`, idle machine):
+
+| | upstream | `--mir-own` | `--mir-own --mir-opt` |
+|---|---|---|---|
+| Blaise compiler, code | 5,828,570 | 6,954,283 | 4,206,889 |
+| Blaise compiler, instructions | 1,329,542 | 1,596,331 | 843,070 |
+| blaise-mir, code | 7,302,433 | 8,805,307 | 5,318,713 |
+| four other Blaise projects (65 programs), code | 104,873,242 | 105,299,359 | 72,356,322 |
+| compiling the compiler (best of 3) | 23.6 s | 17.9 s | 16.6 s |
+
+The three compilers write the same compiler. The compile test outside the repository was run again too: its seven programs build with upstream and with `--mir-own`, and its own checks pass on both builds.
