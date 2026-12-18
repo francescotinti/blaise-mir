@@ -26,6 +26,8 @@ Run after every change, in this order. About 40 minutes in all.
 
 The suites reach code the self-rebuild never runs: the arm64 backend, the Mach-O and PE writers, error paths. One compiler test fails for want of its environment; what is required is that it fails the same way in both builds.
 
+With the optimiser the chain is run twice: as it is, and with `BLAISE_MIR_OPT=1` in the environment, which makes every build of every script an optimised one (the debugger check excepted: a build for a debugger is never optimised). Both runs have to end the same way. `tools/measure.sh` gives the sizes and times.
+
 ## Helpers
 
 | Script | Use |

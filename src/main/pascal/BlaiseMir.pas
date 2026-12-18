@@ -1155,6 +1155,8 @@ begin
         copy that gives it its first value stays }
       if Fn.DebugVars = nil then
         MirDropDeadCopies(Fn);
+      if MirOpt and (Fn.DebugVars = nil) then
+        MirOptimise(Fn);
       if AAdd then
       begin
         { a routine upstream's text has no place for: after all of it }
@@ -1926,6 +1928,8 @@ begin
         copy that gives it its first value stays }
       if Fn.DebugVars = nil then
         MirDropDeadCopies(Fn);
+      if MirOpt and (Fn.DebugVars = nil) then
+        MirOptimise(Fn);
       Target := AModule.Find(Fn.Name);
       if Target = nil then
         Why := 'no routine ' + Fn.Name + ' in the upstream assembly'
@@ -2222,6 +2226,10 @@ begin
   MirRootUnit := '';
   MirEnabled := False;
   MirMakes := True;
+  { BLAISE_MIR_OPT=1 is --mir-opt on every command line: it runs the checks
+    written for the plain build over the optimised one }
+  if GetEnvironmentVariable('BLAISE_MIR_OPT') = '1' then
+    MirOpt := True;
   EmitMir := False;
   MirReport := False;
   MirSymbols := False;

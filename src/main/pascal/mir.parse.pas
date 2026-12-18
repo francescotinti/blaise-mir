@@ -44,6 +44,8 @@ type
     function ParseReg(const AToken: string): Int;
     function ParseName(const APrefix: string): string;
     function ParseOperand(ATyp: TMirType): TMirOperand;
+    procedure ParseAddress(AInstr: TMirInstr);
+    procedure ParseDisp(AInstr: TMirInstr);
     procedure ParseTypedArgs(AInstr: TMirInstr);
     procedure ParseHeader;
     procedure ParseSlot;
@@ -224,6 +226,37 @@ begin
   end;
 end;
 
+(* operand | '$' slot | '@' symbol, then [',' displacement] *)
+procedure TMirParser.ParseAddress(AInstr: TMirInstr);
+var
+  T: string;
+begin
+  T := Peek();
+  if Copy(T, 0, 1) = '$' then
+  begin
+    AInstr.Addr := makSlot;
+    AInstr.Sym := ParseName('$');
+  end
+  else if Copy(T, 0, 1) = '@' then
+  begin
+    AInstr.Addr := makSym;
+    AInstr.Sym := ParseName('@');
+  end
+  else
+    AInstr.Args.Add(ParseOperand(mtPtr));
+  ParseDisp(AInstr);
+end;
+
+(* [',' displacement] *)
+procedure TMirParser.ParseDisp(AInstr: TMirInstr);
+begin
+  if (not AtEnd()) and (Peek() = ',') then
+  begin
+    Expect(',');
+    AInstr.Disp := ParseInt(Next());
+  end;
+end;
+
 (* '(' [type operand {',' type operand}] ')' *)
 procedure TMirParser.ParseTypedArgs(AInstr: TMirInstr);
 var
@@ -356,21 +389,28 @@ begin
         begin
           I.Typ := ParseType();
           Expect(',');
-          I.Args.Add(ParseOperand(mtPtr));
+          ParseAddress(I);
         end;
       moStore:
         begin
           I.Typ := ParseType();
           I.Args.Add(ParseOperand(I.Typ));
           Expect(',');
-          I.Args.Add(ParseOperand(mtPtr));
+          ParseAddress(I);
         end;
       moSlotAddr:
         begin
           I.Typ := mtPtr;
           I.Sym := ParseName('$');
+          ParseDisp(I);
         end;
-      moSymAddr, moTlsAddr:
+      moSymAddr:
+        begin
+          I.Typ := mtPtr;
+          I.Sym := ParseName('@');
+          ParseDisp(I);
+        end;
+      moTlsAddr:
         begin
           I.Typ := mtPtr;
           I.Sym := ParseName('@');

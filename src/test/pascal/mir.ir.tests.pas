@@ -61,6 +61,12 @@ type
     procedure TestTryRoundTrips;
     procedure TestLineMarkerRoundTrips;
     procedure TestThreadAddressRoundTrips;
+    procedure TestFoldedAddressesRoundTrip;
+    procedure TestAddressesFoldIntoLoadsAndStores;
+    procedure TestSumIsNotFoldedOnceItsRegisterIsAssignedAgain;
+    procedure TestConstantsAndCopiesAreReadThrough;
+    procedure TestLoadIsNotRepeatedUntilSomethingMayChangeIt;
+    procedure TestSlotWhoseAddressIsTakenIsForgottenAtACall;
     procedure TestFloatInstructionsRoundTrip;
     procedure TestTwoWordResultsOfEitherClassRoundTrip;
     procedure TestSecondWordMustFollowACall;
@@ -73,7 +79,7 @@ implementation
 
 uses
   SysUtils, Classes, mir.types, mir.instr, mir.build, mir.print, mir.parse,
-  mir.verify, mir.homes, mir.arc, mir.live;
+  mir.verify, mir.homes, mir.arc, mir.live, mir.opt;
 
 const
   FIB = '''
@@ -825,6 +831,221 @@ begin
   M := ParseMirModule(SRC);
   AssertEquals(Norm(SRC), Norm(MirModuleText(M)));
   AssertEquals('', Errors(SRC));
+  M.Free();
+end;
+
+procedure TMirIrTests.TestFoldedAddressesRoundTrip;
+const
+  SRC = '''
+    func @F(%0: ptr): i64 {
+      slot $tmp 16 8
+    entry:
+      %1 = load i64, %0, 8
+      store i64 %1, $tmp, 8
+      store i64 5, $tmp
+      %2 = load i64, @Count, -8
+      store i64 %2, @Count
+      store i64 %2, %0, 24
+      ret i64 %2
+    }
+    ''';
+var
+  M: TMirModule;
+begin
+  M := ParseMirModule(SRC);
+  AssertEquals(Norm(SRC), Norm(MirModuleText(M)));
+  AssertEquals('', Errors(SRC));
+  M.Free();
+  AssertRejects('func @F, block entry: no slot named $gone', '''
+    func @F(): i64 {
+    entry:
+      %1 = load i64, $gone, 8
+      ret i64 %1
+    }
+    ''');
+end;
+
+procedure TMirIrTests.TestAddressesFoldIntoLoadsAndStores;
+var
+  M: TMirModule;
+begin
+  { a slot's address is the same in every block; a field's is its object
+    and a constant }
+  M := ParseMirModule('''
+    func @F(%0: ptr): i64 {
+      slot $tmp 16 8
+    entry:
+      %1 = slotaddr $tmp
+      %2 = add ptr %1, 8
+      %3 = add ptr %0, 16
+      %4 = load i64, %3
+      store i64 %4, %2
+      %5 = symaddr @Count
+      br next
+    next:
+      %6 = load i64, %2
+      store i64 %6, %5
+      store i64 0, %1
+      ret i64 %6
+    }
+    ''');
+  AssertEquals(6, MirFoldAddresses(M.Func(0)));
+  AssertEquals(4, MirDropDeadValues(M.Func(0)));
+  AssertEquals(Norm('''
+    func @F(%0: ptr): i64 {
+      slot $tmp 16 8
+    entry:
+      %4 = load i64, %0, 16
+      store i64 %4, $tmp, 8
+      br next
+    next:
+      %6 = load i64, $tmp, 8
+      store i64 %6, @Count
+      store i64 0, $tmp
+      ret i64 %6
+    }
+    '''), Norm(MirFunctionText(M.Func(0))));
+  AssertEquals('', Norm(MirVerifyModule(M).Text));
+  M.Free();
+end;
+
+procedure TMirIrTests.TestSumIsNotFoldedOnceItsRegisterIsAssignedAgain;
+var
+  M: TMirModule;
+  T: string;
+begin
+  { %2 is %0 + 8 as %0 was; in another block nothing is known of it }
+  M := ParseMirModule('''
+    func @F(%0: ptr, %1: ptr): i64 {
+    entry:
+      %2 = add ptr %0, 8
+      %0 = copy ptr %1
+      %3 = load i64, %2
+      %4 = add ptr %1, 8
+      br next
+    next:
+      %5 = load i64, %4
+      %6 = add i64 %3, %5
+      ret i64 %6
+    }
+    ''');
+  AssertEquals(0, MirFoldAddresses(M.Func(0)));
+  AssertEquals(0, MirDropDeadValues(M.Func(0)));
+  T := MirFunctionText(M.Func(0));
+  AssertTrue('the load reads through the sum', Pos('%3 = load i64, %2', T) >= 0);
+  M.Free();
+end;
+
+procedure TMirIrTests.TestConstantsAndCopiesAreReadThrough;
+var
+  M: TMirModule;
+begin
+  { %1 is -1 wherever it is read, %3 is the parameter; the 32 bits of -1
+    are what the register would hold }
+  M := ParseMirModule('''
+    func @F(%0: i64): i64 {
+      slot $v 8 8
+    entry:
+      %1 = copy i64 -1
+      %2 = trunc i64 %1 to i32
+      store i32 %2, $v
+      %3 = copy i64 %0
+      %4 = add i64 %3, %1
+      %6 = symaddr @Text
+      %7 = add ptr %6, 24
+      call void @G(ptr %7)
+      br next
+    next:
+      %5 = add i64 %4, %1
+      ret i64 %5
+    }
+    ''');
+  MirOptimise(M.Func(0));
+  AssertEquals(Norm('''
+    func @F(%0: i64): i64 {
+      slot $v 8 8
+    entry:
+      store i32 4294967295, $v
+      %4 = add i64 %0, -1
+      %7 = symaddr @Text, 24
+      call void @G(ptr %7)
+      br next
+    next:
+      %5 = add i64 %4, -1
+      ret i64 %5
+    }
+    '''), Norm(MirFunctionText(M.Func(0))));
+  AssertEquals('', Norm(MirVerifyModule(M).Text));
+  M.Free();
+end;
+
+procedure TMirIrTests.TestLoadIsNotRepeatedUntilSomethingMayChangeIt;
+var
+  M: TMirModule;
+begin
+  { the store through %1 may change what %0 points at; nothing but this
+    function reaches $t }
+  M := ParseMirModule('''
+    func @F(%0: ptr, %1: ptr): i64 {
+      slot $t 8 8
+    entry:
+      %2 = load i64, %0, 8
+      %3 = load i64, %0, 8
+      store i64 %2, $t
+      %4 = load i64, %0, 8
+      store i64 %3, %1
+      %5 = load i64, %0, 8
+      %6 = load i64, $t
+      call void @G()
+      %7 = load i64, $t
+      %8 = load i64, %0, 8
+      %9 = add i64 %4, %5
+      %10 = add i64 %9, %6
+      %11 = add i64 %10, %7
+      %12 = add i64 %11, %8
+      ret i64 %12
+    }
+    ''');
+  MirOptimise(M.Func(0));
+  AssertEquals(Norm('''
+    func @F(%0: ptr, %1: ptr): i64 {
+      slot $t 8 8
+    entry:
+      %2 = load i64, %0, 8
+      store i64 %2, $t
+      store i64 %2, %1
+      %5 = load i64, %0, 8
+      call void @G()
+      %8 = load i64, %0, 8
+      %9 = add i64 %2, %5
+      %10 = add i64 %9, %2
+      %11 = add i64 %10, %2
+      %12 = add i64 %11, %8
+      ret i64 %12
+    }
+    '''), Norm(MirFunctionText(M.Func(0))));
+  M.Free();
+end;
+
+procedure TMirIrTests.TestSlotWhoseAddressIsTakenIsForgottenAtACall;
+var
+  M: TMirModule;
+  T: string;
+begin
+  M := ParseMirModule('''
+    func @F(%0: i64): i64 {
+      slot $t 8 8
+    entry:
+      %1 = slotaddr $t
+      store i64 %0, $t
+      call void @G(ptr %1)
+      %2 = load i64, $t
+      ret i64 %2
+    }
+    ''');
+  MirOptimise(M.Func(0));
+  T := MirFunctionText(M.Func(0));
+  AssertTrue('the slot is read again', Pos('%2 = load i64, $t', T) >= 0);
   M.Free();
 end;
 

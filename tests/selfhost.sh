@@ -11,6 +11,9 @@
 set -u
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
+# the runtime's objects of an optimised build are kept apart
+MIRDIR=mir
+[ "${BLAISE_MIR_OPT:-}" = 1 ] && MIRDIR=mir-opt
 MIR="$ROOT/target/blaise-mir"
 UP="$ROOT/upstream/compiler"
 SRC="$UP/src/main/pascal"
@@ -48,9 +51,9 @@ fi
 RN=0
 RBAD=0
 RD=0
-for B in "$WORK"/rtl/mir/*/; do
+for B in "$WORK"/rtl/$MIRDIR/*/; do
   # the same sources: the last part of the directory's name
-  A=$(ls -td "$ROOT"/target/rtl/mir/*-"$(basename "$B" | sed 's/.*-//')"/ 2>/dev/null | head -1)
+  A=$(ls -td "$ROOT"/target/rtl/$MIRDIR/*-"$(basename "$B" | sed 's/.*-//')"/ 2>/dev/null | head -1)
   [ -n "$A" ] || { echo "FAIL selfhost: target/blaise-mir has no runtime set $(basename "$B")"; RBAD=1; continue; }
   RD=$((RD + 1))
   for o in "$A"*.o; do
