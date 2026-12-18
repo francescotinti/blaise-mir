@@ -20,3 +20,5 @@ subidx        5           string made on the spot and subscripted with an index 
 tail1         21          UpCase of a string a call returned
 openflt       2           list of records written for an open-array parameter of a call with other arguments
 inhstr        7           string an inherited method returned
+closurefld    2           closure a call returned, written over the one a field held
+closureret    1           closure a call returned, written over the one a field held

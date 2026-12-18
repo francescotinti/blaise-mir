@@ -37,6 +37,7 @@ type
     function ElemAddr(AStorage: TMirOperand; AArr: TTypeDesc; AIdx: TMirOperand): TMirOperand; override;
     function CharAt(AStr, AIdx: TMirOperand): TMirOperand;
     function OpenArrayVar(AExpr: TASTExpr): TLocal; override;
+    function LowerDynLiteral(ALit: TArrayLiteralExpr): TMirOperand; override;
     function IsGlobalPlace(AExpr: TASTExpr): Boolean; override;
     function IsThreadPlace(AExpr: TASTExpr): Boolean; override;
     function FieldPlace(AExpr: TASTExpr; const AWhat: string; out AField: TFieldInfo; AIndexed: Boolean = False): TMirOperand; override;
@@ -990,6 +991,86 @@ begin
   Result := CharAt(S, Idx);
 end;
 
+{ A list between brackets where a dynamic array is wanted.  The array is
+  made with its elements cleared, so each store finds an empty place: a
+  borrowed counted value gains a reference, an owned one moves in, a record
+  a call returns is written by the call where it goes.  While the later
+  elements are worked out the array is the frame's.  As upstream. }
+function TLowerExpr.LowerDynLiteral(ALit: TArrayLiteralExpr): TMirOperand;
+var
+  Elem: TTypeDesc;
+  Hook, Slot: string;
+  I, Arr, Mark, Dst, Src, Size: Int;
+  V: TASTExpr;
+  Val: TMirOperand;
+  Owned: Boolean;
+begin
+  if ALit.Elements.Count = 0 then
+  begin
+    FOwned := True;
+    Exit(B.Imm(0, mtPtr));
+  end;
+  Elem := ElemTypeOf(ALit.ResolvedType);
+  if (Elem = nil) or (Elem.Kind in [tyStaticArray, tyInterface, tySet]) or IsMethodPtr(Elem) or
+     IsRefProc(Elem) or ((Elem.Kind <> tyRecord) and (KindOf(Elem) = vkNone)) then
+    Unsupported('list written for a dynamic array with elements of a kind not covered');
+  Hook := DynElemHook(Elem);
+  if Hook = '?' then
+    Unsupported('list written for a dynamic array of ' + Elem.Name);
+  Size := Elem.RawSize();
+  if Hook = '' then
+    Arr := B.Call('_DynArraySetLength', mtPtr, [B.Imm(0, mtPtr),
+      B.Imm(ALit.Elements.Count, mtI64), B.Imm(Size, mtI64)])
+  else
+    Arr := B.Call('_DynArraySetLengthM', mtPtr, [B.Imm(0, mtPtr),
+      B.Imm(ALit.Elements.Count, mtI64), B.Imm(Size, mtI64), B.R(B.SymAddr(Hook), mtPtr)]);
+  Mark := FHeld.Count;
+  HoldTemp(B.R(Arr, mtPtr), ALit.ResolvedType);
+  Slot := FHeld.Strings[Mark];
+  for I := 0 to ALit.Elements.Count - 1 do
+  begin
+    V := TASTExpr(ALit.Elements.Items[I]);
+    if Elem.Kind = tyRecord then
+    begin
+      if ((V is TFuncCallExpr) or (V is TMethodCallExpr)) and (V.ResolvedType = Elem) then
+      begin
+        Dst := B.Binary(moAdd, mtPtr, B.R(Arr, mtPtr), B.Imm(I * Size, mtPtr));
+        FRecDestReg := Dst;
+        Val := LowerExpr(V);
+        if (FRecDestReg >= 0) or (Val = nil) or (not Val.IsReg) or (Val.Reg <> Dst) then
+          Unsupported('list written for a dynamic array, with a record from a call that is not a plain call');
+      end
+      else
+      begin
+        Val := LowerExpr(V);
+        if FOwned or (Val = nil) or (Val.Typ <> mtPtr) then
+          Unsupported('list written for a dynamic array, with a record of a kind not covered');
+        Src := B.Copy(mtPtr, Val);
+        if not IsPlainRecord(Elem) then
+          RetainFields(RecordFields(Elem), Src);
+        Dst := B.Binary(moAdd, mtPtr, B.R(Arr, mtPtr), B.Imm(I * Size, mtPtr));
+        B.Call('memcpy', mtVoid, [B.R(Dst, mtPtr), B.R(Src, mtPtr), B.Imm(Size, mtI64)]);
+      end;
+    end
+    else
+    begin
+      Val := LowerValueOf(V, Elem);
+      Owned := FOwned;
+      Dst := B.Binary(moAdd, mtPtr, B.R(Arr, mtPtr), B.Imm(I * Size, mtPtr));
+      StoreAt(B.R(Dst, mtPtr), Elem, Val, Owned, False, 'array element');
+    end;
+  end;
+  if FHeld.Count <> Mark + 1 then
+    Unsupported('list written for a dynamic array whose elements keep temporaries');
+  { the array leaves the frame's hands for the one who asked for it }
+  B.Store(mtPtr, B.Imm(0, mtPtr), B.R(B.SlotAddr(Slot), mtPtr));
+  GiveBack(Slot, FHeldKinds[Mark]);
+  FHeld.Delete(Mark);
+  SetLength(FHeldKinds, Mark);
+  FOwned := True;
+  Result := B.R(Arr, mtPtr);
+end;
+
 { The open-array parameter of this routine AExpr names. }
 function TLowerExpr.OpenArrayVar(AExpr: TASTExpr): TLocal;
 begin
@@ -1229,7 +1310,12 @@ begin
     if (TIsExpr(AExpr).ResolvedTargetType = nil) or
        (TIsExpr(AExpr).ResolvedTargetType.Kind <> tyClass) then
       Unsupported('is with a target that is not a class');
-    Inner := LowerExpr(TIsExpr(AExpr).Obj);
+    if IsIntf(TIsExpr(AExpr).Obj.ResolvedType) then
+      { an interface is tested by its object; one a call returned is kept
+        until the statement ends }
+      Inner := IntfObject(TIsExpr(AExpr).Obj, 'is')
+    else
+      Inner := LowerExpr(TIsExpr(AExpr).Obj);
     Owned := FOwned;
     if (Inner.Typ <> mtPtr) or (Owned and not Inner.IsReg) or
        (Owned <> ((TIsExpr(AExpr).Obj.ResolvedType <> nil) and
@@ -1443,6 +1529,12 @@ begin
   else if (AExpr is TArrayLiteralExpr) and (AExpr.ResolvedType <> nil) and
           (AExpr.ResolvedType.Kind = tySet) and (KindOf(AExpr.ResolvedType) = vkInt) then
     Result := LowerSetLiteral(TArrayLiteralExpr(AExpr))
+  else if (AExpr is TArrayLiteralExpr) and (AExpr.ResolvedType <> nil) and
+          (AExpr.ResolvedType.Kind = tyDynArray) and (not TArrayLiteralExpr(AExpr).IsConstArray) then
+  begin
+    Result := LowerDynLiteral(TArrayLiteralExpr(AExpr));
+    Owned := True;
+  end
   else if AExpr is TIndirectFuncCallExpr then
   begin
     { a call through an address an expression gives (a pointer cast to a
@@ -1562,8 +1654,11 @@ begin
     FOwned := False;
     Exit(B.R(B.FConst(IntToStr(TIntLiteral(AExpr).Value) + '.0'), mtF64));
   end;
-  if (T <> nil) and (T.Kind in [tyInteger, tyInt64, tyInt8, tySmallInt, tyByte, tyWord]) then
+  if (T <> nil) and (T.Kind in [tyInteger, tyInt64, tyInt8, tySmallInt, tyByte, tyWord,
+     tyUInt32, tyUInt64]) then
   begin
+    { the 64 bits the integer is read into, taken as signed: upstream's
+      conversion, for the unsigned kinds too }
     Result := B.R(B.Convert(moSIToFP, mtF64, LowerInt(AExpr, AWhat)), mtF64);
     FOwned := False;
     Exit;
@@ -1741,6 +1836,14 @@ begin
     FOwned := False;
     Exit;
   end;
+  if (AExpr is TIdentExpr) and (TIdentExpr(AExpr).ConstArraySymbol <> '') then
+  begin
+    { a constant set: its bitmap, at the label the semantic pass gave it }
+    if (FEnv = nil) or not FEnv.HasSymbol(TIdentExpr(AExpr).ConstArraySymbol) then
+      Unsupported('constant set ' + TIdentExpr(AExpr).Name + ' whose label is not in the program');
+    FOwned := False;
+    Exit(B.R(B.SymAddr(TIdentExpr(AExpr).ConstArraySymbol), mtPtr));
+  end;
   if IsGlobalPlace(AExpr) then
   begin
     FOwned := False;
@@ -1833,6 +1936,20 @@ begin
         LowerInt(TStringSubscriptExpr(AExpr).IndexExpr, 'array index'));
       AArr := AExpr.ResolvedType;
       Exit;
+    end;
+    if ((AExpr is TFuncCallExpr) or (AExpr is TMethodCallExpr)) and (AExpr.ResolvedType <> nil) and
+       (AExpr.ResolvedType.Kind = tyDynArray) and (ElemTypeOf(AExpr.ResolvedType) <> nil) and
+       ArcExprOwnsRef(AExpr) then
+    begin
+      { the array a call returns: asked for once, kept in a word of the
+        frame until the statement ends, and read from there }
+      Result := LowerExpr(AExpr);
+      if (not FOwned) or (Result = nil) or (Result.Typ <> mtPtr) then
+        Unsupported('array a call returns that is not owned');
+      HoldForStatement(Result, AExpr.ResolvedType);
+      FOwned := False;
+      AArr := AExpr.ResolvedType;
+      Exit(B.R(B.SlotAddr(FStmtHeld.Strings[FStmtHeld.Count - 1]), mtPtr));
     end;
     if (AExpr is TIdentExpr) and (not TIdentExpr(AExpr).IsGlobal) then
       V := FindVar(TIdentExpr(AExpr).Name);
@@ -1971,7 +2088,11 @@ begin
     if (AField.TypeDesc = nil) or
        not ((AField.TypeDesc.Kind in [tyDynArray, tyStaticArray]) or
             ((IsRefProc(AField.TypeDesc) or IsMethodPtr(AField.TypeDesc)) and
-             (AWhat = 'closure compared'))) or
+             (AWhat = 'closure compared')) or
+            { or a closure field copied into a closure's place }
+            (IsRefProc(AField.TypeDesc) and
+             ((AWhat = 'closure assigned from something that is not a variable or a field') or
+              (AWhat = 'Assigned of a closure that is not a variable or a field')))) or
        (RecvType = nil) or (RecvType.Kind <> tyClass) or (Recv.Typ <> mtPtr) or
        ((FA.PropIndexExpr <> nil) and not QuietIndex(FA.PropIndexExpr)) then
       Unsupported(AWhat + ' of a field of a call''s result');

@@ -38,6 +38,8 @@ type
     function ProcFieldCall(const AObj: string; AExpr: TASTExpr; ABase: TFieldInfo;
       AGlobal: Boolean; AField: TFieldInfo; const AName: string; AArgs: TObjectList): TMirOperand;
     function ArgHoisted(AArg: TASTExpr; AByRef, AOpen, AStrParam, APinPlain: Boolean): Boolean;
+    procedure OpenArrayArgumentOf(AExpr: TASTExpr; AOpenType: TTypeDesc; const AName: string;
+      out AData, AHigh: TMirOperand);
     procedure OpenArrayArgument(AExpr: TASTExpr; AParam: TMethodParam; const AName: string;
       out AData, AHigh: TMirOperand);
     function MethodPtrPlace(AExpr: TASTExpr): TMirOperand;
@@ -269,8 +271,8 @@ var
   PT: TProceduralTypeDesc;
   P: TProcParamInfo;
   Ops, Parts, AO: TObjectList;
-  I, Mark, RMark, Reg, Fld, Pass, RDest, Given: Int;
-  RecRet, RecSret: Boolean;
+  I, Mark, RMark, Reg, Fld, Pass, RDest, Given, IDest: Int;
+  RecRet, RecSret, IntfRet: Boolean;
   RLo, RHi: TMirType;
   Op, Callee: TMirOperand;
   Want, Ret: TMirType;
@@ -281,6 +283,10 @@ begin
   Result := nil;
   Given := FCalleeReg;
   FCalleeReg := -1;
+  { taken before anything else is lowered: an argument's own call must not
+    find it }
+  IDest := FIntfDestReg;
+  FIntfDestReg := -1;
   if FRecDestReg >= 0 then
     Unsupported('record assigned from a call through ' + AName);
   if not (AProc is TProceduralTypeDesc) then
@@ -317,7 +323,20 @@ begin
   RecRet := (PT.ReturnType <> nil) and (PT.ReturnType.Kind = tyRecord);
   RecSret := False;
   RDest := -1;
-  if (PT.ReturnType <> nil) and (KindOf(PT.ReturnType) = vkNone) and not RecRet then
+  { an interface comes back in two words of the caller's, whose address
+    goes ahead of everything as a record's does; they are cleared before
+    the arguments are evaluated.  As upstream. }
+  IntfRet := IsIntf(PT.ReturnType);
+  if IntfRet <> (IDest >= 0) then
+    Unsupported('interface result of a call through ' + AName + ' that is not assigned to a variable');
+  if IntfRet then
+  begin
+    B.Store(mtPtr, B.Imm(0, mtPtr), B.R(IDest, mtPtr));
+    B.Store(mtPtr, B.Imm(0, mtPtr),
+      B.R(B.Binary(moAdd, mtPtr, B.R(IDest, mtPtr), B.Imm(8, mtPtr)), mtPtr));
+  end;
+  if (PT.ReturnType <> nil) and (KindOf(PT.ReturnType) = vkNone) and (not RecRet) and
+     not IntfRet then
     Unsupported('call through ' + AName + ' with a result of type ' + PT.ReturnType.Name);
   if RecRet then
   begin
@@ -468,7 +487,9 @@ begin
       Callee := ReadVar(V);
     end;
     Ret := mtVoid;
-    if RecSret then
+    if IntfRet then
+      Ops.Insert(0, B.R(IDest, mtPtr))
+    else if RecSret then
       { the buffer's address ahead of everything, the object included }
       Ops.Insert(0, B.R(RDest, mtPtr))
     else if RecRet then
@@ -483,7 +504,9 @@ begin
       StoreRecordResult(PT.ReturnType, RDest, Reg);
     FlushRecordTemps(RMark);
     DropTemps(Mark);
-    if RecRet then
+    if IntfRet then
+      Result := B.R(IDest, mtPtr)
+    else if RecRet then
       Result := B.R(RDest, mtPtr)
     else if Ret <> mtVoid then
       Result := Narrow(B.R(Reg, Ret), PT.ReturnType);
@@ -740,7 +763,7 @@ var
   P: TIntfParamInfo;
   I, Idx, Mark, RMark, N, Obj, Tab, Fn, Reg, WObj, WTab, IDest, RTmp, Dest: Int;
   Held, PinPlain, IntfRet, RecRet, RecSret: Boolean;
-  Op: TMirOperand;
+  Op, OAData, OAHigh: TMirOperand;
   Ret, RLo, RHi: TMirType;
   MP: TMethodParam;
   Sym: string;
@@ -780,7 +803,9 @@ begin
       assigned, or a block of the frame.  What the place held goes first,
       before the arguments are evaluated; one that comes through a buffer
       is cleared after them, just before the call.  As upstream has it. }
-    if (AObjExpr <> nil) and IsIntfCall(AObjExpr) then
+    { on what a call returns, only into a block of the frame: the order
+      of the two against a variable's old content was not looked at }
+    if (AObjExpr <> nil) and IsIntfCall(AObjExpr) and (Dest >= 0) then
       Unsupported('interface call ' + AMethod + ' with a record result, on what a call returns');
     RecSret := RecordResultBySret(ARet);
     if (Dest < 0) and not IsPlainRecord(ARet) then
@@ -862,13 +887,24 @@ begin
     for I := 0 to N - 1 do
     begin
       AO := TObjectList(Parts.Items[I]);
-      if ArgHoisted(TASTExpr(AArgs.Items[I]), TIntfParamInfo(Params.Items[I]).IsVar, False,
+      if ArgHoisted(TASTExpr(AArgs.Items[I]), TIntfParamInfo(Params.Items[I]).IsVar,
+           TIntfParamInfo(Params.Items[I]).IsOpenArray,
            (TASTExpr(AArgs.Items[I]).ResolvedType <> nil) and
            (TASTExpr(AArgs.Items[I]).ResolvedType.Kind = tyString), PinPlain) <> (Pass = 0) then
         Continue;
       P := TIntfParamInfo(Params.Items[I]);
-      if P.IsOpenArray or (P.TypeDesc = nil) then
+      if P.TypeDesc = nil then
         Unsupported('argument of a kind not covered in the interface call ' + AMethod);
+      if P.IsOpenArray then
+      begin
+        { two words, as in a direct call }
+        if P.IsVar or not (P.TypeDesc is TOpenArrayTypeDesc) then
+          Unsupported('argument of a kind not covered in the interface call ' + AMethod);
+        OpenArrayArgumentOf(TASTExpr(AArgs.Items[I]), P.TypeDesc, AMethod, OAData, OAHigh);
+        AO.Add(OAData);
+        AO.Add(OAHigh);
+        Continue;
+      end;
       if (not P.IsVar) and IsRefProc(P.TypeDesc) then
       begin
         AO.Add(ClosureArgument(TASTExpr(AArgs.Items[I]), AMethod));
@@ -1070,6 +1106,12 @@ end;
   The elements are evaluated where the argument stands among the others. }
 procedure TLowerCalls.OpenArrayArgument(AExpr: TASTExpr; AParam: TMethodParam;
   const AName: string; out AData, AHigh: TMirOperand);
+begin
+  OpenArrayArgumentOf(AExpr, AParam.ResolvedType, AName, AData, AHigh);
+end;
+
+procedure TLowerCalls.OpenArrayArgumentOf(AExpr: TASTExpr; AOpenType: TTypeDesc;
+  const AName: string; out AData, AHigh: TMirOperand);
 var
   Lit: TArrayLiteralExpr;
   Elem: TTypeDesc;
@@ -1079,9 +1121,9 @@ var
   V: TLocal;
   ArrT: TTypeDesc;
 begin
-  if not (AParam.ResolvedType is TOpenArrayTypeDesc) then
+  if not (AOpenType is TOpenArrayTypeDesc) then
     Unsupported('open-array argument to ' + AName + ' of a kind not covered');
-  Elem := TOpenArrayTypeDesc(AParam.ResolvedType).ElementType;
+  Elem := TOpenArrayTypeDesc(AOpenType).ElementType;
   if not OpenElemReached(Elem) then
     Unsupported('open-array argument to ' + AName + ' of a kind not covered');
   if AExpr is TArrayLiteralExpr then
@@ -1096,9 +1138,21 @@ begin
         given back when the call has returned.  (Upstream gives it back
         only when the list is the call's one argument, and loses it
         otherwise: that loss is not reproduced.) }
-      if Lit.IsConstArray or (not IsPlainRecord(Elem)) or
-         (ElemTypeOf(AExpr.ResolvedType) <> Elem) then
+      if Lit.IsConstArray or (ElemTypeOf(AExpr.ResolvedType) <> Elem) then
         Unsupported('open-array argument to ' + AName + ' of a kind not covered');
+      if not IsPlainRecord(Elem) then
+      begin
+        { a list of anything else typed so (one written in a call through
+          an interface): the dynamic array it stands for, made as any
+          other and kept until the statement ends.  As upstream. }
+        Op := LowerDynLiteral(Lit);
+        A := B.Copy(mtPtr, Op);
+        HoldForStatement(B.R(A, mtPtr), AExpr.ResolvedType);
+        FOwned := False;
+        AData := B.R(A, mtPtr);
+        AHigh := B.Imm(Lit.Elements.Count - 1, mtI64);
+        Exit;
+      end;
       Size := Elem.RawSize();
       A := B.Call('_DynArraySetLength', mtPtr, [B.Imm(0, mtPtr),
         B.Imm(Lit.Elements.Count, mtI64), B.Imm(Size, mtI64)]);
@@ -1423,9 +1477,13 @@ begin
     end;
     if AMode = 2 then
     begin
-      { written over what the field held, which upstream does not give up }
+      { written over what the field held, whose environment upstream never
+        gives up (UPSTREAM.md); here it is released once the field has its
+        new closure }
+      Old := B.Load(mtPtr, B.R(D8, mtPtr));
       B.Store(mtPtr, B.R(B.Load(mtPtr, B.R(SR, mtPtr)), mtPtr), B.R(ADest, mtPtr));
       B.Store(mtPtr, B.R(B.Load(mtPtr, B.R(S8, mtPtr)), mtPtr), B.R(D8, mtPtr));
+      B.Release(akClass, B.R(Old, mtPtr));
       Exit;
     end;
     Old := B.Load(mtPtr, B.R(D8, mtPtr));
@@ -1478,6 +1536,24 @@ var
   Res, Tab, Yes: Int;
   IsOne, Done: string;
 begin
+  if (AExpr.OutVarName = '') and (AExpr.ResolvedIntfType <> nil) and
+     (AExpr.ResolvedIntfType.Kind = tyInterface) and (AExpr.Obj.ResolvedType <> nil) and
+     ((AExpr.Obj.ResolvedType.Kind = tyClass) or IsIntf(AExpr.Obj.ResolvedType)) then
+  begin
+    { the question alone: whether the object answers the interface }
+    if IsIntf(AExpr.Obj.ResolvedType) then
+      Obj := IntfObject(AExpr.Obj, 'Supports')
+    else
+    begin
+      Obj := LowerExpr(AExpr.Obj);
+      if FOwned or (Obj.Typ <> mtPtr) then
+        Unsupported('Supports of a call''s result');
+    end;
+    Info := B.R(B.SymAddr('typeinfo_' + ClassStem(AExpr.ResolvedIntfType)), mtPtr);
+    Yes := B.Call('_ImplementsInterface', mtI64, [Obj, Info]);
+    FCallOwned := False;
+    Exit(B.R(B.Compare(moICmp, mcNe, Low32(B.R(Yes, mtI64)), B.Imm(0, mtI32)), mtI8));
+  end;
   if (AExpr.OutVarName = '') or AExpr.OutVarIsGlobal or (AExpr.ResolvedIntfType = nil) or
      (AExpr.ResolvedIntfType.Kind <> tyInterface) or (AExpr.Obj.ResolvedType = nil) or
      (AExpr.Obj.ResolvedType.Kind <> tyClass) then
@@ -1819,6 +1895,11 @@ begin
     raise EMirAddressTaken.Create('Self');
   end;
   V := FindVar(AName);
+  if (V <> nil) and (IsRefProc(V.Desc) or IsMethodPtr(V.Desc)) and (not V.ByRef) and
+     (V.Slot = '') and (not V.InEnv) and (not V.Weak) then
+    { a closure the routine was given, or a 'procedure of object': the
+      address of the routine's own two words, which is what the variable is }
+    Exit(B.R(V.Reg, mtPtr));
   if (V = nil) or (V.Desc = nil) or
      ((KindOf(V.Desc) = vkNone) and (not IsManaged(V.Desc)) and
       (V.Desc.Kind <> tyRecord) and not IsIntf(V.Desc)) or
@@ -2705,9 +2786,9 @@ begin
         Tag := 0;
         V := LowerInt(Arg, 'Format argument');
       end
-      else if Arg.ResolvedType.Kind = tyDouble then
+      else if Arg.ResolvedType.Kind in [tyDouble, tySingle] then
       begin
-        { a 64-bit float goes as its bits }
+        { a 64-bit float goes as its bits, a 32-bit one widened }
         Tag := 2;
         V := LowerFloat(Arg, 'Format argument');
       end
@@ -2869,11 +2950,18 @@ begin
   if IsBuiltinCall(ACall, 'Assigned') and (ACall.Args.Count = 1) and (ArgType <> nil) and
      (ArgType.Kind in [tyClass, tyPointer, tyPChar, tyProcedural]) and (KindOf(ArgType) = vkPtr) then
   begin
-    { not nil.  An object a call returned would be released after the
-      test: left to upstream }
+    { not nil.  An object a call returned is given up as soon as it has
+      been tested, as upstream gives it up }
     Arg := LowerExpr(TASTExpr(ACall.Args.Items[0]));
-    if FOwned or (Arg.Typ <> mtPtr) then
+    if (FOwned and ((ArgType.Kind <> tyClass) or not Arg.IsReg)) or (Arg.Typ <> mtPtr) then
       Unsupported('Assigned of a call''s result');
+    if FOwned then
+    begin
+      Result := B.R(B.Compare(moICmp, mcNe, Dup(Arg), B.Imm(0, mtPtr)), mtI8);
+      B.Release(akClass, Arg);
+      FOwned := False;
+      Exit;
+    end;
     Result := B.R(B.Compare(moICmp, mcNe, Arg, B.Imm(0, mtPtr)), mtI8);
     Exit;
   end;
@@ -2986,7 +3074,7 @@ begin
     Exit(B.R(B.Call('_BlaiseFabs', mtF64, [Arg]), mtF64));
   end;
   if IsBuiltinCall(ACall, 'Sqrt') and (ACall.Args.Count = 1) and
-     (ArgType <> nil) and (ArgType.Kind = tyDouble) then
+     (ArgType <> nil) and ((ArgType.Kind = tyDouble) or (KindOf(ArgType) = vkInt)) then
   begin
     { the processor's own instruction }
     Arg := LowerFloat(TASTExpr(ACall.Args.Items[0]), 'Sqrt');
@@ -3048,8 +3136,15 @@ begin
       if (ArgType = nil) or (KindOf(ArgType) <> vkPtr) then
         Unsupported('Assigned of something that is not a pointer');
       Arg := LowerExpr(TASTExpr(ACall.Args.Items[0]));
-      if FOwned or (Arg.Typ <> mtPtr) then
+      if (FOwned and ((ArgType.Kind <> tyClass) or not Arg.IsReg)) or (Arg.Typ <> mtPtr) then
         Unsupported('Assigned of a call''s result');
+      if FOwned then
+      begin
+        Result := B.R(B.Compare(moICmp, mcNe, Dup(Arg), B.Imm(0, mtPtr)), mtI8);
+        B.Release(akClass, Arg);
+        FOwned := False;
+        Exit;
+      end;
     end;
     Exit(B.R(B.Compare(moICmp, mcNe, Arg, B.Imm(0, mtPtr)), mtI8));
   end;
