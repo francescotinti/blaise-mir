@@ -140,6 +140,7 @@ type
                                     the statement, or its condition, is done }
     FStmtKinds: array of TMirArcKind;
     FSelfReg: Int;                { -1 outside a method }
+    FSelfPlace: Int;              { where a closure's [Weak Self] is read from, each time; else -1 }
     FEnvSlot: string;             { the frame slot that holds the environment
                                     the routine's closures run with; '' for
                                     none }
@@ -417,7 +418,7 @@ end;
 
 { Whether the environment of the routine's closures is one the IR builds:
   one for the whole routine, every name it shares a field of the record
-  the semantic pass made, and no [Weak Self]. }
+  the semantic pass made. }
 function EnvCovered(ADecl: TMethodDecl): Boolean;
 var
   I, J: Int;
@@ -446,7 +447,9 @@ begin
   for I := 0 to ADecl.EnvCaptured.Count - 1 do
   begin
     F := TRecordTypeDesc(ADecl.EnvType).FindField(ADecl.EnvCaptured.Strings[I]);
-    if (F = nil) or F.IsWeak then
+    { a [Weak Self] is a place the runtime knows of (_WeakAssign) and
+      clears; any other weak capture is not covered }
+    if (F = nil) or (F.IsWeak and not SameText(ADecl.EnvCaptured.Strings[I], 'Self')) then
       Exit(False);
     if (not SameText(ADecl.EnvCaptured.Strings[I], 'Self')) and
        (F.IsUnretained or ((KindOf(F.TypeDesc) = vkNone) and not IsPlainRecord(F.TypeDesc))) then
@@ -745,6 +748,7 @@ begin
   FFreeFmt := TStringList.Create();
   FFreeExc := TStringList.Create();
   FSelfReg := -1;
+  FSelfPlace := -1;
   FSelfPlace := -1;
   FEnvSlot := '';
   FRecDestReg := -1;
@@ -1683,6 +1687,11 @@ function TLowerBase.SelfValue: TMirOperand;
 begin
   if FSelfReg < 0 then
     Unsupported('Self outside a method');
+  { a [Weak Self] is read where the environment keeps it each time it is
+    used, as upstream reads it: the runtime clears the place when the
+    object goes, which may be while the closure runs }
+  if FSelfPlace >= 0 then
+    Exit(B.R(B.Load(mtPtr, B.R(FSelfPlace, mtPtr)), mtPtr));
   Result := B.R(FSelfReg, mtPtr);
 end;
 

@@ -27,6 +27,8 @@ type
     procedure AssignMethodPtr(ADest: TMirOperand; AExpr: TASTExpr);
     function LowerSupports(AExpr: TSupportsExpr): TMirOperand;
     function ClosureArgument(AExpr: TASTExpr; const AName: string): TMirOperand;
+    procedure IntfArgument(AExpr: TASTExpr; AParamType: TTypeDesc; const AName: string;
+      AOps: TObjectList);
     function ClosurePlace(AExpr: TASTExpr; const AWhat: string): TMirOperand;
     procedure FillClosure(ADest: Int; AME: TAnonMethodExpr; const AName: string);
     procedure AssignClosure(ADest: Int; AExpr: TASTExpr; AMode: Int);
@@ -428,6 +430,53 @@ begin
   AHeld := V.Fields <> '';
 end;
 
+{ An argument for an interface parameter, two operands added to AOps: the
+  object and the table.  nil is neither; an object goes with the table of
+  its declared class for the interface, lent as it is; an interface this
+  routine can reach lends its two words, and the callee takes its own
+  reference. }
+procedure TLowerCalls.IntfArgument(AExpr: TASTExpr; AParamType: TTypeDesc; const AName: string;
+  AOps: TObjectList);
+var
+  Sym: string;
+  Op: TMirOperand;
+  WObj, WTab: Int;
+  WHeld: Boolean;
+begin
+  if AExpr is TNilLiteral then
+  begin
+    { no object and no table }
+    AOps.Add(B.Imm(0, mtPtr));
+    AOps.Add(B.Imm(0, mtPtr));
+    Exit;
+  end;
+  if (AExpr.ResolvedType <> nil) and (AExpr.ResolvedType.Kind = tyClass) then
+  begin
+    { an object, with the table of its declared class for this
+      interface: lent as it is, upstream takes no reference }
+    Sym := '';
+    if FEnv <> nil then
+      Sym := FEnv.ItabFor(AExpr.ResolvedType, AParamType, FFunc.Name);
+    if Sym = '' then
+      Unsupported('argument to ' + AName + ' converted to an interface whose table is not certain');
+    Op := LowerExpr(AExpr);
+    if Op.Typ <> mtPtr then
+      Unsupported('argument to ' + AName + ' converted to an interface');
+    { one a call made for the occasion is given back when this call
+      returns, like any other argument }
+    if FOwned then
+      HoldTemp(Op, AExpr.ResolvedType);
+    AOps.Add(Op);
+    AOps.Add(B.R(B.SymAddr(Sym), mtPtr));
+    Exit;
+  end;
+  if not IsIntf(AExpr.ResolvedType) then
+    Unsupported('argument to ' + AName + ' converted to an interface');
+  IntfWords(AExpr, '', False, nil, 'interface argument to ' + AName, WObj, WTab, WHeld);
+  AOps.Add(B.R(B.Load(mtPtr, B.R(WObj, mtPtr)), mtPtr));
+  AOps.Add(B.R(B.Load(mtPtr, B.R(WTab, mtPtr)), mtPtr));
+end;
+
 { Recv.Method(Args) where Recv is an interface: the routine's address is
   read from the table the value carries, at the method's place in the
   interface, and the object goes as the receiver.  The arguments are
@@ -440,7 +489,7 @@ var
   Intf: TInterfaceTypeDesc;
   Params, Ops: TObjectList;
   P: TIntfParamInfo;
-  I, Idx, Mark, N, Obj, Tab, Fn, Reg, WObj, WTab: Int;
+  I, Idx, Mark, RMark, N, Obj, Tab, Fn, Reg, WObj, WTab: Int;
   Held, PinPlain: Boolean;
   Op: TMirOperand;
   Ret: TMirType;
@@ -464,7 +513,7 @@ begin
   Ret := mtVoid;
   if ARet <> nil then
   begin
-    if KindOf(ARet) in [vkNone, vkFloat, vkF32] then
+    if KindOf(ARet) = vkNone then
       Unsupported('interface call ' + AMethod + ' with a result of type ' + ARet.Name);
     Ret := OwnedType(ARet, 'result');
   end;
@@ -474,12 +523,34 @@ begin
       PinPlain := True;
   Ops := TObjectList.Create(False);
   Mark := FHeld.Count;
+  { a record an argument's call returns is given up when this call returns }
+  RMark := FRecLive.Count;
   try
     for I := 0 to N - 1 do
     begin
       P := TIntfParamInfo(Params.Items[I]);
-      if P.IsOpenArray or (P.TypeDesc = nil) or
-         (KindOf(P.TypeDesc) in [vkNone, vkFloat, vkF32]) then
+      if P.IsOpenArray or (P.TypeDesc = nil) then
+        Unsupported('argument of a kind not covered in the interface call ' + AMethod);
+      if (not P.IsVar) and IsRefProc(P.TypeDesc) then
+      begin
+        Ops.Add(ClosureArgument(TASTExpr(AArgs.Items[I]), AMethod));
+        Continue;
+      end;
+      if (not P.IsVar) and IsMethodPtr(P.TypeDesc) then
+      begin
+        Ops.Add(MethodPtrArgument(TASTExpr(AArgs.Items[I]), AMethod));
+        Continue;
+      end;
+      if (not P.IsVar) and IsIntf(P.TypeDesc) then
+      begin
+        { the receiver goes ahead of these: the two words must both be in
+          registers }
+        if Ops.Count > 3 then
+          Unsupported('interface argument to ' + AMethod + ' that may be passed on the stack');
+        IntfArgument(TASTExpr(AArgs.Items[I]), P.TypeDesc, AMethod, Ops);
+        Continue;
+      end;
+      if (KindOf(P.TypeDesc) = vkNone) and (P.TypeDesc.Kind <> tyRecord) then
         Unsupported('argument of a kind not covered in the interface call ' + AMethod);
       if P.IsVar then
       begin
@@ -495,7 +566,9 @@ begin
         end;
         Continue;
       end;
-      Op := LowerExpr(TASTExpr(AArgs.Items[I]));
+      { a record by its address, a float at the parameter's width, as in
+        any other call }
+      Op := LowerValueOf(TASTExpr(AArgs.Items[I]), P.TypeDesc);
       if Op.Typ <> ValueType(P.TypeDesc, 'argument') then
         Unsupported('argument conversion in the interface call ' + AMethod);
       if FOwned then
@@ -528,6 +601,7 @@ begin
       Fn := B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(Tab, mtPtr), B.Imm(Idx * 8, mtPtr)), mtPtr));
     Ops.Insert(0, B.R(Obj, mtPtr));
     Reg := B.CallIndList(B.R(Fn, mtPtr), Ret, Ops);
+    FlushRecordTemps(RMark);
     DropTemps(Mark);
     if Ret <> mtVoid then
       Result := Narrow(B.R(Reg, Ret), ARet);
@@ -1434,41 +1508,8 @@ begin
           the callee takes its own reference }
         if (Ops.Count > 4) or ((AGlobalSelf <> '') and (Ops.Count > 3)) then
           Unsupported('interface argument to ' + AName + ' that may be passed on the stack');
-        if TASTExpr(AArgs.Items[I]) is TNilLiteral then
-        begin
-          { no object and no table }
-          Ops.Add(B.Imm(0, mtPtr));
-          Ops.Add(B.Imm(0, mtPtr));
-          Continue;
-        end;
-        if (TASTExpr(AArgs.Items[I]).ResolvedType <> nil) and
-           (TASTExpr(AArgs.Items[I]).ResolvedType.Kind = tyClass) then
-        begin
-          { an object, with the table of its declared class for this
-            interface: lent as it is, upstream takes no reference }
-          Sym := '';
-          if FEnv <> nil then
-            Sym := FEnv.ItabFor(TASTExpr(AArgs.Items[I]).ResolvedType,
-              TMethodParam(ADecl.Params.Items[I]).ResolvedType, FFunc.Name);
-          if Sym = '' then
-            Unsupported('argument to ' + AName + ' converted to an interface whose table is not certain');
-          Op := LowerExpr(TASTExpr(AArgs.Items[I]));
-          if Op.Typ <> mtPtr then
-            Unsupported('argument to ' + AName + ' converted to an interface');
-          { one a call made for the occasion is given back when this call
-            returns, like any other argument }
-          if FOwned then
-            HoldTemp(Op, TASTExpr(AArgs.Items[I]).ResolvedType);
-          Ops.Add(Op);
-          Ops.Add(B.R(B.SymAddr(Sym), mtPtr));
-          Continue;
-        end;
-        if not IsIntf(TASTExpr(AArgs.Items[I]).ResolvedType) then
-          Unsupported('argument to ' + AName + ' converted to an interface');
-        IntfWords(TASTExpr(AArgs.Items[I]), '', False, nil, 'interface argument to ' + AName,
-          WObj, WTab, WHeld);
-        Ops.Add(B.R(B.Load(mtPtr, B.R(WObj, mtPtr)), mtPtr));
-        Ops.Add(B.R(B.Load(mtPtr, B.R(WTab, mtPtr)), mtPtr));
+        IntfArgument(TASTExpr(AArgs.Items[I]), TMethodParam(ADecl.Params.Items[I]).ResolvedType,
+          AName, Ops);
         Continue;
       end;
       Op := LowerValueOf(TASTExpr(AArgs.Items[I]), TMethodParam(ADecl.Params.Items[I]).ResolvedType);

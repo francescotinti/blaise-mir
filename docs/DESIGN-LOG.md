@@ -1940,3 +1940,21 @@ In the IR, `ret` takes two words of which each is `i64` or `f64` (`ret i64 %1, f
 - Two of the projects' test programs (the X11 and Wayland back ends of the UI library) send key presses and pointer moves to the real desktop. They were run once before this was noticed, and typed into the terminal; they are not run any more, and their results in §94 depend on which window had the focus.
 - What remains is led by closures: 709 of the refused routines are closures that capture `[Weak] Self`, or routines that contain one.
 
+## 97. Closures with a weak Self; arguments of a call through an interface (18 December 2026)
+
+Third step. Of the 1,291 routines still refused in the four projects, 709 were closures written `procedure [Weak Self] ()`, or the routines that contain one: the lowering built an environment only when it held `Self` strongly.
+
+**A weak `Self`.** Read in upstream's output for a small program:
+
+- the routine that makes the closure does not store `Self` in the environment and take a reference: it calls `_WeakAssign(the field's address, Self)`, which records the place with the runtime;
+- the closure reads `Self` from the environment every time it uses it, never from a copy: the runtime clears the place when the object goes, and that may happen while the closure runs;
+- a method called on it gets a reference for the call, as any receiver the routine does not hold;
+- the environment's cleanup calls `_WeakClear` on the field (already what `mir.synth` writes for a weak field).
+
+The same here. `SelfValue` loads from the environment's field at each use when the closure's `Self` is weak (`FSelfPlace`). A weak capture of anything other than `Self`, a weak field in a block's environment, and a nested routine that takes the address of a weak `Self` are still refused.
+
+**Arguments through an interface.** `LowerIntfCall` took integers, pointers, strings and `var` parameters. Upstream's loop for these calls (`PushIntfCallArgs`) passes each argument at the parameter's declared type as a direct call does: a record by its address, a float in an `xmm` register at the parameter's width, an interface as its two words, an object bound to an interface parameter with its class's table, a closure and a method pointer by the address of their two words. These are lowered now with the routines the direct call already uses (`LowerValueOf`, `IntfArgument`, `ClosureArgument`, `MethodPtrArgument`); a record an argument's call returns is given up when the call returns. A float result is taken from `%xmm0`. Still refused: an open-array argument, a record result, an interface argument that would go on the stack.
+
+- Tests: `weakself` (a closure called after its object is gone, one sharing a parameter and a local beside the weak `Self`, one during which the object goes), `intfcallargs`. 146 programs. `intfcallargs` is left out of the debugger sessions for the reason already listed (an interface `Result` comes through a hidden address).
+- The four projects in `--mir-own` mode: 644 routines refused.
+

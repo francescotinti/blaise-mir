@@ -550,8 +550,13 @@ begin
         Unsupported('closure without its environment');
       K := V.Reg;
       if FDecl.EnvCaptured.IndexOf('Self') >= 0 then
-        FSelfReg := B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(K, mtPtr),
-          B.Imm(TRecordTypeDesc(FDecl.EnvType).FindField('Self').Offset, mtPtr)), mtPtr));
+      begin
+        EnvA := B.Binary(moAdd, mtPtr, B.R(K, mtPtr),
+          B.Imm(TRecordTypeDesc(FDecl.EnvType).FindField('Self').Offset, mtPtr));
+        FSelfReg := B.Load(mtPtr, B.R(EnvA, mtPtr));
+        if TRecordTypeDesc(FDecl.EnvType).FindField('Self').IsWeak then
+          FSelfPlace := EnvA;
+      end;
       { what it shares with the routine it is written in: each a field of
         the environment, used where it is }
       EnvN := FDecl.EnvCaptured.Count;
@@ -827,6 +832,8 @@ begin
           V.ByRef := True;
         end;
       end;
+    if (FAddrTaken <> nil) and (FAddrTaken.IndexOf('self') >= 0) and (FSelfPlace >= 0) then
+      Unsupported('[Weak Self] whose address is taken');
     if (FAddrTaken <> nil) and (FAddrTaken.IndexOf('self') >= 0) and (FSelfReg >= 0) then
     begin
       { Self, for the nested routines that use it }
@@ -858,10 +865,19 @@ begin
           end;
       if FDecl.EnvCaptured.IndexOf('Self') >= 0 then
       begin
+        if TRecordTypeDesc(FDecl.EnvType).FindField('Self').IsWeak then
+          { [Weak Self]: no reference; the runtime is told of the place,
+            which the environment's cleanup takes back (_WeakClear) }
+          B.Call('_WeakAssign', mtVoid, [B.R(B.Binary(moAdd, mtPtr, B.R(J, mtPtr),
+            B.Imm(TRecordTypeDesc(FDecl.EnvType).FindField('Self').Offset, mtPtr)), mtPtr),
+            B.R(FSelfReg, mtPtr)])
+        else
+        begin
         B.Store(mtPtr, B.R(FSelfReg, mtPtr), B.R(B.Binary(moAdd, mtPtr, B.R(J, mtPtr),
           B.Imm(TRecordTypeDesc(FDecl.EnvType).FindField('Self').Offset, mtPtr)), mtPtr));
         if not TRecordTypeDesc(FDecl.EnvType).FindField('Self').IsUnretained then
           B.Retain(akClass, B.R(FSelfReg, mtPtr));
+        end;
       end;
       { the variables the closures share: from here on each is the field
         of the environment that holds it.  A parameter's value is copied
