@@ -38,7 +38,7 @@ uses
   blaise.codegen.native.driver,
   uUnitLoader, uUnitInterface, uUnitInterfaceIO, uSemanticExport,
   uConfig, uToolchain, uDebugOPDF, uDebugFacts, uUnwindFacts,
-  mir.splice, mir.unwind, mir.data, mir.instr, mir.print, mir.verify, mir.lower.base, mir.lower, mir.synth, mir.homes, mir.live, mir.arc, mir.emit.x86_64,
+  mir.splice, mir.unwind, mir.data, mir.instr, mir.print, mir.verify, mir.lower.base, mir.lower, mir.synth, mir.homes, mir.live, mir.arc, mir.opt, mir.emit.x86_64,
   mir.obj, mir.encode.x86_64, mir.link.elf, mir.link.libs,
   blaise.assembler.x86_64, blaise.elfreader, blaise.linker.elf;
 
@@ -80,6 +80,9 @@ begin
     Root := ExtractFilePath(ExecutablePath()) + 'rtl';
   { apart from upstream's objects, which the other modes link }
   Root := IncludeTrailingPathDelimiter(ExpandFileName(Root)) + 'mir';
+  { and the optimised ones apart from the others }
+  if MirOpt then
+    Root := Root + '-opt';
   Units := BuildRTLUnitList(AStatic, AOpts.Target.OS, AOpts.Target.CPU);
   try
     Dir := IncludeTrailingPathDelimiter(RTLObjectCacheDir(AOpts.Target,
@@ -105,6 +108,8 @@ begin
         Args := TStringList.Create();
         try
           Args.Add('--mir-unit');
+          if MirOpt then
+            Args.Add('--mir-opt');
           Args.Add('--source');
           Args.Add(Src);
           Args.Add('--unit-path');
@@ -2330,6 +2335,9 @@ begin
     else if Arg = '--mir-no-made' then
       { the routines a backend makes up stay upstream's: for finding a fault }
       MirMakes := False
+    else if Arg = '--mir-opt' then
+      { the passes that make the code smaller and faster }
+      MirOpt := True
     else if Arg = '--mir-no-registers' then
       { every value in the frame: for finding a fault in the promotion }
       MirHomesPromote := False
@@ -2494,6 +2502,9 @@ begin
       Fail(Exception(E).ClassName + ': ' + Exception(E).Message);
   end;
 
+  { a build for a debugger is not optimised, in any mode }
+  if Opts.OPDFEnabled then
+    MirOpt := False;
   if MirOwn then
   begin
     if Opts.Target.CPU <> cpuX86_64 then
