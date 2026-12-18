@@ -23,14 +23,17 @@ target/blaise-mir --source p.pas --output p --mir-own --mir-report   # prints 'k
 target/blaise-mir --source p.pas --mir-own --emit-asm                # assembly; --emit-mir for the IR
 upstream/compiler/target/blaise --source p.pas --no-incremental --emit-asm   # upstream's assembly, to read
 tests/heapcount.sh ./p                       # small-alloc large-alloc small-free large-free
+target/blaise-mir --source p.pas --output p --mir-own --mir-opt     # optimiser, off by default; BLAISE_MIR_OPT=1 turns it on for every build a script makes
+tools/measure.sh 3                           # code sizes and compile times of the three builds; idle machine only
 ```
 
-The full chain (order and meaning in `docs/TESTING.md`) takes 45 to 55 minutes. Run all of it before a commit that changes `src/`. Do not rebuild `target/blaise-mir` or edit `src/` and `tests/` while it runs.
+The full chain (order and meaning in `docs/TESTING.md`) takes about an hour. Run all of it, plain and again with `BLAISE_MIR_OPT=1`, before a commit that changes `src/`. Two chains side by side need two copies of the repository, and the steps that open ports (`link.sh`, `suite.sh`, `workloads.sh`) must not overlap. Do not rebuild `target/blaise-mir` or edit `src/` and `tests/` while it runs.
 
 ## Layout
 
 - `src/main/pascal/mir.lower*.pas`: AST to IR. One class in five levels: `TLowerBase` → `TLowerCalls` → `TLowerExpr` → `TLowerStmt` → `TLowering`. A call from a lower level to a higher one goes through a `virtual; abstract` method declared in the base.
 - `mir.homes.pas`, `mir.live.pas`: frame cells, machine registers, liveness. `mir.emit.x86_64.pas`: IR to assembly; `rax` is the working register.
+- `mir.opt.pas`: the optimiser's passes on the IR (addresses, block cleanup, jumps). With the switch off the code written must not change by a byte.
 - `mir.encode.x86_64.pas`, `mir.obj.pas`, `mir.link.elf.pas`: assembler and linker, byte-identical to upstream's.
 - `BlaiseMir.pas`: the driver. Modes: none (upstream only), `--mir` (hybrid: a refused routine keeps upstream's body), `--mir-own` (a refused routine fails the build).
 - `tests/programs/`: one program per family of constructs; every check runs all of them. A new form gets a new program: check the name is free first.
@@ -41,4 +44,8 @@ The full chain (order and meaning in `docs/TESTING.md`) takes 45 to 55 minutes. 
 - The program's main body lowers fewer forms than a routine does: put a test's code in a `procedure Run`.
 - Baseline of `tests/heapcount.sh`: two blocks are never freed by any program (`37 0 35 0` is clean).
 - `tests/debug.sh` leaves a session out only through its `SKIP` list, and only for a kind its comment describes; look at the diff before adding a name.
+- blaise-mir compiles itself (`tests/selfhost.sh`): do not write what its own lowering refuses, such as an array index that may call (`Inc(A[F(X)])`); use a local.
+- The assemblers (this one and upstream's) lack `testb` and three-operand `imulq` on a memory or non-`rax` source: check a new instruction form with `--mir-assemble FILE`.
+- `Free` is a release, so any call may drop a reference: a retain/release pair around a call is never superfluous.
+- Moving the pin (`docs/UPSTREAM.md`): build upstream's compiler with its plain command line (no `--rtl-src`), or the "rebuilds upstream's compiler identically" checks fail; then build the programs of upstream's new tests in every mode to see what the move brought.
 - A debug session can differ by where the pointer or a window happens to be; so can upstream's GUI tests. Repeat before concluding.
