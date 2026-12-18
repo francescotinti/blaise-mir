@@ -779,6 +779,8 @@ var
   LFail, LOk, LChk: string;
   RecvOnce: Boolean;
   RecvReg: Int;
+  Pinned: Int;
+  Parked: string;
 
   function Storage(): TMirOperand;
   var
@@ -875,6 +877,7 @@ begin
   Local := nil;
   GlobalName := '';
   HeldSlot := '';
+  Parked := '';
   RecvOnce := False;
   RecvReg := -1;
   if (ASub <> nil) and (ASub.BaseExpr <> nil) and (ASub.BaseExpr.ResolvedType <> nil) and
@@ -983,10 +986,18 @@ begin
     IndexExpr := ASub.IndexExpr;
     ValueExpr := ASub.ValueExpr;
     Addr := ArrayStorage(ASub.BaseExpr, HeldType);
+    Pinned := B.Load(mtPtr, Addr);
+    if ExprMayCall(ValueExpr) or ExprMayCall(IndexExpr) then
+    begin
+      { the index or the value could free the inner array: upstream keeps
+        it alive to the statement's end }
+      B.Retain(ArcKindOf(Arr), B.R(Pinned, mtPtr));
+      HoldForStatement(B.R(Pinned, mtPtr), Arr);
+    end;
     Inc(FFormats);
     HeldSlot := 'arr' + IntToStr(FFormats);
     B.AddSlot(HeldSlot, 8, 8);
-    B.Store(mtPtr, B.R(B.Load(mtPtr, Addr), mtPtr), B.R(B.SlotAddr(HeldSlot), mtPtr));
+    B.Store(mtPtr, B.R(Pinned, mtPtr), B.R(B.SlotAddr(HeldSlot), mtPtr));
   end
   else if (ASub <> nil) and (ASub.BaseExpr is TStringSubscriptExpr) and
           IsPlainStaticArray(ASub.BaseExpr.ResolvedType) and (ASub.BaseExpr.ResolvedType.Kind = tyStaticArray) and
@@ -997,13 +1008,76 @@ begin
       the inner one is (the outer index and its check), the value, then
       the inner index and its check.  Upstream's order. }
     Arr := ASub.BaseExpr.ResolvedType;
-    RecvReg := B.Copy(mtPtr, ArrayStorage(ASub.BaseExpr, HeldType));
-    Value := LowerValueOf(ASub.ValueExpr, ElemTypeOf(Arr));
-    Owned := FOwned;
-    Idx := LowerInt(ASub.IndexExpr, 'array index');
+    if ExprMayCall(ASub.ValueExpr) then
+    begin
+      { a value that may run code: the inner index first, with its check,
+        and kept; the value; then the inner array is found, with the outer
+        index read now and checked.  If that check raises, the reference the
+        value came with is given back: it waits where the unwinder looks. }
+      if not (ASub.IndexExpr is TIntLiteral) then
+      begin
+        Idx := LowerInt(ASub.IndexExpr, 'array index');
+        if Idx.IsReg then
+          Idx := B.R(B.Copy(mtI64, Idx), mtI64);
+      end;
+      Value := LowerValueOf(ASub.ValueExpr, ElemTypeOf(Arr));
+      Owned := FOwned;
+      if Owned and Value.IsReg and (Value.Typ = mtPtr) and IsManaged(ElemTypeOf(Arr)) and
+         (ElemTypeOf(Arr).Kind in [tyString, tyClass, tyDynArray]) then
+        Parked := NewTempKind(Value, ArcKindOf(ElemTypeOf(Arr)));
+      if ASub.IndexExpr is TIntLiteral then
+        Idx := LowerInt(ASub.IndexExpr, 'array index');
+      RecvReg := B.Copy(mtPtr, ArrayStorage(ASub.BaseExpr, HeldType));
+      if Parked <> '' then
+      begin
+        B.Store(mtPtr, B.Imm(0, mtPtr), B.R(B.SlotAddr(Parked), mtPtr));
+        GiveBack(Parked, ArcKindOf(ElemTypeOf(Arr)));
+      end;
+    end
+    else
+    begin
+      RecvReg := B.Copy(mtPtr, ArrayStorage(ASub.BaseExpr, HeldType));
+      Value := LowerValueOf(ASub.ValueExpr, ElemTypeOf(Arr));
+      Owned := FOwned;
+      Idx := LowerInt(ASub.IndexExpr, 'array index');
+    end;
     StoreAt(ElemAddr(B.R(RecvReg, mtPtr), Arr, Idx), ElemTypeOf(Arr), Value, Owned, False,
       'array element');
     Exit;
+  end
+  else if (ASub <> nil) and (ASub.BaseExpr is TIdentExpr) and TIdentExpr(ASub.BaseExpr).IsGlobal and
+          (TIdentExpr(ASub.BaseExpr).QualifierUnit <> '') and (not TIdentExpr(ASub.BaseExpr).IsThreadVar) and
+          (not TIdentExpr(ASub.BaseExpr).IsConstant) and (TIdentExpr(ASub.BaseExpr).ConstArraySymbol = '') and
+          (FindVar(TIdentExpr(ASub.BaseExpr).Name) = nil) and (ASub.PropWriteInfo = nil) and
+          (ASub.SetterCall = nil) and (ASub.BaseExpr.ResolvedType <> nil) and
+          (ASub.BaseExpr.ResolvedType.Kind in [tyDynArray, tyStaticArray]) and
+          (ElemTypeOf(ASub.BaseExpr.ResolvedType) <> nil) then
+  begin
+    { a module-level array written with its unit (Unit.Arr[I] := V): upstream's
+      parser gives the statement the identifier as its base, with the name
+      the array has in the program.  A fixed array is its place at a fixed
+      address, as one written bare.  A dynamic one is read once, before the
+      index and the value, and written through what was read: where the
+      index or the value may run code it is kept alive to the statement's
+      end, so that neither can free the elements the store goes to. }
+    Arr := ASub.BaseExpr.ResolvedType;
+    IndexExpr := ASub.IndexExpr;
+    ValueExpr := ASub.ValueExpr;
+    if Arr.Kind = tyStaticArray then
+      GlobalName := TIdentExpr(ASub.BaseExpr).Name
+    else
+    begin
+      Pinned := B.Load(mtPtr, GlobalAddr(TIdentExpr(ASub.BaseExpr).Name));
+      if ExprMayCall(ValueExpr) or ExprMayCall(IndexExpr) then
+      begin
+        B.Retain(ArcKindOf(Arr), B.R(Pinned, mtPtr));
+        HoldForStatement(B.R(Pinned, mtPtr), Arr);
+      end;
+      Inc(FFormats);
+      HeldSlot := 'arr' + IntToStr(FFormats);
+      B.AddSlot(HeldSlot, 8, 8);
+      B.Store(mtPtr, B.R(Pinned, mtPtr), B.R(B.SlotAddr(HeldSlot), mtPtr));
+    end;
   end
   else if ASub <> nil then
   begin
@@ -1050,6 +1124,22 @@ begin
     ElemAddr(Storage(), Arr, Idx);
     Value := LowerValueOf(ValueExpr, ElemTypeOf(Arr));
     Owned := FOwned;
+    if Owned and Value.IsReg and (Value.Typ = mtPtr) and IsManaged(ElemTypeOf(Arr)) and
+       (ElemTypeOf(Arr).Kind in [tyString, tyClass, tyDynArray]) then
+      { the value may have shortened the array: the check made again below
+        can raise, and upstream then gives back the reference the value
+        came with.  It waits in a place the unwinder knows. }
+      Parked := NewTempKind(Value, ArcKindOf(ElemTypeOf(Arr)));
+  end
+  else if ExprMayCall(ValueExpr) and not (IndexExpr is TIntLiteral) then
+  begin
+    { a value that may run code can change what the index reads: upstream
+      takes the index first, with its check, and keeps it }
+    Idx := LowerInt(IndexExpr, 'array index');
+    if Idx.IsReg then
+      Idx := B.R(B.Copy(mtI64, Idx), mtI64);
+    Value := LowerValueOf(ValueExpr, ElemTypeOf(Arr));
+    Owned := FOwned;
   end
   else
   begin
@@ -1058,6 +1148,12 @@ begin
     Idx := LowerInt(IndexExpr, 'array index');
   end;
   Addr := ElemAddr(Storage(), Arr, Idx);
+  if Parked <> '' then
+  begin
+    { past the check: the store takes the reference }
+    B.Store(mtPtr, B.Imm(0, mtPtr), B.R(B.SlotAddr(Parked), mtPtr));
+    GiveBack(Parked, ArcKindOf(ElemTypeOf(Arr)));
+  end;
   StoreAt(Addr, ElemTypeOf(Arr), Value, Owned, False, 'array element');
 end;
 

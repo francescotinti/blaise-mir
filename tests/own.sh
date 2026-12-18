@@ -66,9 +66,11 @@ echo "ok  own: $N programs built without upstream's code generator print, alloca
 #   unitcycle: units that use each other, one's implementation using a unit
 #     whose interface uses it back, so no order analyses both whole;
 #   propunit: a property written from a unit that does not use the unit
-#     declaring its setter.
+#     declaring its setter;
+#   qualarr: an element of a module-level array written with its unit, where
+#     two units export arrays of one name.
 UNITS=$HERE/tests/units
-for U in unitcycle propunit; do
+for U in unitcycle propunit qualarr; do
   "$UP" --source "$UNITS/$U.pas" --unit-path "$UNITS" --unit-path "$STD" --no-incremental --output $U.up > /dev/null 2>&1
   ./$U.up > $U.up.out 2>&1
   for M in --mir --mir-own; do
