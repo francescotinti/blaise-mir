@@ -6,7 +6,6 @@
 # shorter than upstream's, never longer or different.
 #
 # program     more-frees  form
-casestr       12          selector of a case over a string made by a call or a concatenation
 chars         1           UpCase of a string a call returned
 condheld      26          object a call returned, read in the condition of a loop or of an if that raises
 condrecord2   3           field of a record a call returned, read in a condition

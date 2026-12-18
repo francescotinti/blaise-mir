@@ -2276,3 +2276,18 @@ The last run of the chain, on the stages together and with the new program: plai
 What the optimiser does not do, by plan: inlining, anything on loops, vectors, other targets. What it could not do: retain/release pairs (section 109).
 
 `--mir-opt` is still off by default. Without it the code is, byte for byte, what it was before the optimiser; a build for `--debug-opdf` is never optimised. Whether it becomes the default is an open decision.
+
+## 111. The pin moves to upstream `22dca1fc` (18 December 2026)
+
+Thirty-seven upstream commits past `1d36ee84`, among them the fixes for the leaks and the compile stop its author was told of from another project (the strings `DoubleToStr` and the platform built-ins return, `case F() of` on a string, `ListDirectory`, the memory of ended fibers, `@S[I]` on a `const` string parameter, `@Result` in a small routine). Those reproductions were run again on upstream's build and on blaise-mir's, plain and optimised: flat memory, no crash, in all three.
+
+What the move asked of this project:
+
+- **Nothing to build it**: `./build.sh`, the unit tests and `check.sh` passed as they were.
+- **`casestr` leaves `tests/heap-differences.txt`**: upstream now releases the selector of a `case` over a string a call made (`53e66712`), as blaise-mir already did; the two builds count the same. Fifteen programs remain in the list, each with the number it had.
+- **`@S[I]` on a `const` string parameter** was refused by the lowering, because upstream's code for it released a reference the parameter never held. Upstream now takes the address in the string as it is (`68762431`, `TAddrOfExpr.BorrowedStr`), and so does the lowering: no `_StringUnique`, the same range check. New program `constbyte.pas` (186 programs).
+- The runtime's fixes (`_StringDisown`, the float conversions allocating at count 0) come with the runtime's sources, which are compiled as they are.
+
+Checked: the chain plain and with `BLAISE_MIR_OPT=1`, 46 lines `ok` each, no `FAIL`; the four projects rebuilt with upstream's new compiler (65 of 65) and with blaise-mir plain and optimised (65 of 65 each), their ten test runners printing the same in the three builds. Code of the 65 programs: upstream 104,873,242 bytes, `--mir-own` 105,299,359, optimised 72,356,322.
+
+One thing learnt on the way: the upstream compiler the checks compare against has to be built the way `pasbuild` builds it. Built with `--rtl-src` it is a different file, and "the compiler rebuilds upstream's compiler identically" fails although nothing is wrong.

@@ -726,15 +726,28 @@ begin
     Id := TIdentExpr(Sub.StrExpr);
     V := FindVar(Id.Name);
     if (V = nil) or Id.IsGlobal or Id.IsImplicitSelf or Id.IsImplicitSelfMethod or
-       Id.IsConstant or (Id.QualifierUnit <> '') or V.IsConst or V.IsOpen or
-       not ((V.Slot <> '') or V.ByRef) then
+       Id.IsConstant or (Id.QualifierUnit <> '') or V.IsOpen or
+       (V.IsConst and not AExpr.BorrowedStr) or
+       not (AExpr.BorrowedStr or (V.Slot <> '') or V.ByRef) then
       Unsupported('address of a character of something that is not a string variable');
     Idx := LowerInt(Sub.IndexExpr, 'string index');
     if FOwned then
       Unsupported('string index that owns what it returns');
-    S := AddrOf(V);
-    Uniq := B.Call('_StringUnique', mtPtr, [B.R(B.Load(mtPtr, S), mtPtr)]);
-    B.Store(mtPtr, B.R(Uniq, mtPtr), Dup(S));
+    if AExpr.BorrowedStr then
+    begin
+      { a const parameter borrows the caller's reference: the address is
+        taken in the string as it is, as upstream does since 68762431 }
+      S := ReadVar(V);
+      if not S.IsReg then
+        Unsupported('address of a character of a constant');
+      Uniq := S.Reg;
+    end
+    else
+    begin
+      S := AddrOf(V);
+      Uniq := B.Call('_StringUnique', mtPtr, [B.R(B.Load(mtPtr, S), mtPtr)]);
+      B.Store(mtPtr, B.R(Uniq, mtPtr), Dup(S));
+    end;
     LFail := NewLabel('rngfail');
     LOk := NewLabel('rngok');
     LChk := NewLabel('rngchk');
