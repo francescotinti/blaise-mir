@@ -37,6 +37,12 @@ unit mir.instr;
   stops where control reaches the function's last block, which is its
   epilogue: the one block with a ret, releasing the slots itself.
 
+  The address of a load or a store is a register, as in 'load i64, %3', or,
+  once the optimiser has been over the function, a register, a slot or a
+  symbol with a constant added: 'load i64, %3, 8', 'load i64, $tmp, 8',
+  'store i64 %1, @Count'.  slotaddr and symaddr take the constant too:
+  '%2 = symaddr @Text, 24'.
+
   'line 42' marks where the code of source line 42 begins.  It computes
   nothing; an emitter asked for debug information puts a label there.
 
@@ -79,6 +85,12 @@ type
     no reference, and nothing is retained or released with it }
   TMirArcKind = (akString, akClass, akIntf, akDynArray, akWeak);
 
+  { What the address of a load or a store starts from: the register that is
+    its address operand, or a slot of the frame, or a symbol, which the
+    instruction then names itself with no operand for the address.  The
+    lowering writes only the first; the optimiser makes the others. }
+  TMirAddrKind = (makReg, makSlot, makSym);
+
   { A register or an integer constant, with the type it is used at. }
   TMirOperand = class
   public
@@ -97,7 +109,10 @@ type
     Args: TObjectList;      { owned TMirOperand }
     Cond: TMirCond;         { icmp, fcmp }
     ArcKind: TMirArcKind;   { retain, release }
-    Sym: string;            { call: routine; symaddr: symbol; slotaddr and try: slot }
+    Sym: string;            { call: routine; symaddr: symbol; slotaddr and try: slot;
+                              load and store from a slot or a symbol: its name }
+    Addr: TMirAddrKind;     { load, store }
+    Disp: Int64;            { load, store, slotaddr, symaddr: bytes added to the address }
     Target: string;         { br; condbr when true; try: the protected body }
     ElseTarget: string;     { condbr when false; try: the handler }
     constructor Create(AOp: TMirOp);
@@ -390,6 +405,8 @@ begin
   Op := AOp;
   Dest := -1;
   Typ := mtVoid;
+  Addr := makReg;
+  Disp := 0;
   Args := TObjectList.Create(True);
 end;
 

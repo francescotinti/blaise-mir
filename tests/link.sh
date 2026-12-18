@@ -14,6 +14,9 @@
 set -u
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
+# the runtime's objects of an optimised build are kept apart
+MIRDIR=mir
+[ "${BLAISE_MIR_OPT:-}" = 1 ] && MIRDIR=mir-opt
 MIR="$ROOT/target/blaise-mir"
 UP="$ROOT/upstream/compiler"
 SRC="$UP/src/main/pascal"
@@ -114,11 +117,11 @@ fi
 # bound the same way, and no need upstream's object does not have
 # (both sets: the one of a program that stands on its own and the one of a
 # program the loader finishes; the newest object of each unit)
-OWN=$(ls -t "$ROOT"/target/rtl/mir/*/*.o 2>/dev/null | awk -F/ '!seen[$NF]++')
+OWN=$(ls -t "$ROOT"/target/rtl/$MIRDIR/*/*.o 2>/dev/null | awk -F/ '!seen[$NF]++')
 RN=0
 RBAD=0
 if [ -z "$OWN" ]; then
-  echo "FAIL link: the runtime's objects were not found under $ROOT/target/rtl/mir"
+  echo "FAIL link: the runtime's objects were not found under $ROOT/target/rtl/$MIRDIR"
   FAIL=1
 else
   for o in $OWN; do

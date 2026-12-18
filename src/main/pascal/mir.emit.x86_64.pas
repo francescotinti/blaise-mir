@@ -31,7 +31,7 @@ unit mir.emit.x86_64;
 interface
 
 uses
-  Classes, SysUtils, mir.types, mir.instr, mir.unwind, mir.homes;
+  Classes, SysUtils, mir.types, mir.instr, mir.unwind, mir.homes, mir.opt;
 
 type
   EMirEmitUnsupported = class(Exception);
@@ -78,6 +78,7 @@ type
     procedure LoadTo(AOperand: TMirOperand; const AReg: string);
     procedure EmitFastPath;
     function Direct(AOperand: TMirOperand): string;
+    function MemOf(AInstr: TMirInstr; AIndex: Int; const AScratch: string): string;
     procedure Jump(const ATarget: string);
     procedure Keep(ADest: Int);
     function InMachine(AReg: Int): Boolean;
@@ -292,6 +293,48 @@ begin
   end
   else if (AOperand.Value >= -2147483648) and (AOperand.Value <= 2147483647) then
     Result := '$' + IntToStr(AOperand.Value);
+end;
+
+{ The memory operand of a load or a store.  From a slot or a symbol it is
+  written whole.  From a register (argument AIndex) the register has to be
+  in a machine register: the working register when the value is there, its
+  own when it lives in one and the optimiser is on, else AScratch, loaded
+  here. }
+function TEmitter.MemOf(AInstr: TMirInstr; AIndex: Int; const AScratch: string): string;
+var
+  I: Int;
+  O: TMirOperand;
+  D, Base: string;
+begin
+  if AInstr.Addr = makSlot then
+  begin
+    for I := 0 to FFunc.Slots.Count - 1 do
+      if TMirSlot(FFunc.Slots.Items[I]).Name = AInstr.Sym then
+        Exit(IntToStr(FSlotOfs[I] + AInstr.Disp) + '(%rbp)');
+    Unsupported('unknown slot ' + AInstr.Sym);
+  end;
+  if AInstr.Addr = makSym then
+  begin
+    if AInstr.Disp > 0 then
+      Exit(AInstr.Sym + '+' + IntToStr(AInstr.Disp) + '(%rip)');
+    if AInstr.Disp < 0 then
+      Exit(AInstr.Sym + IntToStr(AInstr.Disp) + '(%rip)');
+    Exit(AInstr.Sym + '(%rip)');
+  end;
+  D := '';
+  if AInstr.Disp <> 0 then
+    D := IntToStr(AInstr.Disp);
+  O := AInstr.Arg(AIndex);
+  if O.IsReg and (FInRax = O.Reg) and (MirOpt or (AScratch = '%rax')) then
+    Base := '%rax'
+  else if MirOpt and O.IsReg and InMachine(O.Reg) and (O.Reg <> FPendReg) then
+    Base := Home(O.Reg)
+  else
+  begin
+    LoadTo(O, AScratch);
+    Base := AScratch;
+  end;
+  Result := D + '(' + Base + ')';
 end;
 
 { Stores the working register as the value of ADest, unless the next
@@ -995,6 +1038,7 @@ end;
 procedure TEmitter.EmitInstr(AInstr: TMirInstr);
 var
   I, Ofs: Int;
+  Mem: string;
 begin
   if MirIsIntBinary(AInstr.Op) then
     EmitBinary(AInstr)
@@ -1062,13 +1106,18 @@ begin
         begin
           for I := 0 to FFunc.Slots.Count - 1 do
             if TMirSlot(FFunc.Slots.Items[I]).Name = AInstr.Sym then
-              Ins('leaq ' + IntToStr(FSlotOfs[I]) + '(%rbp), %rax');
+              Ins('leaq ' + IntToStr(FSlotOfs[I] + AInstr.Disp) + '(%rbp), %rax');
           Keep(AInstr.Dest);
           FInRax := AInstr.Dest;
         end;
       moSymAddr:
         begin
-          Ins('leaq ' + AInstr.Sym + '(%rip), %rax');
+          if AInstr.Disp > 0 then
+            Ins('leaq ' + AInstr.Sym + '+' + IntToStr(AInstr.Disp) + '(%rip), %rax')
+          else if AInstr.Disp < 0 then
+            Ins('leaq ' + AInstr.Sym + IntToStr(AInstr.Disp) + '(%rip), %rax')
+          else
+            Ins('leaq ' + AInstr.Sym + '(%rip), %rax');
           Keep(AInstr.Dest);
           FInRax := AInstr.Dest;
         end;
@@ -1083,13 +1132,13 @@ begin
       moLoad:
         begin
           CheckType(AInstr.Typ);
-          LoadTo(AInstr.Arg(0), '%rax');
+          Mem := MemOf(AInstr, 0, '%rax');
           case AInstr.Typ of
-            mtI8:  Ins('movzbq (%rax), %rax');
-            mtI16: Ins('movzwq (%rax), %rax');
-            mtI32, mtF32: Ins('movl (%rax), %eax');
+            mtI8:  Ins('movzbq ' + Mem + ', %rax');
+            mtI16: Ins('movzwq ' + Mem + ', %rax');
+            mtI32, mtF32: Ins('movl ' + Mem + ', %eax');
           else
-            Ins('movq (%rax), %rax');
+            Ins('movq ' + Mem + ', %rax');
           end;
           Keep(AInstr.Dest);
           FInRax := AInstr.Dest;
@@ -1097,14 +1146,31 @@ begin
       moStore:
         begin
           CheckType(AInstr.Typ);
-          LoadTo(AInstr.Arg(0), '%rax');
-          LoadTo(AInstr.Arg(1), '%rcx');
-          case AInstr.Typ of
-            mtI8:  Ins('movb %al, (%rcx)');
-            mtI16: Ins('movw %ax, (%rcx)');
-            mtI32, mtF32: Ins('movl %eax, (%rcx)');
+          if MirOpt and (not AInstr.Arg(0).IsReg) and (AInstr.Arg(0).Value >= -2147483648) and
+             (AInstr.Arg(0).Value <= 2147483647) then
+          begin
+            { a constant goes to memory as it is, the working register left
+              alone }
+            Mem := MemOf(AInstr, 1, '%rcx');
+            case AInstr.Typ of
+              mtI8:  Ins('movb $' + IntToStr(AInstr.Arg(0).Value) + ', ' + Mem);
+              mtI16: Ins('movw $' + IntToStr(AInstr.Arg(0).Value) + ', ' + Mem);
+              mtI32, mtF32: Ins('movl $' + IntToStr(AInstr.Arg(0).Value) + ', ' + Mem);
+            else
+              Ins('movq $' + IntToStr(AInstr.Arg(0).Value) + ', ' + Mem);
+            end;
+          end
           else
-            Ins('movq %rax, (%rcx)');
+          begin
+            LoadTo(AInstr.Arg(0), '%rax');
+            Mem := MemOf(AInstr, 1, '%rcx');
+            case AInstr.Typ of
+              mtI8:  Ins('movb %al, ' + Mem);
+              mtI16: Ins('movw %ax, ' + Mem);
+              mtI32, mtF32: Ins('movl %eax, ' + Mem);
+            else
+              Ins('movq %rax, ' + Mem);
+            end;
           end;
         end;
       moBr:

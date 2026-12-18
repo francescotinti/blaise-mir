@@ -207,15 +207,31 @@ begin
       moLoad:
         begin
           NeedDest(AInstr, True);
-          if ArgCount(AInstr, 1) then
-            CheckUse(AInstr.Arg(0), mtPtr);
+          if AInstr.Addr = makReg then
+          begin
+            if ArgCount(AInstr, 1) then
+              CheckUse(AInstr.Arg(0), mtPtr);
+          end
+          else
+          begin
+            if ArgCount(AInstr, 0) and (AInstr.Addr = makSlot) and
+               (FFunc.FindSlot(AInstr.Sym) = nil) then
+              Err('no slot named $' + AInstr.Sym);
+          end;
         end;
       moStore:
         begin
           NeedDest(AInstr, False);
           if T = mtVoid then
             Err('store of a void value');
-          if ArgCount(AInstr, 2) then
+          if AInstr.Addr <> makReg then
+          begin
+            if ArgCount(AInstr, 1) then
+              CheckUse(AInstr.Arg(0), T);
+            if (AInstr.Addr = makSlot) and (FFunc.FindSlot(AInstr.Sym) = nil) then
+              Err('no slot named $' + AInstr.Sym);
+          end
+          else if ArgCount(AInstr, 2) then
           begin
             CheckUse(AInstr.Arg(0), T);
             CheckUse(AInstr.Arg(1), mtPtr);

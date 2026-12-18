@@ -96,6 +96,7 @@ Internal:
 | `BLAISE_MIR_UPSTREAM` | the upstream compiler binary, when a mode needs it (default: `upstream/compiler/target/blaise` beside the binary) |
 | `BLAISE_RTL_SRC` | the runtime's sources |
 | `BLAISE_RTL_CACHE` | where compiled runtime objects are kept (default: `rtl/` beside the binary) |
+| `BLAISE_MIR_OPT` | `1` is `--mir-opt` on every command line: it runs a check written for the plain build over the optimised one |
 
 ## The runtime cache
 

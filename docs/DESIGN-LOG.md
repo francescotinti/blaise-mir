@@ -2136,3 +2136,50 @@ The three compilers write the same compiler. The `--mir-own` build is larger and
 
 - Files: `mir.opt.pas` (the switch), `BlaiseMir.pas` (the option; off with `--debug-opdf`; the cache apart), `tools/measure.sh`.
 - Checked: without the switch, the assembly of 368 builds (184 programs, two modes) and of the compiler is the one the previous commit writes.
+
+## 105. The optimiser, stage 1: addresses inside the instructions (18 December 2026)
+
+The lowering computes every address as a value: `slotaddr`, `symaddr`, an object plus the offset of a field; a load or a store then goes through the register that holds it. The machine does all of it in one instruction.
+
+- **In the IR** a load or a store can now name what its address starts from and a constant to add: `load i64, %3, 8`, `load i64, $tmp, 8`, `store i64 %1, @Count` (`Addr`, `Disp` in `mir.instr`; printed, parsed and verified). The lowering still writes only the plain form.
+- **`MirFoldAddresses`** (`mir.opt`) rewrites the loads and stores. A register assigned once that holds the address of a slot or of a symbol, with or without a constant added, is the same in every block, and is replaced everywhere. A register plus a constant is replaced by the register and the constant only inside a block and while neither is assigned again: registers are not in SSA form. **`MirDropDeadValues`** then removes the address computations nothing reads.
+- **The emitter** writes the memory operand whole (`-56(%rbp)`, `8(%rbx)`, `Sym+8(%rip)`), uses the machine register an address lives in as the base, and writes a constant to memory without loading it.
+- Every new form of instruction was assembled by blaise-mir's assembler, by upstream's (the two objects are the same) and by GNU `as` (the same bytes).
+
+Measured (`tools/measure.sh`; the four projects: the code of their 65 builds added up):
+
+| | upstream | `--mir-own` | with `--mir-opt` |
+|---|---|---|---|
+| Blaise compiler, code | 5,806,431 | 6,928,829 | 5,827,443 |
+| the four projects, code | 104,839,743 | 105,270,601 | 91,952,084 |
+
+Two things the chain found, which the checks on the test programs had not:
+
+- blaise-mir could not compile the new unit: an array index that is a call's field (`Defs[Blk.Instr(J).Dest]`) inside `Inc` is a form the lowering refuses. The unit is written without it. `selfhost.sh` is the check that says so.
+- `link.sh` and `selfhost.sh` looked for the runtime's objects in `rtl/mir`; an optimised build keeps them in `rtl/mir-opt`. They follow `BLAISE_MIR_OPT` now.
+
+## 106. The optimiser, stage 2: cleanup inside a block (18 December 2026)
+
+**`MirCleanBlocks`** goes down each block knowing what it can of the registers and of memory.
+
+- **Constants and copies.** A register that holds a constant is read as the constant; a register that is a copy of another is read as the other; a conversion or an operation on constants is the constant. A narrow value is kept zero-extended in its register, so the constant written is the bits the register would hold (`trunc i64 -1 to i32` is 4294967295). A register assigned once in the function holds the same value wherever it is read, and its constant or source is known in every block; anything else is known from the assignment to the next assignment, inside the block.
+- **Values made before.** An operation, a comparison or a conversion on the same operands, and a load from the same place, is not made again while the operands and the place are unchanged. A load after a store to the same place is the value stored.
+- **What a store or a call may change.** A store forgets what was read from any place it may overlap: the same base and bytes that meet; any place reached through a register, unless the other is a slot whose address nothing takes. A call, a retain or a release (it may run a destructor) forgets all of memory but those slots.
+- **Nothing with an effect is removed**: no store, call, retain, release, and no load. Only values recomputed. `MirDropDeadValues` now removes any computation without effect whose result nothing reads.
+- `slotaddr` and `symaddr` take the constant too (`symaddr @__ms2, 24`, the characters of a string literal: one `leaq`).
+
+| | upstream | `--mir-own` | stage 1 | stage 2 |
+|---|---|---|---|---|
+| Blaise compiler, code | 5,806,431 | 6,928,829 | 5,827,443 | 5,466,055 |
+| Blaise compiler, instructions | 1,324,240 | 1,590,050 | | 1,113,802 |
+| blaise-mir, code | 7,217,433 | 8,697,117 | | 6,872,711 |
+| the four projects, code | 104,839,743 | 105,270,601 | 91,952,084 | 88,873,747 |
+| compiling the compiler (best of 3) | 22.0 s | 17.2 s | | 16.8 s |
+
+Checked for the two stages together (one run of the chain for both):
+
+- Without `--mir-opt`: the assembly of 368 builds (184 programs, two modes) and of the compiler is byte for byte what the commit before the optimiser writes.
+- With it: the 184 programs in both modes, same output and same heap counts as upstream's builds (the declared differences apart); the optimised compiler compiles the compiler to the same file.
+- The chain twice, plain and with `BLAISE_MIR_OPT=1`: 46 lines `ok` in each, the same lines (the sizes apart), no `FAIL`. The two were run side by side in two copies of the repository; the steps that open network ports take a lock, after a first attempt in which the HTTP test of one run found the port taken by the other.
+- The four projects built with `--mir-own --mir-opt`: 65 of 65; the ten test runners that need no display (1542 tests) print what upstream's builds print.
+- Unit tests: 99 (six new: the forms of address, the folding, the cleanup).

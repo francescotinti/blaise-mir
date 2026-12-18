@@ -28,6 +28,20 @@ begin
     Result := IntToStr(AOperand.Value);
 end;
 
+{ The address of a load or a store, whose register is argument AIndex when
+  it starts from one. }
+function MirAddressText(AInstr: TMirInstr; AIndex: Int): string;
+begin
+  case AInstr.Addr of
+    makSlot: Result := '$' + AInstr.Sym;
+    makSym: Result := '@' + AInstr.Sym;
+  else
+    Result := MirOperandText(AInstr.Arg(AIndex));
+  end;
+  if AInstr.Disp <> 0 then
+    Result := Result + ', ' + IntToStr(AInstr.Disp);
+end;
+
 function TypedArgs(AInstr: TMirInstr; AFrom: Int): string;
 var
   I: Int;
@@ -66,14 +80,22 @@ begin
   else
     case AInstr.Op of
       moLoad:
-        Result := Head + ' ' + T + ', ' + MirOperandText(AInstr.Arg(0));
+        Result := Head + ' ' + T + ', ' + MirAddressText(AInstr, 0);
       moStore:
         Result := Head + ' ' + T + ' ' + MirOperandText(AInstr.Arg(0)) + ', ' +
-          MirOperandText(AInstr.Arg(1));
+          MirAddressText(AInstr, 1);
       moSlotAddr:
-        Result := Head + ' $' + AInstr.Sym;
+        begin
+          Result := Head + ' $' + AInstr.Sym;
+          if AInstr.Disp <> 0 then
+            Result := Result + ', ' + IntToStr(AInstr.Disp);
+        end;
       moSymAddr, moTlsAddr:
-        Result := Head + ' @' + AInstr.Sym;
+        begin
+          Result := Head + ' @' + AInstr.Sym;
+          if AInstr.Disp <> 0 then
+            Result := Result + ', ' + IntToStr(AInstr.Disp);
+        end;
       moFConst:
         Result := Head + ' ' + T + ' ' + AInstr.Sym;
       moCall:
