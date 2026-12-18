@@ -62,21 +62,31 @@ if [ "$SKIP" != "$REFUSED" ]; then
 fi
 echo "ok  own: $N programs built without upstream's code generator print, allocate and free as upstream's builds do"
 
-# A program whose units use each other: one's implementation uses a unit
-# whose interface uses it back, so no order analyses both whole.
+# Programs made of units of their own (tests/units):
+#   unitcycle: units that use each other, one's implementation using a unit
+#     whose interface uses it back, so no order analyses both whole;
+#   propunit: a property written from a unit that does not use the unit
+#     declaring its setter.
 UNITS=$HERE/tests/units
-"$UP" --source "$UNITS/unitcycle.pas" --unit-path "$UNITS" --unit-path "$STD" --no-incremental --output cyc.up > /dev/null 2>&1
-./cyc.up > cyc.up.out 2>&1
-for M in --mir --mir-own; do
-  if ! "$MIR" --source "$UNITS/unitcycle.pas" --unit-path "$UNITS" --unit-path "$STD" $M --output cyc.x > cyc.log 2>&1; then
-    echo "FAIL own: the program with a cycle between units does not build with $M"; grep -v '^note:' cyc.log | tail -3; exit 1
-  fi
-  ./cyc.x > cyc.x.out 2>&1
-  if ! cmp -s cyc.up.out cyc.x.out; then
-    echo "FAIL own: the program with a cycle between units prints differently with $M"; diff cyc.up.out cyc.x.out | head -6; exit 1
-  fi
+for U in unitcycle propunit; do
+  "$UP" --source "$UNITS/$U.pas" --unit-path "$UNITS" --unit-path "$STD" --no-incremental --output $U.up > /dev/null 2>&1
+  ./$U.up > $U.up.out 2>&1
+  for M in --mir --mir-own; do
+    if ! "$MIR" --source "$UNITS/$U.pas" --unit-path "$UNITS" --unit-path "$STD" $M --output $U.x > $U.log 2>&1; then
+      echo "FAIL own: $U (tests/units) does not build with $M"; grep -v '^note:' $U.log | tail -3; exit 1
+    fi
+    ./$U.x > $U.x.out 2>&1
+    if ! cmp -s $U.up.out $U.x.out; then
+      echo "FAIL own: $U (tests/units) prints differently with $M"; diff $U.up.out $U.x.out | head -6; exit 1
+    fi
+    if command -v gdb > /dev/null; then
+      if ! "$HERE/tests/heapsame.sh" "$U" "$("$HERE/tests/heapcount.sh" "./$U.up")" "$("$HERE/tests/heapcount.sh" "./$U.x")"; then
+        echo "FAIL own: $U (tests/units) allocates and frees differently with $M"; exit 1
+      fi
+    fi
+  done
 done
-echo "ok  own: a program whose units use each other builds both ways and prints what upstream's build prints"
+echo "ok  own: the programs made of several units build both ways, print what upstream's builds print, allocate and free as they do"
 if [ -z "$SKIP" ]; then
   echo "ok  own: no program has a routine the lowering refuses"
 else

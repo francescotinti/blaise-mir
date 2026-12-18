@@ -58,15 +58,56 @@ procedure TLowerStmt.LowerFieldAssignment(AStmt: TFieldAssignment);
 var
   Value, Recv: TMirOperand;
   Owned: Boolean;
-  RecvType, ArrT: TTypeDesc;
+  RecvType, ArrT, PT: TTypeDesc;
   Base: TFieldInfo;
-  ArrR: Int;
+  ArrR, Mark, VT, Fn: Int;
 begin
   if AStmt.SetterCall <> nil then
   begin
     { the setter's call is this statement, not another line of the source }
     FQuietLine := True;
     LowerStmt(AStmt.SetterCall);
+    Exit;
+  end;
+  if (AStmt.PropWriteInfo <> nil) and (AStmt.PropIndexExpr = nil) and (AStmt.FieldInfo = nil) and
+     (not AStmt.IsElemWrite) and (not AStmt.IsClassVarWrite) and (AStmt.ObjExpr <> nil) and
+     (AStmt.ObjExpr.ResolvedType <> nil) and (AStmt.ObjExpr.ResolvedType.Kind = tyClass) and
+     (AStmt.PropOwnerDesc <> nil) and (AStmt.PropWriteInfo.WriteMethod <> '') then
+  begin
+    { A setter upstream could not turn into a method call: its declaration
+      is in a unit this one reaches only through another.  Upstream's own
+      lowering of the write, followed here: the value first, then the
+      object, then the setter by its symbol or through the vtable.  The
+      object is read as it is; one a call handed over is kept until the
+      statement ends.  A string a call made is kept for the call.  Upstream
+      passes any other value a call made without giving its reference
+      back: that form is left to upstream. }
+    PT := AStmt.PropWriteInfo.TypeDesc;
+    if (PT = nil) or not ((PT.Kind in [tyString, tyClass]) or (KindOf(PT) in [vkInt, vkBool])) then
+      Unsupported('property ' + AStmt.FieldName + ' written through a setter, of a type not covered');
+    Mark := FHeld.Count;
+    Value := LowerValueOf(AStmt.Expr, PT);
+    if FOwned then
+    begin
+      if PT.Kind <> tyString then
+        Unsupported('property ' + AStmt.FieldName + ' written what a call made, through a setter');
+      HoldTemp(Value, PT);
+    end;
+    Recv := LowerExpr(AStmt.ObjExpr);
+    if FOwned then
+      HoldForStatement(Dup(Recv), AStmt.ObjExpr.ResolvedType);
+    FOwned := False;
+    if AStmt.PropAccessorVSlot >= 0 then
+    begin
+      VT := B.Load(mtPtr, Dup(Recv));
+      Fn := B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(VT, mtPtr),
+        B.Imm((AStmt.PropAccessorVSlot + 1) * 8, mtPtr)), mtPtr));
+      B.CallInd(B.R(Fn, mtPtr), mtVoid, [Recv, Value]);
+    end
+    else
+      B.Call(ClassStem(AStmt.PropOwnerDesc) + '_' + CodegenMangle(AStmt.PropWriteInfo.WriteMethod),
+        mtVoid, [Recv, Value]);
+    DropTemps(Mark);
     Exit;
   end;
   if AStmt.IsClassVarWrite and (AStmt.ClassVarEmitName <> '') and (AStmt.ClassVarLhsType <> nil) and

@@ -994,9 +994,8 @@ begin
          not (P.ResolvedType is TOpenArrayTypeDesc) or
          not OpenElemReached(TOpenArrayTypeDesc(P.ResolvedType).ElementType) then
         Unsupported('open-array parameter ' + P.ParamName);
-      for J := 0 to ADecl.Params.Count - 1 do
-        if KindOf(TMethodParam(ADecl.Params.Items[J]).ResolvedType) in [vkFloat, vkF32] then
-          Unsupported('open-array parameter ' + P.ParamName + ' beside a float');
+      { its two words are two integer arguments one after the other; a
+        float beside them goes in its own registers }
       Continue;
     end;
     { an array of fixed size with nothing counted in it goes by its

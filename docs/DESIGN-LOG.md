@@ -2015,3 +2015,24 @@ Differences from upstream:
 
 - Tests: `recclos`, `caprec`, `nestclos`, `intfrec`, `intfstack`, `intfvals`, `intfcast`, `nestcap`, `weakloc`, `weakcap`; a unit test for the weak slot. 159 programs. `intfcast`, `intfrec`, `intfvals`, `nestcap` and `recclos` are left out of the debugger sessions: upstream shows a `Result` returned through an address as that address, and a record or an interface of the parent in a nested routine as an error or as the frame's bytes.
 - The four projects in `--mir-own` mode: 205 routines refused; 9 of the 65 builds complete.
+
+## 100. The order a call's arguments are evaluated in; open arrays of floats and records; a setter upstream did not lower (18 December 2026)
+
+Sixth step, and one correction to code that was already there.
+
+**The order of the arguments: a difference that had gone unseen.** The lowering evaluated a call's arguments in the order they are written. Upstream does not. Before anything else it evaluates, in their order, the arguments it has to keep until the call returns or build aside (`EmitArgHoist`): a list written for an open array, a record or an interface a call returns, an object or a dynamic array a call hands over, and any string that is not a literal, a constant or a plain variable of the routine. Only then the others, in their order. `Two(SayInt('a'), Name('n'), SayInt('b'))` runs `Name` first in upstream's build and ran it second here. No test program and neither of upstream's suites has two such arguments whose order shows, so every check passed; a probe written for the float lists (below) printed its lines in another order and showed it. The lowering follows upstream's order now, in direct calls, calls through a routine's address and calls through an interface (where the parameters are not known and upstream goes by the argument: every string that is not by reference). The test `argorder` prints the order for each kind of argument and of call, and when what the arguments made is given back.
+
+**Open arrays.**
+
+- A list of 32-bit floats written at the call goes in a block of the frame, like the lists of the other simple types.
+- A list of records is another thing: the semantic pass types it as a dynamic array, and upstream makes one (`_DynArraySetLength`), copies the records in and passes its elements. So does the lowering, with the same block allocated. Upstream gives the array back after the call only when the list is the call's one argument; with others beside it the array is lost. The lowering always gives it back: `openflt` frees two blocks more than upstream's build, declared in `tests/heap-differences.txt` and listed in UPSTREAM.md.
+- An open-array parameter beside float parameters was refused for no reason left standing: its two words are two integer arguments, and the floats have their own registers.
+
+**A property written from a unit that does not see its setter.** The semantic pass turns `Obj.Prop := V` into a call of the setter when it finds the setter's declaration. When the property's class is declared in a unit the writing unit reaches only through another one, it does not find it, and the statement arrives as a plain field write carrying the setter's name. Upstream's backend then makes the call itself: the value first (a string a call made is kept for the call), then the receiver (one a call handed over is kept until the statement ends), then the setter by its symbol, or through the vtable when it is virtual. The lowering does the same for string, object, integer and boolean values. Test: `tests/units/propunit.pas` with two units, run by `tests/own.sh` in both modes (the script now runs every program of `tests/units`, heap counts included).
+
+**Arguments by reference in a call through a routine's address.** The type of such a routine says only that a parameter is by reference, not whether `var` or `out`: the variable's address goes either way, as in a direct call. Test: `closvar`.
+
+**A procedure's local named `Result`** is a local like any other; the lowering took the name for the routine's result and left it without a place. Test: `locresult`.
+
+- Tests: `argorder`, `openflt`, `closvar`, `locresult`, `tests/units/propunit`. 163 programs.
+- The four projects in `--mir-own` mode: 131 routines refused; 11 of the 65 builds complete.
