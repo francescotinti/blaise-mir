@@ -589,9 +589,10 @@ begin
     Unsupported('assignment to ' + AStmt.Name + ', which is not a local');
   if AStmt.IsUnretainedLhs then
     Unsupported('assignment to an unretained variable');
-  if IsRefProc(V.Desc) and V.ByRef and (V.Fields <> '') and
+  if IsRefProc(V.Desc) and V.ByRef and ((V.Fields <> '') or V.RefParam) and
      ((AStmt.Expr is TNilLiteral) or (AStmt.Expr is TAnonMethodExpr) or
       (AStmt.Expr is TIdentExpr) or (AStmt.Expr is TFieldAccessExpr) or
+      (AStmt.Expr is TDerefExpr) or
       (AStmt.Expr is TFuncCallExpr) or (AStmt.Expr is TMethodCallExpr)) then
   begin
     { a closure variable of the routine: its two words }
@@ -1342,9 +1343,10 @@ var
   GetE, MoveN, Cur: TMethodDecl;
   CurT: TTypeDesc;
   Head, Body, Done: string;
-  IsRec, Raw, GlobRec: Boolean;
-  DestReg: Int;
+  IsRec, Raw, GlobRec, Clos: Boolean;
+  DestReg, Old: Int;
 begin
+  Clos := False;
   GetE := TMethodDecl(AStmt.GetEnumDecl);
   MoveN := TMethodDecl(AStmt.MoveNextDecl);
   Cur := TMethodDecl(AStmt.CurrentDecl);
@@ -1385,6 +1387,9 @@ begin
     Unsupported('for-in over an enumerator, into a variable that is not a local')
   else if (E = nil) or (E.Slot = '') or E.ByRef or (E.Desc = nil) or (E.Desc.Kind <> tyClass) then
     Unsupported('for-in over an enumerator that is not an object kept in a local')
+  else if IsRefProc(CurT) and (V <> nil) and IsRefProc(V.Desc) and V.ByRef and (V.Fields <> '') then
+    { closures, into a closure variable of the routine }
+    Clos := True
   else if (V <> nil) and (V.Desc <> nil) and (CurT <> nil) and
      ((KindOf(V.Desc) <> KindOf(CurT)) or (IsManaged(V.Desc) <> IsManaged(CurT))) then
     Unsupported('for-in over an enumerator whose current value, a ' + CurT.Name +
@@ -1448,6 +1453,22 @@ begin
     end;
     if (FRecDestReg >= 0) or (Res = nil) or (not Res.IsReg) or (Res.Reg <> DestReg) then
       Unsupported('for-in over an enumerator of a kind not covered');
+  end
+  else if Clos then
+  begin
+    { the call leaves its two words in the frame; the variable takes them,
+      and what it held is given up afterwards.  As upstream. }
+    FClosCall := False;
+    Res := LowerCall(Cur, FNoArgs, Cur.Name, ReadVar(E), Cur.VTableSlot >= 0);
+    if (Res = nil) or (not FClosCall) or (not Res.IsReg) then
+      Unsupported('for-in over an enumerator of a kind not covered');
+    FClosCall := False;
+    DestReg := B.Binary(moAdd, mtPtr, B.R(V.Reg, mtPtr), B.Imm(8, mtPtr));
+    Old := B.Load(mtPtr, B.R(DestReg, mtPtr));
+    B.Store(mtPtr, B.R(B.Load(mtPtr, Dup(Res)), mtPtr), B.R(V.Reg, mtPtr));
+    B.Store(mtPtr, B.R(B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, Dup(Res), B.Imm(8, mtPtr)),
+      mtPtr)), mtPtr), B.R(DestReg, mtPtr));
+    B.Release(akClass, B.R(Old, mtPtr));
   end
   else
   begin
@@ -1553,9 +1574,13 @@ var
   V, Idx, Mask: TLocal;
   ArrT, ElT: TTypeDesc;
   St, Value, Hit: TMirOperand;
-  Head, Body, Yes, Next, Done: string;
-  Low, Size: Int;
+  Head, Body, Yes, Next, Done, Flds, Kept: string;
+  Low, Size, HMark, Src: Int;
+  OV: TLocal;
+  Once, Agg: Boolean;
 begin
+  Kept := '';
+  HMark := 0;
   V := FindVar(AStmt.VarName);
   Idx := FindVar(AStmt.IdxVarName);
   if AStmt.VarIsGlobal or (V = nil) or V.IsConst or (V.Desc = nil) or
@@ -1602,11 +1627,17 @@ begin
   end
   else
   begin
-    if ExprMayCall(AStmt.CollExpr) then
-      Unsupported('for-in over an array a call gives');
-    if AStmt.IsArrayIter then
+    Once := ExprMayCall(AStmt.CollExpr);
+    if AStmt.IsOpenArrayIter then
     begin
-      if AStmt.CollExpr.ResolvedType.Kind <> tyStaticArray then
+      { an open-array parameter: where its elements start and its last
+        index are the routine's own }
+      OV := OpenArrayVar(AStmt.CollExpr);
+      ElT := TOpenArrayTypeDesc(AStmt.CollExpr.ResolvedType).ElementType;
+    end
+    else if AStmt.IsArrayIter then
+    begin
+      if Once or (AStmt.CollExpr.ResolvedType.Kind <> tyStaticArray) then
         Unsupported('for-in over an array of a kind not covered');
       ElT := ElemTypeOf(AStmt.CollExpr.ResolvedType);
     end
@@ -1614,9 +1645,25 @@ begin
     begin
       if AStmt.CollExpr.ResolvedType.Kind <> tyDynArray then
         Unsupported('for-in over an array of a kind not covered');
+      { an array a call returns is worked out once, kept for the loop and
+        given back after it, as upstream has it }
+      if Once and not ArcExprOwnsRef(AStmt.CollExpr) then
+        Unsupported('for-in over an array a call gives');
       ElT := ElemTypeOf(AStmt.CollExpr.ResolvedType);
     end;
-    if (ElT = nil) or (ElT.Kind in [tyRecord, tyStaticArray, tyInterface, tySet]) or
+    Agg := (ElT <> nil) and (ElT.Kind = tyRecord);
+    Flds := '';
+    if Agg then
+    begin
+      { a record is copied whole into the loop's variable: what it holds
+        gains a reference, what the variable held loses one }
+      if (V.Desc <> ElT) or (not V.ByRef) or (V.Slot <> '') or V.InEnv or V.HasPlace or
+         V.RefParam then
+        Unsupported('for-in over records into a variable that is not a record of the frame');
+      if not IsPlainRecord(ElT) then
+        Flds := RecordFields(ElT);
+    end
+    else if (ElT = nil) or (ElT.Kind in [tyStaticArray, tyInterface, tySet]) or
        (ElT.RawSize() > 8) or (KindOf(ElT) = vkNone) or IsMethodPtr(ElT) or IsRefProc(ElT) or
        (KindOf(V.Desc) <> KindOf(ElT)) or (IsManaged(V.Desc) <> IsManaged(ElT)) or
        (IsManaged(ElT) and not (ElT.Kind in [tyString, tyClass])) or
@@ -1626,23 +1673,44 @@ begin
     Low := 0;
     if AStmt.IsArrayIter then
       Low := AStmt.ArrayLow;
+    HMark := FHeld.Count;
+    Kept := '';
+    if Once then
+    begin
+      St := LowerExpr(AStmt.CollExpr);
+      if (not FOwned) or (St.Typ <> mtPtr) then
+        Unsupported('for-in over an array a call gives');
+      HoldTemp(St, AStmt.CollExpr.ResolvedType);
+      Kept := FHeld.Strings[HMark];
+    end;
     WriteVar(Idx, B.Imm(Low, mtI64), False, 'for-in');
     Jump(Head);
     StartBlock(Head);
-    if AStmt.IsArrayIter then
+    if AStmt.IsOpenArrayIter then
+      Branch(B.R(B.Compare(moICmp, mcSLe, ReadVar(Idx), B.R(OV.High, mtI64)), mtI8), Body, Done)
+    else if AStmt.IsArrayIter then
       Branch(B.R(B.Compare(moICmp, mcSLe, ReadVar(Idx), B.Imm(AStmt.ArrayHigh, mtI64)), mtI8),
         Body, Done)
     else
     begin
-      St := LowerExpr(AStmt.CollExpr);
-      if FOwned or (St.Typ <> mtPtr) then
-        Unsupported('for-in over an array a call gives');
+      if Kept <> '' then
+        St := SlotValue(Kept)
+      else
+      begin
+        St := LowerExpr(AStmt.CollExpr);
+        if FOwned or (St.Typ <> mtPtr) then
+          Unsupported('for-in over an array a call gives');
+      end;
       Branch(B.R(B.Compare(moICmp, mcSLt, ReadVar(Idx),
         B.R(B.Call('_DynArrayLength', mtI64, [St]), mtI64)), mtI8), Body, Done);
     end;
     StartBlock(Body);
-    if AStmt.IsArrayIter then
+    if AStmt.IsOpenArrayIter then
+      St := B.R(OV.Reg, mtPtr)
+    else if AStmt.IsArrayIter then
       St := ArrayStorage(AStmt.CollExpr, ArrT)
+    else if Kept <> '' then
+      St := SlotValue(Kept)
     else
     begin
       St := LowerExpr(AStmt.CollExpr);
@@ -1654,7 +1722,18 @@ begin
       Value := B.R(B.Binary(moSub, mtI64, Value, B.Imm(Low, mtI64)), mtI64);
     Value := B.R(B.Binary(moMul, mtI64, Value, B.Imm(Size, mtI64)), mtI64);
     St := B.R(B.Binary(moAdd, mtPtr, St, B.R(B.Convert(moBitcast, mtPtr, Value), mtPtr)), mtPtr);
-    WriteVar(V, LoadAt(St, ElT, 'for-in'), False, 'for-in');
+    if Agg then
+    begin
+      Src := B.Copy(mtPtr, St);
+      if Flds <> '' then
+      begin
+        RetainFields(Flds, Src);
+        ReleaseFields(Flds, V.Reg);
+      end;
+      B.Call('memcpy', mtVoid, [B.R(V.Reg, mtPtr), B.R(Src, mtPtr), B.Imm(Size, mtI64)]);
+    end
+    else
+      WriteVar(V, LoadAt(St, ElT, 'for-in'), False, 'for-in');
   end;
   FBreakTo.Add(Done);
   FContinueTo.Add(Next);
@@ -1668,6 +1747,8 @@ begin
     'for-in');
   Jump(Head);
   StartBlock(Done);
+  if Kept <> '' then
+    DropTemps(HMark);
 end;
 
 procedure TLowerStmt.LowerForInString(AStmt: TForInStmt);
@@ -1677,7 +1758,7 @@ var
   Len, Ch: Int;
   Head, HasLen, Test, Body, Next, Done: string;
 begin
-  if AStmt.IsSetIter or AStmt.IsArrayIter or AStmt.IsDynArrayIter then
+  if AStmt.IsSetIter or AStmt.IsArrayIter or AStmt.IsDynArrayIter or AStmt.IsOpenArrayIter then
   begin
     LowerForInIndexed(AStmt);
     Exit;
@@ -2707,6 +2788,22 @@ begin
       the place takes a reference and gives up the one it had.  A whole
       record is copied as into a variable: what its counted fields hold
       gains a reference, what the place's held loses one, then the bytes. }
+    if IsRefProc(TPointerWriteStmt(AStmt).BaseTy) and
+       ((TPointerWriteStmt(AStmt).ValExpr is TIdentExpr) or
+        (TPointerWriteStmt(AStmt).ValExpr is TFieldAccessExpr) or
+        (TPointerWriteStmt(AStmt).ValExpr is TDerefExpr)) then
+    begin
+      { a closure kept somewhere, written through a pointer: where it is
+        kept first, then the pointer; its environment gains a reference,
+        the one the place named loses one, then the two words }
+      FClosPre := ClosurePlace(TPointerWriteStmt(AStmt).ValExpr,
+        'closure written through a pointer from something that is not a variable or a field');
+      Addr := LowerExpr(TPointerWriteStmt(AStmt).PtrExpr);
+      if FOwned or (Addr.Typ <> mtPtr) or (not Addr.IsReg) then
+        Unsupported('write through something that is not a pointer');
+      AssignClosure(Addr.Reg, TPointerWriteStmt(AStmt).ValExpr, 0);
+      Exit;
+    end;
     if (TPointerWriteStmt(AStmt).BaseTy = nil) or
        ((TPointerWriteStmt(AStmt).BaseTy.Kind <> tyRecord) and
         (KindOf(TPointerWriteStmt(AStmt).BaseTy) = vkNone)) then
@@ -2735,6 +2832,22 @@ begin
     Cond := LowerCall(TMethodDecl(TInheritedCallStmt(AStmt).ResolvedMethod),
       TInheritedCallStmt(AStmt).Args, TInheritedCallStmt(AStmt).Name, SelfValue());
     DiscardResult(Cond, TMethodDecl(TInheritedCallStmt(AStmt).ResolvedMethod));
+  end
+  else if (AStmt is TExprCallStmt) and (TExprCallStmt(AStmt).Call is TIndirectFuncCallExpr) and
+          (TIndirectFuncCallExpr(TExprCallStmt(AStmt).Call).ResolvedProcType is TProceduralTypeDesc) and
+          ((TProceduralTypeDesc(TIndirectFuncCallExpr(TExprCallStmt(AStmt).Call).ResolvedProcType).ReturnType = nil) or
+           (TProceduralTypeDesc(TIndirectFuncCallExpr(TExprCallStmt(AStmt).Call).ResolvedProcType).ReturnType.Kind
+              in [tyString, tyClass, tyDynArray]) or
+           (not IsManaged(TProceduralTypeDesc(TIndirectFuncCallExpr(TExprCallStmt(AStmt).Call).ResolvedProcType).ReturnType) and
+            (KindOf(TProceduralTypeDesc(TIndirectFuncCallExpr(TExprCallStmt(AStmt).Call).ResolvedProcType).ReturnType)
+              in [vkInt, vkBool, vkPtr, vkFloat, vkF32]))) then
+  begin
+    { a call through an expression, as a statement: a counted result
+      nobody takes is given back }
+    Cond := LowerExpr(TExprCallStmt(AStmt).Call);
+    if (Cond <> nil) and FOwned then
+      B.Release(ArcKindOf(TProceduralTypeDesc(
+        TIndirectFuncCallExpr(TExprCallStmt(AStmt).Call).ResolvedProcType).ReturnType), Cond);
   end
   else if (AStmt is TExprCallStmt) and
           not (TExprCallStmt(AStmt).Call is TIndirectFuncCallExpr) then

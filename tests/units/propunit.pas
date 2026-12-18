@@ -1,7 +1,8 @@
 program propunit;
-{ A property written through its setter when the setter is declared in a
-  unit this one does not use: upstream keeps its own lowering of the write there (the
-  value first, then the receiver, then the call). }
+{ A property written through its setter, or read through its getter, when
+  the accessor is declared in a unit this one does not use: upstream keeps
+  its own lowering of the access there (for a write: the value first, then
+  the receiver, then the call). }
 uses SysUtils, pu.bar;
 type
   TTests = class
@@ -30,6 +31,22 @@ begin
   B.Replacement.Owner := nil;
   B.Fresh().Text := 'on a fresh one';
   WriteLn(B.Replacement.Text, ' ', B.Replacement.Count);
+  { getters }
+  if B.Replacement.Visible then
+    WriteLn('visible');
+  if not FBar.Field().Visible then
+    WriteLn('hidden');
+  WriteLn(B.Replacement.TextLength + 1);
+  WriteLn(B.Replacement.Title);
+  WriteLn(FBar.Replacement.Title + '!');
+  WriteLn(B.Fresh().Title);
+  WriteLn(B.Fresh().TextLength);
+  N := 0;
+  while (N < 3) and B.Replacement.Visible do
+    N := N + 1;
+  WriteLn(N);
+  WriteLn(B.Replacement.Peer.Title);
+  B.Replacement.Peer.Text := B.Replacement.Peer.Title;
 end;
 var
   T: TTests;

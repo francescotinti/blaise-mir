@@ -204,6 +204,7 @@ begin
     Index := TObjectList.Create(False);
     try
       Index.Add(AExpr.PropIndexExpr);
+      FGetterCall := True;
       Result := LowerMemberCall(AExpr.RecordName, AExpr.Base, Base,
         TMethodDecl(AExpr.PropReadDecl), Index, AExpr.FieldName);
     finally
@@ -211,9 +212,22 @@ begin
     end;
     Exit;
   end;
+  if (AExpr.PropRead <> nil) and (AExpr.PropReadDecl = nil) and
+     (AExpr.PropRead.ReadMethod <> '') and (AExpr.PropOwnerDesc <> nil) and
+     (AExpr.PropOwnerDesc.Kind = tyClass) and (AExpr.FieldInfo = nil) and (not AExpr.IsGlobal) then
+    Exit(LowerGetterByName(AExpr.RecordName, AExpr.Base, Base, AExpr.PropOwnerDesc,
+      AExpr.PropRead.ReadMethod, AExpr.PropAccessorVSlot, AExpr.ResolvedType));
   if AExpr.PropRead <> nil then
+  begin
+    { upstream goes by the slot the semantic pass found for the accessor,
+      not by the declaration: with none found (the class is declared in a
+      unit this one does not use) a virtual getter is called by its symbol }
+    FGetterStatic := (AExpr.PropReadDecl <> nil) and (AExpr.PropAccessorVSlot < 0) and
+      (TMethodDecl(AExpr.PropReadDecl).VTableSlot >= 0);
+    FGetterCall := True;
     Exit(LowerMemberCall(AExpr.RecordName, AExpr.Base, Base,
       TMethodDecl(AExpr.PropReadDecl), FNoArgs, AExpr.FieldName));
+  end;
   if AExpr.FieldInfo = nil then
     Unsupported('member ' + AExpr.FieldName + ' that is not a field');
   if AExpr.IsCharAccess or AExpr.IsArrayAccess or
@@ -318,18 +332,40 @@ begin
     FOwned := False;
     Exit(B.R(B.Compare(moICmp, Cond, B.R(B.Load(mtPtr, L), mtPtr), B.Imm(0, mtPtr)), mtI8));
   end;
+  if (AExpr.Op in [boEQ, boNE]) and IsRefProc(LT) and IsRefProc(RT) and
+     (((AExpr.Left is TDerefExpr) and (AExpr.Right is TIdentExpr)) or
+      ((AExpr.Left is TIdentExpr) and (AExpr.Right is TDerefExpr))) then
+  begin
+    { P^ = Value for closures: upstream compares where the two are kept,
+      not what they hold (so a list never finds a closure by IndexOf).
+      Followed as it is. }
+    L := ClosurePlace(AExpr.Left, 'closure compared');
+    R := ClosurePlace(AExpr.Right, 'closure compared');
+    if AExpr.Op = boEQ then
+      Cond := mcEq
+    else
+      Cond := mcNe;
+    FOwned := False;
+    Exit(B.R(B.Compare(moICmp, Cond, L, R), mtI8));
+  end;
   if (AExpr.Op in [boEQ, boNE]) and
-     ((IsIntf(LT) and (AExpr.Right is TNilLiteral)) or
+     ((IsIntf(LT) and ((AExpr.Right is TNilLiteral) or IsIntf(RT))) or
       (IsIntf(RT) and (AExpr.Left is TNilLiteral))) then
   begin
-    { an interface variable against nil: its first word, the object }
-    { a weak field's first word is read as any other's }
+    { interfaces are compared by their first word, the object; nil is no
+      object.  What a call returned is kept until the statement or the
+      condition is over (upstream: the statement), the left side first.
+      A weak field's first word is read as any other's. }
     FWeakIntfOk := True;
     try
-      if AExpr.Right is TNilLiteral then
-        IntfWords(AExpr.Left, '', False, nil, 'interface compared', WObj, WTab, WHeld)
+      if AExpr.Left is TNilLiteral then
+        L := B.Imm(0, mtPtr)
       else
-        IntfWords(AExpr.Right, '', False, nil, 'interface compared', WObj, WTab, WHeld);
+        L := IntfObject(AExpr.Left, 'interface compared');
+      if AExpr.Right is TNilLiteral then
+        R := B.Imm(0, mtPtr)
+      else
+        R := IntfObject(AExpr.Right, 'interface compared');
     finally
       FWeakIntfOk := False;
     end;
@@ -338,8 +374,7 @@ begin
     else
       Cond := mcNe;
     FOwned := False;
-    Exit(B.R(B.Compare(moICmp, Cond, B.R(B.Load(mtPtr, B.R(WObj, mtPtr)), mtPtr),
-      B.Imm(0, mtPtr)), mtI8));
+    Exit(B.R(B.Compare(moICmp, Cond, L, R), mtI8));
   end;
   if ((LT <> nil) and LT.IsFloat()) or ((RT <> nil) and RT.IsFloat()) then
   begin
@@ -899,6 +934,10 @@ begin
       Unsupported('open-array element read without its check');
     Arr := TOpenArrayTypeDesc(AExpr.StrExpr.ResolvedType).ElementType;
     Len := B.Binary(moMul, mtI64, Dup(Idx), B.Imm(Arr.RawSize(), mtI64));
+    if IsRefProc(Arr) then
+      { a closure is where its two words are }
+      Exit(B.R(B.Binary(moAdd, mtPtr, B.R(OV.Reg, mtPtr),
+        B.R(B.Convert(moBitcast, mtPtr, B.R(Len, mtI64)), mtPtr)), mtPtr));
     Exit(LoadAt(B.R(B.Binary(moAdd, mtPtr, B.R(OV.Reg, mtPtr),
       B.R(B.Convert(moBitcast, mtPtr, B.R(Len, mtI64)), mtPtr)), mtPtr), Arr, 'array element'));
   end;
@@ -1404,6 +1443,22 @@ begin
   else if (AExpr is TArrayLiteralExpr) and (AExpr.ResolvedType <> nil) and
           (AExpr.ResolvedType.Kind = tySet) and (KindOf(AExpr.ResolvedType) = vkInt) then
     Result := LowerSetLiteral(TArrayLiteralExpr(AExpr))
+  else if AExpr is TIndirectFuncCallExpr then
+  begin
+    { a call through an address an expression gives (a pointer cast to a
+      routine type): the address first, then the arguments, as upstream }
+    if (not (TIndirectFuncCallExpr(AExpr).ResolvedProcType is TProceduralTypeDesc)) or
+       TProceduralTypeDesc(TIndirectFuncCallExpr(AExpr).ResolvedProcType).IsMethodPtr or
+       TProceduralTypeDesc(TIndirectFuncCallExpr(AExpr).ResolvedProcType).IsReference then
+      Unsupported('call through an expression that is not a plain routine address');
+    Inner := LowerExpr(TIndirectFuncCallExpr(AExpr).CalleeExpr);
+    if FOwned or (Inner = nil) or (Inner.Typ <> mtPtr) then
+      Unsupported('call through an expression that is not a plain routine address');
+    FCalleeReg := B.Copy(mtPtr, Inner);
+    Result := LowerIndirectCall(TIndirectFuncCallExpr(AExpr).ResolvedProcType, 'an expression',
+      False, TIndirectFuncCallExpr(AExpr).Args);
+    Owned := FCallOwned;
+  end
   else if AExpr is TDerefExpr then
   begin
     { P^: what a typed pointer points at, read at its type's width.  A
@@ -1470,7 +1525,11 @@ begin
   { A second opinion on who owns a managed value: upstream's own rule.  A
     string the runtime made is the one case it calls unowned, and there the
     reference is the one FreshString took. }
+  { (What an inherited call returns upstream takes for borrowed, so it takes
+    a reference more and never gives it back: here it is owned, as what
+    any other call returns.) }
   if IsManaged(AExpr.ResolvedType) and (Result.Typ = mtPtr) and
+     (not ((AExpr is TInheritedCallExpr) and Owned)) and
      ((Owned and not Fresh) <> ArcExprOwnsRef(AExpr)) then
   begin
     Lbl := AExpr.ClassName;
