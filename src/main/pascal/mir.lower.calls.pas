@@ -1276,7 +1276,7 @@ var
   Ops: TObjectList;
   I, Reg, Mark, RMark, VT, Fn, SelfAt: Int;
   Op: TMirOperand;
-  Want, Ret: TMirType;
+  Want, Ret, RLo, RHi: TMirType;
   RecRet, RecSret, IntfRet, PinPlain: Boolean;
   CDest: Int;
   OAData, OAHigh: TMirOperand;
@@ -1498,7 +1498,12 @@ begin
       Ops.Insert(SelfAt, ASelf);
     end;
     Ret := mtVoid;
-    if (RecRet and not RecSret) or IsRefProc(ADecl.ResolvedReturnType) then
+    if RecRet and not RecSret then
+    begin
+      RecordResultWords(ADecl.ResolvedReturnType, RLo, RHi);
+      Ret := RecordResultType(RLo);
+    end
+    else if IsRefProc(ADecl.ResolvedReturnType) then
       Ret := mtI64
     else if (ADecl.ResolvedReturnType <> nil) and (not RecRet) and not IntfRet then
       Ret := OwnedType(ADecl.ResolvedReturnType, 'result');
@@ -1511,15 +1516,8 @@ begin
     end
     else
       Reg := B.CallList(MirRoutineSymbol(ADecl), Ret, Ops);
-    if RecRet and (not RecSret) and (ADecl.ResolvedReturnType.RawSize() = 16) then
-    begin
-      VT := B.CallHi();
-      B.Store(mtI64, B.R(Reg, mtI64), B.R(Dest, mtPtr));
-      B.Store(mtI64, B.R(VT, mtI64),
-        B.R(B.Binary(moAdd, mtPtr, B.R(Dest, mtPtr), B.Imm(8, mtPtr)), mtPtr));
-    end
-    else if RecRet and not RecSret then
-      B.Store(mtI64, B.R(Reg, mtI64), B.R(Dest, mtPtr));
+    if RecRet and not RecSret then
+      StoreRecordResult(ADecl.ResolvedReturnType, Dest, Reg);
     CDest := -1;
     if IsRefProc(ADecl.ResolvedReturnType) then
     begin
@@ -2173,10 +2171,13 @@ begin
     Exit;
   end;
   if (not ACall.IsTypeCast) and ((Name = 'trunc') or (Name = 'round')) and
-     (ACall.Args.Count = 1) and (ArgType <> nil) and (ArgType.Kind = tyDouble) and
+     (ACall.Args.Count = 1) and (ArgType <> nil) and (ArgType.Kind in [tyDouble, tySingle]) and
      (KindOf(ACall.ResolvedType) = vkInt) and (ByteSizeOf(ACall.ResolvedType) = 8) then
   begin
-    { towards zero, or to the nearest with ties to even }
+    { towards zero, or to the nearest with ties to even.  A 32-bit float
+      is widened first, which changes nothing: every one of them is a
+      64-bit float too, so the integer is the one upstream's 32-bit
+      conversion gives }
     Arg := LowerFloat(TASTExpr(ACall.Args.Items[0]), ACall.Name);
     if Name = 'trunc' then
       Exit(B.R(B.Convert(moFPToSI, mtI64, Arg), mtI64));
@@ -2363,6 +2364,16 @@ begin
     AFresh := True;
     Exit;
   end;
+  if IsBuiltinCall(ACall, 'SetCurrentDir') and (ACall.Args.Count = 1) and
+     (ArgType <> nil) and (ArgType.Kind = tyString) then
+  begin
+    { the runtime's routine; a string made for the call is released after
+      it, as upstream does (EmitBuiltinStrCall1) }
+    Arg := StringOperand(TASTExpr(ACall.Args.Items[0]));
+    Result := B.R(B.Call('_SetCurrentDir', mtI8, [Arg]), mtI8);
+    DropTemps(Mark);
+    Exit;
+  end;
   if IsBuiltinCall(ACall, 'FileAge') and (ACall.Args.Count = 1) and
      (ArgType <> nil) and (ArgType.Kind = tyString) then
   begin
@@ -2370,6 +2381,20 @@ begin
     Result := B.R(B.Call('_FileAge', mtI64, [Arg]), mtI64);
     DropTemps(Mark);
     Exit;
+  end;
+  if (IsBuiltinCall(ACall, 'Abs') or IsBuiltinCall(ACall, 'Sqrt')) and (ACall.Args.Count = 1) and
+     (ArgType <> nil) and (ArgType.Kind = tySingle) then
+  begin
+    { of a 32-bit float: widened, worked out and narrowed.  That is what
+      upstream does for Abs; for Sqrt it has the 32-bit instruction, whose
+      result is this one (a square root rounded to 53 bits and then to 24
+      is the root rounded to 24) }
+    Arg := LowerFloat(TASTExpr(ACall.Args.Items[0]), ACall.Name);
+    if IsBuiltinCall(ACall, 'Abs') then
+      Arg := B.R(B.Call('_BlaiseFabs', mtF64, [Arg]), mtF64)
+    else
+      Arg := B.R(B.Convert(moFSqrt, mtF64, Arg), mtF64);
+    Exit(B.R(B.Convert(moFPTrunc, mtF32, Arg), mtF32));
   end;
   if IsBuiltinCall(ACall, 'Abs') and (ACall.Args.Count = 1) and
      (ArgType <> nil) and (ArgType.Kind = tyDouble) then

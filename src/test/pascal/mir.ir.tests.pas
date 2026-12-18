@@ -62,6 +62,8 @@ type
     procedure TestLineMarkerRoundTrips;
     procedure TestThreadAddressRoundTrips;
     procedure TestFloatInstructionsRoundTrip;
+    procedure TestTwoWordResultsOfEitherClassRoundTrip;
+    procedure TestSecondWordMustFollowACall;
     procedure TestTryNeedsAnExceptionFrameSlot;
     procedure TestRegisterAssignedInATryBodyIsNotAssignedInItsHandler;
   end;
@@ -847,6 +849,61 @@ begin
   AssertEquals(Norm(SRC), Norm(MirModuleText(M)));
   AssertEquals('', Errors(SRC));
   M.Free();
+end;
+
+{ A result of two words, each an integer or a float: the call's second
+  word is read by callhi at its type, and ret names the second's type when
+  it is not the first's. }
+procedure TMirIrTests.TestTwoWordResultsOfEitherClassRoundTrip;
+const
+  SRC = '''
+    func @II(%0: i64): i64 {
+    entry:
+      %1 = call i64 @G(i64 %0)
+      %2 = callhi
+      ret i64 %1, %2
+    }
+
+    func @FF(%0: f64): f64 {
+    entry:
+      %1 = call f64 @G(f64 %0)
+      %2 = callhi f64
+      ret f64 %1, %2
+    }
+
+    func @IF(%0: f64): i64 {
+    entry:
+      %1 = call i64 @G(f64 %0)
+      %2 = callhi f64
+      ret i64 %1, f64 %2
+    }
+
+    func @FI(%0: i64): f64 {
+    entry:
+      %1 = call f64 @G(i64 %0)
+      %2 = callhi
+      ret f64 %1, i64 %2
+    }
+    ''';
+var
+  M: TMirModule;
+begin
+  M := ParseMirModule(SRC);
+  AssertEquals(Norm(SRC), Norm(MirModuleText(M)));
+  M.Free();
+end;
+
+procedure TMirIrTests.TestSecondWordMustFollowACall;
+begin
+  AssertRejects('func @F, block entry: callhi does not follow a call that returns i64 or f64', '''
+    func @F(%0: i64): i64 {
+    entry:
+      %1 = call i64 @G(i64 %0)
+      %2 = add i64 %1, %0
+      %3 = callhi f64
+      ret i64 %2
+    }
+    ''');
 end;
 
 procedure TMirIrTests.TestLineMarkerRoundTrips;

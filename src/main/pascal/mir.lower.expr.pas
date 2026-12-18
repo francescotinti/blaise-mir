@@ -27,6 +27,8 @@ type
     function LowerFloat(AExpr: TASTExpr; const AWhat: string): TMirOperand; override;
     function LowerValueOf(AExpr: TASTExpr; ADest: TTypeDesc): TMirOperand; override;
     function LowerFloatBinary(AExpr: TBinaryExpr): TMirOperand;
+    function LowerSingle(AExpr: TASTExpr; const AWhat: string): TMirOperand;
+    function LowerSingleBinary(AExpr: TBinaryExpr): TMirOperand;
     function LowerCondition(AExpr: TASTExpr): TMirOperand;
     function IsFieldPlace(AExpr: TASTExpr): Boolean; override;
     function LowerBigSet(AExpr: TASTExpr; AType: TTypeDesc = nil): TMirOperand;
@@ -494,11 +496,16 @@ var
   Narrow32: Boolean;
 begin
   Result := nil;
+  { an operator a record declares: the semantic pass has written the call
+    to it, with the two sides as its arguments }
   if AExpr.LoweredCall <> nil then
-    Unsupported('overloaded operator');
+    Exit(LowerExpr(AExpr.LoweredCall));
   if (AExpr.ResolvedType <> nil) and (AExpr.ResolvedType.Kind = tyDouble) and
      (AExpr.Op in [boAdd, boSub, boMul, boSlash, boMod]) then
     Exit(LowerFloatBinary(AExpr));
+  if (AExpr.ResolvedType <> nil) and (AExpr.ResolvedType.Kind = tySingle) and
+     (AExpr.Op in [boAdd, boSub, boMul, boSlash, boMod]) then
+    Exit(LowerSingleBinary(AExpr));
   if (AExpr.Left.ResolvedType <> nil) and (AExpr.Left.ResolvedType.Kind = tySet) then
   begin
     { sets of up to 64 members are masks: union, difference and
@@ -1404,13 +1411,20 @@ begin
   else if AExpr is TNegExpr then
   begin
     if TNegExpr(AExpr).LoweredCall <> nil then
-      Unsupported('overloaded operator');
+      Exit(LowerExpr(TNegExpr(AExpr).LoweredCall));
     if (AExpr.ResolvedType <> nil) and AExpr.ResolvedType.IsFloat() then
     begin
       { the sign bit turned, as upstream turns it: -0.0 and a NaN's sign
         come out as the processor's own negation would not give them }
+      if AExpr.ResolvedType.Kind = tySingle then
+      begin
+        Inner := LowerSingle(TNegExpr(AExpr).Expr, 'negation');
+        Inner := B.R(B.Convert(moBitcast, mtI32, Inner), mtI32);
+        Inner := B.R(B.Binary(moXor, mtI32, Inner, B.Imm(-2147483647 - 1, mtI32)), mtI32);
+        Exit(B.R(B.Convert(moBitcast, mtF32, Inner), mtF32));
+      end;
       if AExpr.ResolvedType.Kind <> tyDouble then
-        Unsupported('negation of a 32-bit float');
+        Unsupported('negation of a float that is neither 32 nor 64 bits');
       Inner := LowerFloat(TNegExpr(AExpr).Expr, 'negation');
       Inner := B.R(B.Convert(moBitcast, mtI64, Inner), mtI64);
       Inner := B.R(B.Binary(moXor, mtI64, Inner, B.Imm(-9223372036854775807 - 1, mtI64)), mtI64);
@@ -1528,6 +1542,48 @@ begin
     boSlash: Result := B.R(B.Binary(moFDiv, mtF64, L, R), mtF64);
   else
     Result := B.R(B.Call('_BlaiseFMod', mtF64, [L, R]), mtF64);
+  end;
+  FOwned := False;
+end;
+
+{ AExpr as a 32-bit float: one that is so already, or a 64-bit float or an
+  integer narrowed, as upstream narrows an operand to the width of the
+  operation (EmitXmm0WidthAdjust). }
+function TLowerExpr.LowerSingle(AExpr: TASTExpr; const AWhat: string): TMirOperand;
+begin
+  if (AExpr.ResolvedType <> nil) and (AExpr.ResolvedType.Kind = tySingle) and
+     not (AExpr is TIntLiteral) then
+  begin
+    Result := LowerExpr(AExpr);
+    if FOwned or (Result.Typ <> mtF32) then
+      Unsupported(AWhat + ' that is not a 32-bit float');
+    Exit;
+  end;
+  Result := B.R(B.Convert(moFPTrunc, mtF32, LowerFloat(AExpr, AWhat)), mtF32);
+  FOwned := False;
+end;
+
+{ + - * / and mod whose result is a 32-bit float: worked out at 32 bits,
+  as upstream has it, each side narrowed first when it is wider.  mod is
+  the runtime's, which works at 64. }
+function TLowerExpr.LowerSingleBinary(AExpr: TBinaryExpr): TMirOperand;
+var
+  L, R: TMirOperand;
+begin
+  L := LowerSingle(AExpr.Left, 'float operand');
+  R := LowerSingle(AExpr.Right, 'float operand');
+  case AExpr.Op of
+    boAdd:   Result := B.R(B.Binary(moFAdd, mtF32, L, R), mtF32);
+    boSub:   Result := B.R(B.Binary(moFSub, mtF32, L, R), mtF32);
+    boMul:   Result := B.R(B.Binary(moFMul, mtF32, L, R), mtF32);
+    boSlash: Result := B.R(B.Binary(moFDiv, mtF32, L, R), mtF32);
+  else
+    begin
+      L := B.R(B.Convert(moFPExt, mtF64, L), mtF64);
+      R := B.R(B.Convert(moFPExt, mtF64, R), mtF64);
+      Result := B.R(B.Convert(moFPTrunc, mtF32,
+        B.R(B.Call('_BlaiseFMod', mtF64, [L, R]), mtF64)), mtF32);
+    end;
   end;
   FOwned := False;
 end;

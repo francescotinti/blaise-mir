@@ -197,6 +197,9 @@ type
     function OwnedType(AType: TTypeDesc; const AWhat: string): TMirType;
     procedure CheckSignature(ADecl: TMethodDecl; AIsCallee: Boolean);
     function RecordResultBySret(AType: TTypeDesc): Boolean;
+    procedure RecordResultWords(AType: TTypeDesc; out ALo, AHi: TMirType);
+    function LoadRecordResult(AType: TTypeDesc; APlace: Int; out AHi: TMirOperand): TMirOperand;
+    procedure StoreRecordResult(AType: TTypeDesc; APlace, ALo: Int);
     function RecordFields(AType: TTypeDesc): string;
     procedure AddRecordFields(AType: TTypeDesc; ABase: Int; var AList: string);
     procedure RetainFields(const AFields: string; AAddr: Int);
@@ -274,6 +277,7 @@ type
 { The assembly symbol of a routine, as the upstream backend names it. }
 function MirRoutineSymbol(ADecl: TMethodDecl): string;
 function KindOf(AType: TTypeDesc): TValKind;
+function RecordResultType(ALo: TMirType): TMirType;
 function IsPlainRecord(AType: TTypeDesc): Boolean;
 function IsMethodPtr(AType: TTypeDesc): Boolean;
 function IsIntf(AType: TTypeDesc): Boolean;
@@ -810,10 +814,6 @@ var
   I, J: Int;
   P: TMethodParam;
 begin
-  { a record's method takes the record's address as its Self; an operator
-    is called by a name of upstream's own }
-  if (ADecl.OwnerTypeName <> '') and ADecl.IsOperator then
-    Unsupported('operator of ' + ADecl.OwnerTypeName);
   if (ADecl.TypeParams <> nil) or (ADecl.OwnerTypeParams <> nil) then
     Unsupported('generic routine ' + ADecl.Name);
   { A routine written elsewhere is called like any other on this target,
@@ -1132,13 +1132,102 @@ begin
   C := RecretClassify(TRecordTypeDesc(AType));
   if C = rcSret then
     Exit(True);
-  if (C = rcInt1) and (AType.RawSize() = 8) then
+  if (C = rcInt1) and (AType.RawSize() in [1, 2, 4, 8]) then
+    Exit(False);
+  if (C = rcSSE1) and (AType.RawSize() in [4, 8]) then
     Exit(False);
   { two words in two registers.  Upstream moves sixteen bytes whatever the
     record's size, so only one that fills them }
-  if (C = rcInt2) and (AType.RawSize() = 16) then
+  if (C in [rcInt2, rcSSE2, rcIntSSE, rcSSEInt]) and (AType.RawSize() = 16) then
     Exit(False);
   Unsupported('result of record type ' + AType.Name + ', returned in registers');
+end;
+
+{ What a record that comes back in registers is there, as upstream has it
+  (EmitRecordReturnEpilogue): ALo the first word as it lies in memory, an
+  integer of 1, 2, 4 or 8 bytes in %rax or a float of 4 or 8 in %xmm0; AHi
+  the second word, an integer or a float in the next register of its class,
+  or mtVoid when the record is one word. }
+procedure TLowerBase.RecordResultWords(AType: TTypeDesc; out ALo, AHi: TMirType);
+begin
+  ALo := mtI64;
+  AHi := mtVoid;
+  case RecretClassify(TRecordTypeDesc(AType)) of
+    rcInt1:
+      case AType.RawSize() of
+        1: ALo := mtI8;
+        2: ALo := mtI16;
+        4: ALo := mtI32;
+      end;
+    rcSSE1:
+      if AType.RawSize() = 4 then
+        ALo := mtF32
+      else
+        ALo := mtF64;
+    rcInt2:
+      AHi := mtI64;
+    rcSSE2:
+      begin
+        ALo := mtF64;
+        AHi := mtF64;
+      end;
+    rcIntSSE:
+      AHi := mtF64;
+    rcSSEInt:
+      begin
+        ALo := mtF64;
+        AHi := mtI64;
+      end;
+  end;
+end;
+
+{ The words of the record at APlace, as a routine returns them: the first
+  is the result (an integer narrower than a word widened with zeros), AHi
+  the second or nil. }
+function TLowerBase.LoadRecordResult(AType: TTypeDesc; APlace: Int; out AHi: TMirOperand): TMirOperand;
+var
+  Lo, Hi: TMirType;
+  V: Int;
+begin
+  RecordResultWords(AType, Lo, Hi);
+  AHi := nil;
+  V := B.Load(Lo, B.R(APlace, mtPtr));
+  if Lo in [mtI8, mtI16, mtI32] then
+    Result := B.R(B.Convert(moZExt, mtI64, B.R(V, Lo)), mtI64)
+  else
+    Result := B.R(V, Lo);
+  if Hi <> mtVoid then
+    AHi := B.R(B.Load(Hi, B.R(B.Binary(moAdd, mtPtr, B.R(APlace, mtPtr), B.Imm(8, mtPtr)),
+      mtPtr)), Hi);
+end;
+
+{ The record a call has just returned in registers, written at APlace: ALo
+  is the call's result.  Nothing may come between the call and this. }
+procedure TLowerBase.StoreRecordResult(AType: TTypeDesc; APlace, ALo: Int);
+var
+  Lo, Hi: TMirType;
+  H: Int;
+begin
+  RecordResultWords(AType, Lo, Hi);
+  H := -1;
+  if Hi <> mtVoid then
+    H := B.CallHi(Hi);
+  if Lo in [mtI8, mtI16, mtI32] then
+    B.Store(Lo, B.R(B.Convert(moTrunc, Lo, B.R(ALo, mtI64)), Lo), B.R(APlace, mtPtr))
+  else
+    B.Store(Lo, B.R(ALo, Lo), B.R(APlace, mtPtr));
+  if Hi <> mtVoid then
+    B.Store(Hi, B.R(H, Hi),
+      B.R(B.Binary(moAdd, mtPtr, B.R(APlace, mtPtr), B.Imm(8, mtPtr)), mtPtr));
+end;
+
+{ The type of the value such a call yields. }
+function RecordResultType(ALo: TMirType): TMirType;
+begin
+  if ALo in [mtI8, mtI16, mtI32] then
+    Result := mtI64
+  else
+    Result := ALo;
 end;
 
 function TLowerBase.NewLabel(const ABase: string): string;

@@ -86,7 +86,7 @@ type
     { the two words of a result that comes back in two registers }
     procedure Ret2(ALo, AHi: TMirOperand);
     { the second word of the result of the call just made }
-    function CallHi: Int;
+    function CallHi(ATyp: TMirType = mtI64): Int;
     procedure RetVoid;
     procedure Unreachable;
     procedure Line(ALine: Int);
@@ -461,14 +461,14 @@ procedure TMirBuilder.Ret2(ALo, AHi: TMirOperand);
 var
   I: TMirInstr;
 begin
-  I := Emit(moRet, mtI64, False);
+  I := Emit(moRet, ALo.Typ, False);
   I.Args.Add(ALo);
   I.Args.Add(AHi);
 end;
 
-function TMirBuilder.CallHi: Int;
+function TMirBuilder.CallHi(ATyp: TMirType = mtI64): Int;
 begin
-  Result := Emit(moCallHi, mtI64, True).Dest;
+  Result := Emit(moCallHi, ATyp, True).Dest;
 end;
 
 procedure TMirBuilder.RetVoid;

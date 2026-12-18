@@ -59,6 +59,8 @@ type
     FUses: array of Int;          { how many times each register is read }
     FNext: string;                { the block emitted after this one, '' for none }
     FInRax: Int;                  { the register whose value rax holds, or -1 }
+    FNextHi: TMirType;            { the type of the callhi that follows the instruction, or mtVoid }
+    FCallFloat: Boolean;          { the call just made left its first word in %xmm0 }
     FPendReg: Int;                { a transient register not computed yet, or -1 }
     FPend: string;                { the address expression that is its value }
     FMarkers: Int;
@@ -638,6 +640,24 @@ end;
 { Left in %xmm1 and right in %xmm0, as upstream has them. }
 procedure TEmitter.EmitFloatBinary(AInstr: TMirInstr);
 begin
+  if AInstr.Typ = mtF32 then
+  begin
+    { at 32 bits, as upstream works two 32-bit floats out }
+    ToXmm(AInstr.Arg(0), '%xmm1');
+    ToXmm(AInstr.Arg(1), '%xmm0');
+    case AInstr.Op of
+      moFAdd: Ins('addss %xmm0, %xmm1');
+      moFSub: Ins('subss %xmm0, %xmm1');
+      moFMul: Ins('mulss %xmm0, %xmm1');
+    else
+      Ins('divss %xmm0, %xmm1');
+    end;
+    Ins('movaps %xmm1, %xmm0');
+    Ins('movd %xmm0, %eax');
+    FInRax := -1;
+    StoreDest(AInstr);
+    Exit;
+  end;
   if AInstr.Typ <> mtF64 then
     Unsupported('arithmetic on ' + MirTypeName(AInstr.Typ));
   ToXmm(AInstr.Arg(0), '%xmm1');
@@ -839,9 +859,12 @@ begin
     else
       Ins('callq ' + AInstr.Sym);
     FInRax := -1;
+    FCallFloat := MirIsFloat(AInstr.Typ);
     if AInstr.Dest >= 0 then
     begin
       CheckType(AInstr.Typ);
+      if FCallFloat and (FNextHi = mtI64) then
+        Ins('movq %rax, %rdx');
       if AInstr.Typ = mtF64 then
         Ins('movq %xmm0, %rax')
       else if AInstr.Typ = mtF32 then
@@ -876,9 +899,14 @@ begin
   if OnStack > 0 then
     Ins('addq $' + IntToStr(OnStack) + ', %rsp');
   FInRax := -1;
+  FCallFloat := MirIsFloat(AInstr.Typ);
   if AInstr.Dest >= 0 then
   begin
     CheckType(AInstr.Typ);
+    { a second word that came in %rax, behind a first in %xmm0, is kept
+      where a callhi looks for it }
+    if FCallFloat and (FNextHi = mtI64) then
+      Ins('movq %rax, %rdx');
     if AInstr.Typ = mtF64 then
       Ins('movq %xmm0, %rax')
     else if AInstr.Typ = mtF32 then
@@ -963,8 +991,15 @@ begin
       moCallHi:
         begin
           { the call before it left the first word at home, which moved
-            nothing else }
-          Ins('movq %rdx, %rax');
+            nothing else.  The second word is in the next register of its
+            class: %rdx behind %rax and %xmm1 behind %xmm0, or the first of
+            the other class (which the call moved to %rdx when it was %rax) }
+          if not MirIsFloat(AInstr.Typ) then
+            Ins('movq %rdx, %rax')
+          else if FCallFloat then
+            Ins('movq %xmm1, %rax')
+          else
+            Ins('movq %xmm0, %rax');
           FInRax := -1;
           StoreDest(AInstr);
         end;
@@ -1061,6 +1096,35 @@ begin
         end;
       moRet:
         begin
+          if (AInstr.Args.Count = 2) and
+             (MirIsFloat(AInstr.Arg(0).Typ) or MirIsFloat(AInstr.Arg(1).Typ)) then
+          begin
+            { two words of which one at least is a float: each in the
+              first free register of its class }
+            if not MirIsFloat(AInstr.Arg(0).Typ) then
+            begin
+              LoadTo(AInstr.Arg(1), '%rax');
+              Ins('movq %rax, %xmm0');
+              FInRax := -1;
+              LoadTo(AInstr.Arg(0), '%rax');
+            end
+            else
+            begin
+              if MirIsFloat(AInstr.Arg(1).Typ) then
+              begin
+                LoadTo(AInstr.Arg(1), '%rax');
+                Ins('movq %rax, %xmm1');
+                FInRax := -1;
+              end;
+              LoadTo(AInstr.Arg(0), '%rax');
+              Ins('movq %rax, %xmm0');
+              FInRax := -1;
+              if not MirIsFloat(AInstr.Arg(1).Typ) then
+                LoadTo(AInstr.Arg(1), '%rax');
+            end;
+          end
+          else
+          begin
           if AInstr.Args.Count = 2 then
             LoadTo(AInstr.Arg(1), '%rdx');
           if AInstr.Args.Count > 0 then
@@ -1068,6 +1132,7 @@ begin
             LoadTo(AInstr.Arg(0), '%rax');
             if MirIsFloat(AInstr.Arg(0).Typ) then
               Ins('movq %rax, %xmm0');
+          end;
           end;
           for I := 0 to FHomes.MachineUsed - 1 do
             Ins('movq ' + IntToStr(-8 * (I + 1)) + '(%rbp), ' + MachineReg(I));
@@ -1520,6 +1585,9 @@ begin
           Continue;
         end;
       end;
+      FNextHi := mtVoid;
+      if (J + 1 < Blk.Instrs.Count) and (Blk.Instr(J + 1).Op = moCallHi) then
+        FNextHi := Blk.Instr(J + 1).Typ;
       EmitInstr(Ins1);
       J := J + 1;
     end;
