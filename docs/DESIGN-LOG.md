@@ -2291,3 +2291,24 @@ What the move asked of this project:
 Checked: the chain plain and with `BLAISE_MIR_OPT=1`, 46 lines `ok` each, no `FAIL`; the four projects rebuilt with upstream's new compiler (65 of 65) and with blaise-mir plain and optimised (65 of 65 each), their ten test runners printing the same in the three builds. Code of the 65 programs: upstream 104,873,242 bytes, `--mir-own` 105,299,359, optimised 72,356,322.
 
 One thing learnt on the way: the upstream compiler the checks compare against has to be built the way `pasbuild` builds it. Built with `--rtl-src` it is a different file, and "the compiler rebuilds upstream's compiler identically" fails although nothing is wrong.
+
+## 112. Upstream's new test programs, and two forms they brought (18 December 2026)
+
+The commits between the two pins add or change 24 test files. The 66 whole programs in the added lines were taken out and each built four ways: upstream, hybrid, `--mir-own`, `--mir-own --mir-opt`; output, exit code and heap counts compared.
+
+- 20 are not programs upstream compiles on their own (they are there to be refused, or need a second unit).
+- 17 are the same in the four builds.
+- 26 stop in `--mir-own` with a routine refused; hybrid builds them, with upstream's body for that routine. None of them is a routine that was lowered before the move: of these programs, the ones the old upstream compiled were refused by the old pair too, for the same reasons; the others use what upstream has just added. The reasons, by family: a closure that shares a record or an array of its routine; a routine that declares types of its own; a static array passed or returned by value; the address of a byte of a string that is a record's field (`@R.S[I]`); a class-level array constant; an array constant or an element write in the program's own block; `SingleToStr`. They are listed in STATUS.md.
+- 1 stops in `--mir-own` at the data: a table of constants of an enumeration its routine declares.
+- 1 differs only in the program's own name inside an error message that upstream's build prints too.
+- 1 linked into a program that could not start, and showed a gap older than the move (below).
+
+Two forms were added.
+
+**An array constant given to a dynamic array** (upstream `e1413426`). The semantic pass wraps the constant in a call no source can write, `__ArrayConstCopy(C)`; upstream's backend turns it into `_DynArrayFromElems(data, count, element size, hook)`, whose result is owned as a function's is. The lowering does the same, with the hook `DynElemHook` gives for the element type. Program `arrconst.pas`: assignments, value and const arguments, results, a record's field, strings and integers, a loop; the constant is unchanged after each.
+
+**Generic routines that are no methods** (`function Pick<T>(const V: T): T`). Their instances are in `GenericFuncInstances` of the program and of each unit, which the driver never walked: in hybrid mode the instance kept upstream's body unnoticed (`unmet` in the report); in `--mir-own` mode the call was left pointing at a symbol nobody defined, and the linker, taking it for a C routine, wrote a program the loader refused. Nothing in the compiler, the standard library or the projects uses one, which is how it went unseen. `MirFuncInstances` now lowers each instance once in the module, after the unit's other routines as upstream writes them, with the declaring unit as its scope. Program `genfuncs.pas`: records, strings, integers and objects through four generic routines.
+
+In a debugger `genfuncs` shows a known difference, declared in `tests/debug.sh` with the others of its kind: upstream does not clear a small record's `Result` before its first assignment, so `pdr` prints what the frame held.
+
+Checked: the chain plain and with `BLAISE_MIR_OPT=1`; all steps passed but the debugger's on `genfuncs`, for the reason above; that step, run again in both modes with the difference declared, passes (188 programs, 140 sessions compared). The compiler: 4408 routines through the IR, none kept. The four projects were rebuilt with these sources in both modes (65 of 65) and their tests print what upstream's builds print.

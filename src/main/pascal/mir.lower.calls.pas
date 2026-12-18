@@ -2349,10 +2349,39 @@ var
   Fresh: Boolean;
   RA, RB, RC: TMirOperand;
   RMark: Int;
+  CSrc: TASTExpr;
+  CArr, CElem: TTypeDesc;
+  CHook: string;
 begin
   FCallFresh := False;
   Result := nil;
   FCallOwned := False;
+  if IsArrayConstCopy(ACall) then
+  begin
+    { an array constant given to a dynamic array (upstream e1413426): a new
+      array holding a copy of the constant's elements, owned as a
+      function's result is }
+    CSrc := TASTExpr(ACall.Args.Items[0]);
+    if (CSrc.ResolvedType = nil) or (CSrc.ResolvedType.Kind <> tyStaticArray) or
+       (ACall.ResolvedType = nil) or (ACall.ResolvedType.Kind <> tyDynArray) then
+      Unsupported('copy of an array constant of a kind not covered');
+    CElem := ElemTypeOf(ACall.ResolvedType);
+    if CElem = nil then
+      Unsupported('copy of an array constant of a kind not covered');
+    CHook := DynElemHook(CElem);
+    if CHook = '?' then
+      Unsupported('copy of an array constant of ' + CElem.Name);
+    RA := ArrayStorage(CSrc, CArr);
+    if CHook = '' then
+      RB := B.Imm(0, mtPtr)
+    else
+      RB := B.R(B.SymAddr(CHook), mtPtr);
+    Result := B.R(B.Call('_DynArrayFromElems', mtPtr, [RA,
+      B.Imm(TStaticArrayTypeDesc(CSrc.ResolvedType).HighBound + 1, mtI64),
+      B.Imm(CElem.RawSize(), mtI64), RB]), mtPtr);
+    FCallOwned := True;
+    Exit;
+  end;
   if ACall.IsProcFieldCall and (ACall.LoweredCall = nil) and (ACall.ProcFieldInfo <> nil) and
      (ACall.ProcFieldInfo.TypeDesc <> nil) and
      (ACall.ProcFieldInfo.TypeDesc.Kind = tyProcedural) and (FSelfReg >= 0) then
