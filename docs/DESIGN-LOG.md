@@ -2344,3 +2344,36 @@ Checked: the chain plain and with `BLAISE_MIR_OPT=1`, 46 lines `ok` each, no `FA
 **`Unit.Arr[I] := V` is refused in `--mir-own` at this pin.** Until `90077381` the parser dropped the unit's name and the statement arrived as an element write to a module-level array, which the lowering takes. Now the target arrives as a chain whose base names the unit, and the lowering answers "element write to an array that is not a field". Nothing in the compiler, the standard library, the test suites or the test programs writes that. Eleven other forms through a unit's name were built with the old pair and the new one: none changed. Four of them were refused before and still are: an assignment to another unit's variable (`Unit.X := 1`, the same for a string and a dynamic array) and `Unit.O.Free()`; reads, fields, methods, static members and `Inc` are taken. The next section gives the element write back.
 
 Not done at this pin yet: the four projects, the compile test outside the repository and the figures of `tools/measure.sh`; they follow the change of the next section.
+
+## 114. The order of an element write, and `Unit.Arr[I] := V` (18 December 2026)
+
+Giving back the form the pin took away (section 113) meant reading how upstream's backend writes an element. It showed that blaise-mir had been writing some element writes in another order than upstream **since its first pin**: the rule is upstream's `8eea6e38` of 27 November 2026, older than every commit this project has been pinned to. No check had seen it, because no program here, nor the compiler, the standard library or the projects, has a value that changes what its own index reads.
+
+**What differed.** In `A[I] := V`, when `V` may run code (upstream's `ExprMayCall`):
+
+- *A fixed array* (a local, a module-level variable, a field, a `var` parameter). Upstream takes the index first, with its range check, and keeps it, unless the index is a literal; then the value. blaise-mir took the value first. So in `A[N] := Bump()`, where `Bump` changes `N`, the two builds wrote two different elements; and the texts an index and a value print came out in the other order.
+- *A fixed array that is an element of a fixed array in a field* (`F.M[I][J] := V`). Upstream: the inner index, the value, and only then the outer index, read and checked. blaise-mir found the inner array first.
+- *An owned value and a check that comes after it.* For a dynamic array the index is checked before the value and again after, since the value may have shortened the array. If the second check raises, upstream gives back the reference the value came with; blaise-mir lost it. The same where the outer index of the form above is out of range. This was a block blaise-mir leaked and upstream did not.
+- *A dynamic array that is an element of another array* (`AA[I][J] := V`). Upstream reads the inner array once and, where the index or the value may run code, keeps a reference on it to the statement's end, so that a value which empties or replaces it cannot make the store land in freed memory. blaise-mir read it once and kept no reference.
+
+Where the value runs no code the two orders cannot be told apart, and nothing changed.
+
+The new program `tests/programs/elemorder.pas` (99 lines printed) has each of these: fixed and dynamic arrays as a local, at module level, as a field of `Self`, of an object and of a record, as a `var` parameter; fixed arrays nested in a field; a fixed array of dynamic arrays; a value that changes its index, one that empties the array, one that frees it; the out-of-range cases. Built by the compiler of before this section it printed 23 lines differently from upstream's build and left 7 blocks allocated where upstream's leaves 2. Now the four builds print the same and count the same (159 allocated, 157 freed).
+
+**`Unit.Arr[I] := V`.** The target arrives with the identifier as its base, carrying the unit and the name the array has in the program. A fixed array is written at its fixed address, as one written bare is; a dynamic one is read once before the index and the value and kept alive as above. `tests/units/qualarr` (two units that export arrays of one name, written and read through each unit's name, with values that run code) is in `tests/own.sh` with the other programs of several units. Upstream's own test of the qualified receiver still stops in `--mir-own`, at `Unit.O.Free()`, one of the forms that were refused before the move too.
+
+**What was compared, and what was not.** Only the element write was read against upstream's backend for the order of its parts. Other statements whose parts may run code (a field or a property written with a value that calls, compound assignments) were not gone through for this; the checks that exist cover them only as far as a program happens to depend on the order. Writing the program also met four forms the lowering refuses, as it did before: `SetLength` of a dynamic array of dynamic arrays; a record that has a fixed array of strings as a field; a local fixed array of fixed arrays of strings; an element of a dynamic array that is itself an element of a fixed array in a field of `Self`, when the outer index is a call. They are in STATUS.md.
+
+Checked: the chain plain and with `BLAISE_MIR_OPT=1`, 46 lines `ok` each, no `FAIL` (189 programs, 141 debugger sessions compared, 4448 routines of the compiler through the IR, none kept). The four projects rebuilt with upstream's compiler of the new pin and with blaise-mir plain and optimised: 65 of 65 each, none with a routine refused, the ten test runners that need no display printing what upstream's builds print. The compile test outside the repository, moved to its current commit (which asks for upstream `e23fa5c0`): its seven programs build with upstream and with `--mir-own`, and its own checks pass on both builds.
+
+The figures at this pin (`tools/measure.sh 3`, idle machine):
+
+| | upstream | `--mir-own` | `--mir-own --mir-opt` |
+|---|---|---|---|
+| Blaise compiler, code | 5,838,291 | 6,961,771 | 4,213,481 |
+| Blaise compiler, instructions | 1,332,411 | 1,598,696 | 844,952 |
+| blaise-mir, code | 7,317,500 | 8,819,723 | 5,329,977 |
+| four other Blaise projects (65 programs), code | 104,873,999 | 105,318,834 | 72,364,048 |
+| compiling the compiler (best of 3) | 22.3 s | 17.4 s | 16.1 s |
+
+The three compilers write the same compiler.
