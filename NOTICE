@@ -1,0 +1,8 @@
+blaise-mir - an IR-based code generator, assembler and linker for Blaise
+Licensed as Blaise is: Apache-2.0 WITH Swift-exception (see LICENSE).
+
+This product is built on, and in places ports code of:
+
+Blaise — An Object Pascal Compiler
+Copyright 2026 Graeme Geldenhuys
+https://github.com/graemeg/blaise
