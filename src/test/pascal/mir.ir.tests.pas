@@ -20,6 +20,7 @@ type
     procedure AssertRejects(const AExpected, ASource: string);
     function Cells(const ASource: string): string;
     function Machines(const ASource: string): string;
+    function Scanned(const ASource: string): string;
   published
     procedure TestCellsOfALoopLiveInMachineRegisters;
     procedure TestCellsLiveAcrossACallTakeRegistersACallPreserves;
@@ -64,6 +65,11 @@ type
     procedure TestFoldedAddressesRoundTrip;
     procedure TestAddressesFoldIntoLoadsAndStores;
     procedure TestSumIsNotFoldedOnceItsRegisterIsAssignedAgain;
+    procedure TestScanSharesPlacesBetweenRegistersThatDoNotMeet;
+    procedure TestScanKeepsInTheFrameWhatAHandlerReads;
+    procedure TestScanFollowsMoreThanSixtyFourRegisters;
+    procedure TestConditionWithAndBranchesOnEachPart;
+    procedure TestBranchOnANegation;
     procedure TestConstantsAndCopiesAreReadThrough;
     procedure TestLoadIsNotRepeatedUntilSomethingMayChangeIt;
     procedure TestSlotWhoseAddressIsTakenIsForgottenAtACall;
@@ -603,6 +609,112 @@ begin
   M.Free();
 end;
 
+{ Where the linear scan of the optimiser puts each register: t for a
+  transient one, the machine register's number, or f and the frame's cell. }
+function TMirIrTests.Scanned(const ASource: string): string;
+var
+  M: TMirModule;
+  H: TMirHomes;
+  I: Int;
+begin
+  M := ParseMirModule(ASource);
+  MirOpt := True;
+  try
+    H := TMirHomes.Create(M.Func(0));
+  finally
+    MirOpt := False;
+  end;
+  Result := '';
+  for I := 0 to M.Func(0).RegCount - 1 do
+  begin
+    if H.Transient[I] then
+      Result := Result + 't'
+    else if H.Cell[I] < 0 then
+      Result := Result + '-'
+    else if H.Machine[H.Cell[I]] >= 0 then
+      Result := Result + IntToStr(H.Machine[H.Cell[I]])
+    else
+      Result := Result + 'f' + IntToStr(H.Frame[H.Cell[I]]);
+    if I < M.Func(0).RegCount - 1 then
+      Result := Result + ' ';
+  end;
+  Result := Result + ' / ' + IntToStr(H.MachineUsed) + ' ' + IntToStr(H.FrameCount);
+  H.Free();
+  M.Free();
+end;
+
+procedure TMirIrTests.TestScanSharesPlacesBetweenRegistersThatDoNotMeet;
+begin
+  { %1 and %6 hold a value across a call and take, one after the other, the
+    one register a call preserves that the routine saves; %0, %3 and %5
+    follow each other in one that it does not preserve, %7 has the other }
+  AssertEquals('5 0 t 5 t 5 0 6 t t / 1 0', Scanned('''
+    func @F(%0: i64): i64 {
+    entry:
+      %1 = call i64 @G(i64 %0)
+      %2 = add i64 %1, %1
+      %3 = call i64 @G(i64 %2)
+      %7 = add i64 %3, %1
+      br next
+    next:
+      %4 = add i64 %3, %7
+      %5 = call i64 @G(i64 %4)
+      %6 = add i64 %5, %5
+      %8 = call i64 @G(i64 %6)
+      %9 = add i64 %8, %6
+      ret i64 %9
+    }
+    '''));
+end;
+
+procedure TMirIrTests.TestScanKeepsInTheFrameWhatAHandlerReads;
+begin
+  { %1 is written in the body and read after the handler: the frame.  %0
+    and %5 are not read once an exception has come back, and take machine
+    registers though the routine has a try }
+  AssertEquals('0 f0 t t t 1 / 2 1', Scanned('''
+    func @Guarded(%0: i64): i64 {
+      slot $exc 512 16
+    entry:
+      %1 = copy i64 0
+      %5 = add i64 %0, %0
+      try $exc, body, caught
+    body:
+      %2 = call i64 @G(i64 %0)
+      %3 = add i64 %2, %5
+      %4 = add i64 %3, %5
+      %1 = add i64 %4, %0
+      br done
+    caught:
+      br done
+    done:
+      ret i64 %1
+    }
+    '''));
+end;
+
+procedure TMirIrTests.TestScanFollowsMoreThanSixtyFourRegisters;
+var
+  S, Sum: string;
+  I: Int;
+begin
+  S := 'func @F(%0: i64): i64 {' + #10 + 'entry:' + #10;
+  Sum := '';
+  for I := 1 to 70 do
+    S := S + '  %' + IntToStr(I) + ' = add i64 %0, ' + IntToStr(I) + #10;
+  S := S + '  br next' + #10 + 'next:' + #10;
+  S := S + '  %71 = add i64 %1, %2' + #10;
+  for I := 3 to 70 do
+    S := S + '  %' + IntToStr(69 + I) + ' = add i64 %' + IntToStr(68 + I) + ', %' + IntToStr(I) + #10;
+  S := S + '  ret i64 %139' + #10 + '}' + #10;
+  { seventy values live from one block into the next: none is given up on.
+    Two fit the registers a call does not preserve; one use each does not
+    pay for saving another, so the rest share nothing and are in the frame }
+  Sum := Scanned(S);
+  AssertEquals('5 6 f0 f1 ', Copy(Sum, 0, 10));
+  AssertEquals(' / 0 69', Copy(Sum, Length(Sum) - 7, 7));
+end;
+
 procedure TMirIrTests.TestCellsOfALoopLiveInMachineRegisters;
 begin
   { the counter and the total are used in the loop, eight times as heavy:
@@ -933,6 +1045,106 @@ begin
   AssertEquals(0, MirDropDeadValues(M.Func(0)));
   T := MirFunctionText(M.Func(0));
   AssertTrue('the load reads through the sum', Pos('%3 = load i64, %2', T) >= 0);
+  M.Free();
+end;
+
+procedure TMirIrTests.TestConditionWithAndBranchesOnEachPart;
+var
+  M: TMirModule;
+begin
+  M := ParseMirModule('''
+    func @F(%0: i64, %1: i64): i64 {
+    entry:
+      %5 = copy i64 0
+      %2 = icmp sgt i64 %0, 0
+      %3 = copy i8 %2
+      condbr %3, rhs, sc
+    rhs:
+      %4 = icmp slt i64 %1, 9
+      %3 = copy i8 %4
+      br sc
+    sc:
+      condbr %3, then, endif
+    then:
+      %5 = copy i64 1
+      br endif
+    endif:
+      br exit
+    exit:
+      ret i64 %5
+    }
+    ''');
+  MirOptimise(M.Func(0));
+  { each part branches on its own comparison, straight to where the whole
+    condition would have sent it; the register that carried the result and
+    the block that tested it are gone }
+  AssertEquals(Norm('''
+    func @F(%0: i64, %1: i64): i64 {
+    entry:
+      %5 = copy i64 0
+      %2 = icmp sgt i64 %0, 0
+      condbr %2, rhs, exit
+    rhs:
+      %4 = icmp slt i64 %1, 9
+      condbr %4, then, exit
+    then:
+      %5 = copy i64 1
+      br exit
+    exit:
+      ret i64 %5
+    }
+    '''), Norm(MirFunctionText(M.Func(0))));
+  AssertEquals('', Norm(MirVerifyModule(M).Text));
+  M.Free();
+end;
+
+procedure TMirIrTests.TestBranchOnANegation;
+var
+  M: TMirModule;
+begin
+  M := ParseMirModule('''
+    func @G(%0: ptr, %5: i64): i64 {
+    entry:
+      %1 = call i8 @Ok(ptr %0)
+      %2 = xor i8 %1, 1
+      condbr %2, no, yes
+    no:
+      %3 = copy i64 0
+      br exit
+    yes:
+      %6 = icmp eq i64 %5, 3
+      %7 = xor i8 %6, 1
+      condbr %7, no, one
+    one:
+      %3 = copy i64 1
+      br exit
+    exit:
+      ret i64 %3
+    }
+    ''');
+  MirOptimise(M.Func(0));
+  { not of a value that may be anything: it is not 1.  Not of a comparison:
+    the opposite comparison }
+  AssertEquals(Norm('''
+    func @G(%0: ptr, %5: i64): i64 {
+    entry:
+      %1 = call i8 @Ok(ptr %0)
+      %2 = icmp ne i8 %1, 1
+      condbr %2, no, yes
+    no:
+      %3 = copy i64 0
+      br exit
+    yes:
+      %6 = icmp ne i64 %5, 3
+      condbr %6, no, one
+    one:
+      %3 = copy i64 1
+      br exit
+    exit:
+      ret i64 %3
+    }
+    '''), Norm(MirFunctionText(M.Func(0))));
+  AssertEquals('', Norm(MirVerifyModule(M).Text));
   M.Free();
 end;
 

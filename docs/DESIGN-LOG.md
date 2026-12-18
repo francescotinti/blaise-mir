@@ -2183,3 +2183,66 @@ Checked for the two stages together (one run of the chain for both):
 - The chain twice, plain and with `BLAISE_MIR_OPT=1`: 46 lines `ok` in each, the same lines (the sizes apart), no `FAIL`. The two were run side by side in two copies of the repository; the steps that open network ports take a lock, after a first attempt in which the HTTP test of one run found the port taken by the other.
 - The four projects built with `--mir-own --mir-opt`: 65 of 65; the ten test runners that need no display (1542 tests) print what upstream's builds print.
 - Unit tests: 99 (six new: the forms of address, the folding, the cleanup).
+
+## 107. The optimiser, stage 3: where the registers live (18 December 2026)
+
+Two parts, both only with `--mir-opt`.
+
+**The emitter works in the homes.** A register of the IR that lives in a machine register is compared, used as the base of an address and stored from there, instead of being copied to `%rax` first; a store whose address is in `%rax` takes its value through `%rcx`. After a routine is written, a pass over its text (`Peephole`) joins `mov X, %rax` / `movq %rax, D` into one instruction when nothing reads `%rax` afterwards: it looks at most 64 lines ahead, an emitter's label, a direct call or a jump end the look with "dead", a load into `%rax` too, anything it does not know with "live". Instructions on `%xmm` registers are left alone.
+
+**`TMirHomes.Allocate`: a linear scan** over the intervals in which each register of the IR is alive, in place of the count of uses.
+
+- Liveness is computed on sets of any size: the limit of 64 registers is gone. A `try` has two successors, its body and its handler, so a routine with a `try` is allocated like any other; a register alive on entry to a handler is kept in a frame cell of its own, because the handler is entered from anywhere in the body.
+- A register not alive across a call may take `%r10` or `%r11`, which no call preserves and no prologue saves. One alive across a call takes `%rbx`, `%r12`-`%r15`; a callee-saved register is opened (and saved in the prologue) only for an interval heavy enough, the weight being the uses with 8 to the depth of the loop.
+- Two registers whose intervals do not meet share a machine register, and those left in the frame share a cell.
+- A routine built for a debugger (`--debug`) keeps the old homes: its variables have to stay where the tables say.
+
+| | upstream | `--mir-own` | stage 2 | stage 3 |
+|---|---|---|---|---|
+| Blaise compiler, code | 5,806,431 | 6,928,829 | 5,466,055 | 4,931,686 |
+| the four projects, code | 104,839,743 | 105,270,601 | 88,873,747 | 81,860,113 |
+
+Stages 3 and 4 went through the chain together: the checks and the times are in the next section. Unit tests for this stage: three (places shared by registers that do not meet; a register a handler reads stays in the frame; more than sixty-four registers in one routine).
+
+Not done, because the assemblers (this one and upstream's) lack the forms: `testb`, and `imulq` with three operands on a source other than `%rax`.
+
+## 108. The optimiser, stage 4: jumps and conditions (18 December 2026)
+
+**`MirSimplifyJumps`**, on the IR, up to eight rounds:
+
+- a block that only jumps is jumped over; a block that only branches is copied into the jump that reaches it;
+- a conditional branch on a register that a block before it has just set, and that the block reached tests again, goes straight where the second test would send it: `A and B`, `A or B` branch on each part, and the register that carried the result is no longer written;
+- `not` of a comparison is the opposite comparison; `not` of any other boolean is "is not 1";
+- a branch on a constant, or with both ways equal, is a jump; a block nothing reaches is removed; a block with one predecessor that ends in a jump to it is joined to it.
+
+The first and the last block of a routine are never touched (entry, and the exit the unwinder's tables point at).
+
+**A narrow value against a constant** is compared with the constant in the instruction (`cmpl $c, %eax`).
+
+**The test for nil before a retain or a release** — decided by measure, as the plan asked. The plain build tests the pointer and skips the call when it is nil (`testq`, `je`: 9 bytes at each of 70,878 places in the compiler); the runtime's routines make the same test themselves. On the compiler compiling itself (best of 3, idle machine):
+
+| | code | time |
+|---|---|---|
+| test kept | 4,865,856 | 15.93 s |
+| test before a release only | 4,612,239 | 15.77 s |
+| no test | 4,225,134 | 15.99 s |
+
+The times are within the noise of one another (the same binary varies by 0.1-0.3 s between runs); the size is not. With `--mir-opt` the test is not written. Without it nothing changes.
+
+| | upstream | `--mir-own` | stage 2 | stages 3 and 4 |
+|---|---|---|---|---|
+| Blaise compiler, code | 5,806,431 | 6,928,829 | 5,466,055 | 4,191,140 |
+| Blaise compiler, instructions | 1,324,240 | 1,590,050 | 1,113,802 | 839,328 |
+| blaise-mir, code | 7,275,101 | 8,772,685 | | 5,298,900 |
+| the four projects, code | 104,839,743 | 105,270,601 | 88,873,747 | 72,331,160 |
+| compiling the compiler (best of 3) | 23.4 s | 17.4 s | 16.8 s | 16.0 s |
+
+(blaise-mir's own figures grew with its source: the optimiser is part of it.) The optimised compiler is 28% smaller than upstream's build of the same source and compiles the compiler in 69% of its time.
+
+Checked for stages 3 and 4 together:
+
+- Without `--mir-opt`: the assembly of 368 builds and of the compiler is byte for byte what the commit before the optimiser writes.
+- With it: the 184 programs in both modes, same output and heap counts as before; the optimised compiler compiles the compiler to the same file as upstream's and the plain one.
+- The chain twice, plain and with `BLAISE_MIR_OPT=1`: 46 lines `ok` in each, the same lines (numbers apart), no `FAIL`.
+- The four projects with `--mir-own --mir-opt`: 65 of 65 built; the ten test runners that need no display print what upstream's builds print.
+- Unit tests: 104 (two new for this stage: a condition with `and` branches on each part; a branch on a negation).

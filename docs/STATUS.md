@@ -32,7 +32,7 @@ Numbers from the last full run:
 - **Other targets.** arm64, macOS and Windows are not started, and the driver has no `--target` option: it builds for the host.
 - **GOT-relative relocations** in the linker (`GOTPCREL`). Neither the generated code nor the runtime uses them; an object that does is refused.
 - **Incremental builds.** The driver follows the whole-program path only: every unit is analysed and generated into one module. Prebuilt unit objects on the search path are not used.
-- **Optimisation.** Without `--mir-opt` the IR has a register promotion pass, a liveness analysis and a few instruction-selection rules, and the code is about 20% larger than upstream's. `--mir-opt` (off by default, work in progress: design log from section 104) folds addresses into instructions and cleans up each block; with it the Blaise compiler's code is 6% smaller than upstream's build of it.
+- **Optimisation.** Without `--mir-opt` the IR has a register promotion pass, a liveness analysis and a few instruction-selection rules, and the code is about 20% larger than upstream's. `--mir-opt` (off by default, work in progress: design log from section 104) folds addresses into instructions, cleans up each block, places the registers by a linear scan and simplifies the jumps; with it the Blaise compiler's code is 28% smaller than upstream's build of it.
 
 ## Known differences from upstream
 

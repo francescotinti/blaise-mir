@@ -105,6 +105,7 @@ type
     constructor Create(AFunc: TMirFunction; AId: Int; ALines: TStringList;
       AUnwind: TUnwRoutine);
     procedure Run;
+    procedure Peephole(AFrom: Int);
   end;
 
 function ArgReg(AIndex: Int): string;
@@ -263,7 +264,8 @@ begin
     if AOperand.IsReg then
       FInRax := AOperand.Reg;
   end
-  else if AOperand.IsReg and (FInRax = AOperand.Reg) then
+  else if AOperand.IsReg and (FInRax = AOperand.Reg) and
+          not (MirOpt and InMachine(AOperand.Reg)) then
   begin
     Ins('movq %rax, ' + AReg);
     Exit;
@@ -325,10 +327,10 @@ begin
   if AInstr.Disp <> 0 then
     D := IntToStr(AInstr.Disp);
   O := AInstr.Arg(AIndex);
-  if O.IsReg and (FInRax = O.Reg) and (MirOpt or (AScratch = '%rax')) then
-    Base := '%rax'
-  else if MirOpt and O.IsReg and InMachine(O.Reg) and (O.Reg <> FPendReg) then
+  if MirOpt and O.IsReg and InMachine(O.Reg) and (O.Reg <> FPendReg) then
     Base := Home(O.Reg)
+  else if O.IsReg and (FInRax = O.Reg) and (MirOpt or (AScratch = '%rax')) then
+    Base := '%rax'
   else
   begin
     LoadTo(O, AScratch);
@@ -354,7 +356,12 @@ end;
   is there, else as Direct says. }
 function TEmitter.At(AOperand: TMirOperand): string;
 begin
-  if AOperand.IsReg and (FInRax = AOperand.Reg) then
+  { optimising, a value with a machine register is read there even when the
+    working register holds it too: the working register is then free of
+    it, and what went through it can go straight to its place }
+  if MirOpt and AOperand.IsReg and InMachine(AOperand.Reg) then
+    Result := Home(AOperand.Reg)
+  else if AOperand.IsReg and (FInRax = AOperand.Reg) then
     Result := '%rax'
   else
     Result := Direct(AOperand);
@@ -626,7 +633,8 @@ var
 begin
   { a value that has a place is compared there }
   A := AInstr.Arg(0);
-  if A.IsReg and (A.Typ in [mtI64, mtPtr]) and (FInRax <> A.Reg) and (FHomes.Cell[A.Reg] >= 0) then
+  if A.IsReg and (A.Typ in [mtI64, mtPtr]) and (FHomes.Cell[A.Reg] >= 0) and
+     ((FInRax <> A.Reg) or (MirOpt and InMachine(A.Reg))) then
   begin
     Src := At(AInstr.Arg(1));
     if (Src <> '') and not (IsMemory(Src) and not InMachine(A.Reg)) then
@@ -644,6 +652,16 @@ begin
       Ins('cmpq ' + Src + ', %rax');
       Exit;
     end;
+  end;
+  if MirOpt and (not AInstr.Arg(1).IsReg) and (AInstr.Arg(1).Value >= 0) and
+     (AInstr.Arg(1).Value <= 2147483647) and
+     ((AInstr.Arg(0).Typ = mtI32) or
+      ((AInstr.Arg(0).Typ in [mtI8, mtI16]) and
+       not (AInstr.Cond in [mcSLt, mcSLe, mcSGt, mcSGe]))) then
+  begin
+    { a narrow value against a constant: the constant in the instruction }
+    Ins('cmpl $' + IntToStr(AInstr.Arg(1).Value) + ', %eax');
+    Exit;
   end;
   FInRax := -1;
   LoadTo(AInstr.Arg(1), '%rcx');
@@ -1006,6 +1024,7 @@ end;
 procedure TEmitter.EmitArc(AInstr: TMirInstr);
 var
   Routine: string;
+  NilTest: Boolean;
 begin
   if AInstr.ArcKind = akString then
     Routine := '_String'
@@ -1020,7 +1039,10 @@ begin
     is what about half of the releases are given (a variable never
     assigned, the old value of a place written once).  Asked here, the
     call is not made. }
-  if MirHomesPromote and AInstr.Arg(0).IsReg then
+  { optimising, the test is left out: on the compiler it bought under 2% of
+    the time for 13% of the code (design log, section 108) }
+  NilTest := MirHomesPromote and AInstr.Arg(0).IsReg and not MirOpt;
+  if NilTest then
   begin
     Inc(FNilSkips);
     Ins('testq %rdi, %rdi');
@@ -1030,7 +1052,7 @@ begin
     Ins('callq ' + Routine + 'AddRef')
   else
     Ins('callq ' + Routine + 'Release');
-  if MirHomesPromote and AInstr.Arg(0).IsReg then
+  if NilTest then
     FOut.Add('.Lmirz' + IntToStr(FId) + '_' + IntToStr(FNilSkips) + ':');
   FInRax := -1;
 end;
@@ -1158,6 +1180,28 @@ begin
               mtI32, mtF32: Ins('movl $' + IntToStr(AInstr.Arg(0).Value) + ', ' + Mem);
             else
               Ins('movq $' + IntToStr(AInstr.Arg(0).Value) + ', ' + Mem);
+            end;
+          end
+          else if MirOpt and AInstr.Arg(0).IsReg and (AInstr.Typ in [mtI64, mtPtr, mtF64]) and
+                  InMachine(AInstr.Arg(0).Reg) then
+            { from the machine register the value lives in }
+            Ins('movq ' + Home(AInstr.Arg(0).Reg) + ', ' + MemOf(AInstr, 1, '%rcx'))
+          else if MirOpt and (AInstr.Addr = makReg) and AInstr.Arg(1).IsReg and
+                  (FInRax = AInstr.Arg(1).Reg) and not InMachine(AInstr.Arg(1).Reg) and
+                  not (AInstr.Arg(0).IsReg and (AInstr.Arg(0).Reg = AInstr.Arg(1).Reg)) then
+          begin
+            { the address is in the working register: the value comes
+              through the other one }
+            LoadTo(AInstr.Arg(0), '%rcx');
+            Mem := '(%rax)';
+            if AInstr.Disp <> 0 then
+              Mem := IntToStr(AInstr.Disp) + '(%rax)';
+            case AInstr.Typ of
+              mtI8:  Ins('movb %cl, ' + Mem);
+              mtI16: Ins('movw %cx, ' + Mem);
+              mtI32, mtF32: Ins('movl %ecx, ' + Mem);
+            else
+              Ins('movq %rcx, ' + Mem);
             end;
           end
           else
@@ -1726,15 +1770,178 @@ begin
   end;
 end;
 
+{ The instruction of a line: its name and its operands, the last apart.
+  False for a line that is not an instruction. }
+function SplitLine(const ALine: string; out AName, ASrc, ADst: string): Boolean;
+var
+  I, Sp, Depth, Comma: Int;
+begin
+  Result := False;
+  AName := '';
+  ASrc := '';
+  ADst := '';
+  if (Length(ALine) < 2) or (ALine[0] <> #9) then
+    Exit;
+  Sp := -1;
+  for I := 1 to Length(ALine) - 1 do
+    if ALine[I] = ' ' then
+    begin
+      Sp := I;
+      Break;
+    end;
+  if Sp < 0 then
+  begin
+    AName := Copy(ALine, 1, Length(ALine) - 1);
+    Exit(True);
+  end;
+  AName := Copy(ALine, 1, Sp - 1);
+  Depth := 0;
+  Comma := -1;
+  for I := Sp + 1 to Length(ALine) - 1 do
+    if ALine[I] = '(' then
+      Inc(Depth)
+    else if ALine[I] = ')' then
+      Dec(Depth)
+    else if (ALine[I] = ',') and (Depth = 0) then
+      Comma := I;
+  if Comma < 0 then
+    ADst := Copy(ALine, Sp + 1, Length(ALine) - Sp - 1)
+  else
+  begin
+    ASrc := Copy(ALine, Sp + 1, Comma - Sp - 1);
+    I := Comma + 1;
+    while (I < Length(ALine)) and (ALine[I] = ' ') do
+      Inc(I);
+    ADst := Copy(ALine, I, Length(ALine) - I);
+  end;
+  Result := True;
+end;
+
+{ Does the text name the working register, whole or in part. }
+function NamesRax(const AText: string): Boolean;
+begin
+  Result := (Pos('%rax', AText) >= 0) or (Pos('%eax', AText) >= 0) or (Pos('%ax', AText) >= 0) or
+            (Pos('%al', AText) >= 0) or (Pos('%ah', AText) >= 0);
+end;
+
+function IsLoadName(const AName: string): Boolean;
+begin
+  Result := (AName = 'movq') or (AName = 'movl') or (AName = 'leaq') or (AName = 'movzbq') or
+            (AName = 'movzwq') or (AName = 'movsbq') or (AName = 'movswq') or (AName = 'movslq') or
+            (AName = 'movabsq');
+end;
+
+{ The instructions that read and write only the operands they name. }
+function IsPlainName(const AName: string): Boolean;
+begin
+  Result := IsLoadName(AName) or
+    (AName = 'movw') or (AName = 'movb') or (AName = 'addq') or (AName = 'subq') or
+    (AName = 'andq') or (AName = 'orq') or (AName = 'xorq') or (AName = 'xorl') or
+    (AName = 'cmpq') or (AName = 'cmpl') or (AName = 'testq') or (AName = 'testl') or
+    (AName = 'shlq') or (AName = 'shrq') or (AName = 'sarq') or (AName = 'negq') or
+    (AName = 'notq') or (AName = 'nop') or (AName = 'movsd') or (AName = 'movss') or
+    (AName = 'movd') or (Copy(AName, 0, 3) = 'set');
+end;
+
+function Low32(const AReg: string): string;
+begin
+  if (Length(AReg) = 4) and (AReg[2] >= 'a') then
+    Result := '%e' + Copy(AReg, 2, 2)       { %rbx: %ebx }
+  else
+    Result := AReg + 'd';                   { %r10: %r10d }
+end;
+
+{ A value that goes through the working register to somewhere else, and is
+  not read from the working register again, goes there directly: a load
+  into %rax followed by a move out of it becomes one instruction.  What
+  comes after is read as far as it takes to know that %rax is written
+  before it is read: the emitter keeps nothing in %rax across a label of
+  its own or a call, and reads the result of a routine from it only at
+  ret. }
+procedure TEmitter.Peephole(AFrom: Int);
+var
+  I: Int;
+  N1, S1, D1, N2, S2, D2, Merged: string;
+
+  function RaxDead(AAt: Int): Boolean;
+  var
+    J: Int;
+    L, N, S, D: string;
+  begin
+    Result := False;
+    J := AAt;
+    while (J < FOut.Count) and (J < AAt + 64) do
+    begin
+      L := FOut.Strings[J];
+      if (Length(L) > 0) and (L[0] <> #9) then
+        { one of the emitter's labels: nothing is kept in %rax across it }
+        Exit((Copy(L, 0, 5) = '.Lmir') and (L[Length(L) - 1] = ':'));
+      if not SplitLine(L, N, S, D) then
+        Exit(False);
+      if NamesRax(S) or NamesRax(D) then
+        Exit(IsLoadName(N) and ((D = '%rax') or (D = '%eax')) and (not NamesRax(S)) and
+             ((N <> 'movl') or (D = '%eax')) and ((N = 'movl') or (D = '%rax')));
+      if (N = 'callq') or (N = 'jmp') then
+        Exit(True);
+      if not (IsPlainName(N) or ((Length(N) > 1) and (N[0] = 'j'))) then
+        Exit(False);
+      Inc(J);
+    end;
+  end;
+
+begin
+  I := AFrom;
+  while I + 1 < FOut.Count do
+  begin
+    if SplitLine(FOut.Strings[I], N1, S1, D1) and IsLoadName(N1) and (N1 <> 'movabsq') and
+       (((N1 = 'movl') and (D1 = '%eax')) or ((N1 <> 'movl') and (D1 = '%rax'))) and
+       (S1 <> '%rax') and (S1 <> '%eax') and (S1 <> '%ax') and (S1 <> '%al') and
+       SplitLine(FOut.Strings[I + 1], N2, S2, D2) and (N2 = 'movq') and (S2 = '%rax') and
+       (D2 <> '') and (not NamesRax(D2)) and (Pos('%xmm', D2) < 0) and (Pos('%xmm', S1) < 0) then
+    begin
+      Merged := '';
+      if N1 = 'movq' then
+      begin
+        if not (IsMemory(S1) and IsMemory(D2)) then
+          Merged := 'movq ' + S1 + ', ' + D2;
+      end
+      else if not IsMemory(D2) then
+      begin
+        if N1 = 'movl' then
+          Merged := 'movl ' + S1 + ', ' + Low32(D2)
+        else
+          Merged := N1 + ' ' + S1 + ', ' + D2;
+      end;
+      if (Merged <> '') and RaxDead(I + 2) then
+      begin
+        FOut.Delete(I + 1);
+        if (N1 = 'movq') and (S1 = D2) then
+          FOut.Delete(I)
+        else
+        begin
+          FOut.Strings[I] := #9 + Merged;
+          Inc(I);
+        end;
+        Continue;
+      end;
+    end;
+    Inc(I);
+  end;
+end;
+
 procedure EmitX86_64(AFunc: TMirFunction; AId: Int; ALines: TStringList;
   AUnwind: TUnwRoutine; ADebugLines: TStringList);
 var
   E: TEmitter;
+  Start: Int;
 begin
   E := TEmitter.Create(AFunc, AId, ALines, AUnwind);
   E.FDebugLines := ADebugLines;
+  Start := ALines.Count;
   try
     E.Run();
+    if MirOpt then
+      E.Peephole(Start);
   finally
     E.Free();
   end;
