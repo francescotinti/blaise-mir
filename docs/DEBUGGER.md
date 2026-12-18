@@ -27,7 +27,7 @@ The routines are written in the module in upstream's order (methods, instances o
 
 ## What is checked
 
-`tests/debug.sh`, for each of the 171 test programs, built here and by upstream:
+`tests/debug.sh`, for each of the 184 test programs, built here and by upstream:
 
 - the image is the one upstream's linker writes from the same objects, `.opdf` included;
 - the routines are in upstream's order;
@@ -51,6 +51,7 @@ Where upstream's description of a variable is wrong or missing, blaise-mir does 
 | 7 | A record or fixed array passed by value | described in the routine's own copy | described through the address of the copy the routine works on; `pdr` prints the same value | `recarr2` |
 | 8 | A small record `Result` before its first assignment | not cleared: stray values | cleared | `pairresult` |
 | 9 | Types | — | a type that only items 1 and 2 make visible is described too | the compiler: 3 more type records |
+| 10 | The parent's `Result`, used by a nested routine | untyped; `pdr` prints an address | typed | `nestkinds`: `Result = 'p:'` against `Result = @0x…` |
 
 Two things are not differences of description but follow from different code:
 
@@ -76,7 +77,7 @@ Blaise leak report:
 
 The tracker is the runtime's (`runtime.arc`), unchanged. What blaise-mir adds is what upstream's backend adds: a call to `_LeakTrackerRegister` after each object is allocated, with the class's name from its type information, the unit's name and the line (for the methods of a generic record, the unit that declares the record, as upstream has it), and `_LeakTrackerEnable` at the start of the program. The report is printed through libc's `__cxa_atexit`, so `--debug` asks for a dynamic link unless `--static` is given, with upstream's note; blaise-mir's own linker does it.
 
-`tests/leak.sh` checks that the 171 test programs and one written for the purpose print the same lines and end the same in the three builds, and that the compiler built with `--debug` reports after a compilation no leak that upstream's, built the same way, does not report (118 lines in both today). Lines are compared sorted: the report walks a table keyed by address, and upstream's own report changes order from run to run.
+`tests/leak.sh` checks that the 184 test programs and one written for the purpose print the same lines and end the same in the three builds, and that the compiler built with `--debug` reports after a compilation no leak that upstream's, built the same way, does not report (118 lines in both today). Lines are compared sorted: the report walks a table keyed by address, and upstream's own report changes order from run to run.
 
 ### Where the report is shorter than upstream's
 

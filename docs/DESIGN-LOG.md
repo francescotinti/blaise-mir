@@ -2066,3 +2066,38 @@ Test: `closlist`.
 
 - Tests: `fltstack`, `indrec`, `getown`, `intfcmp`, `closlist`, `indexpr`, `inhstr`, `forinarr`; `tests/units/propunit` extended with getters. 171 programs; 129 `pdr` sessions (two more left out: a record's and an interface's `Result`, kinds already listed).
 - The four projects in `--mir-own` mode: 47 routines refused; 18 of the 65 builds complete.
+
+## 102. The four projects build in `--mir-own` mode: interfaces through calls, what closures share, nested routines, constant sets (18 December 2026)
+
+Eighth step, and the second pass over what was still refused. After it no routine of the four projects is refused: the 65 builds complete in `--mir-own` mode, and the test runners that can run unattended print what upstream's builds of them print.
+
+**A fixed array inside a fixed array that is a field** (`FGrid[R][C] := V`). Upstream takes the outer element's address with its index checked, then the value, then the inner index. Test: `arr2d`.
+
+**An element of an array a call returns** (`Names()[I]`). The array is the frame's until the statement ends, in a slot of its own. Test: `callidx`.
+
+**An `out` open array of plain elements** is a `var` one: upstream clears nothing on either side. Test: `outopen`.
+
+**Integers where a float is wanted.** Every integer kind, unsigned included, is converted as a signed 64-bit value (`cvtsi2sdq`), which is what upstream does; `Sqrt` of an integer; a `Float32` given to `Format`, widened. Test: `fltmix`.
+
+**A list written as a dynamic array** (`[A, B, C]` where an `array of T` is wanted). `_DynArraySetLength` from nil, then the elements: a borrowed one gains a reference, one a call returns is moved, a record a call returns is written by the call into its element. The array is the frame's while the elements are worked out. In a call through an interface, an open-array parameter given such a list receives that array, kept until the statement ends. Test: `intfopen`.
+
+**An interface returned by a call through a routine's address.** The caller clears two words of the frame and passes their address ahead of everything, the environment and the object included. Test: `indintf`.
+
+**More receivers and uses of an interface a call returns.** A record-returning method called on it (`Backend().Settings().BlinkMs`): the interface is the frame's until the statement ends, the record goes to a block of the frame. `F() is TClass` and `F() = nil` as arguments. `Supports(Obj, IIntf)` with two arguments, which asks and keeps nothing. Test: `intfrecv`.
+
+**What a closure shares with its routine.** A `procedure of object` (two words that own nothing, copied in when it is a parameter) and a fixed array with nothing counted in it live in the environment like any other shared variable. Test: `envkinds`.
+
+**Nested routines.** One that uses a closure or a `procedure of object` of its parent is handed the address of the parent's two words. One that takes an interface beside the parent's variables: the places first, then the interface's two words, while everything fits the registers. One that makes closures of its own has an environment as any routine does (not yet when those closures use `Self`, which a nested routine has only through its parent; none of the projects does that). Test: `nestkinds`. A for-in over a list, written in a nested routine with the parent's variable as the loop's; a record type declared in the routine that uses it, when the record holds nothing counted. Test: `nestfor`.
+
+**A constant set of more than 64 members** is a bitmap in the data, at the label the semantic pass gave it; `in` asks the runtime as for any large set. Test: `setconst`.
+
+**A `[Weak]` interface field read into a variable.** The two words are read as any field's and the variable takes a reference of its own. Test: `weakintf`.
+
+**A closure field of an object a call returns**, written (`Menu.Item(I).Action := MakeAction(I)`: the object first, then the closure), read into a closure variable and asked about with `Assigned`. `Assigned(F())` of an object a call returns: tested, then released at once. Test: `closfld`.
+
+**One more leak of upstream's that is no longer reproduced.** A closure a call returns, assigned to a closure field, is written over the field's two words and the environment of the closure the field held is never released: one block lost at each assignment after the first (measured: 6 blocks allocated and 3 freed against 5 and 3). The lowering had been reproducing it since closure fields were first lowered, and the list of leaks did not say so. Now the old environment is released once the field has its new closure. Two test programs free more than upstream's builds (`closurefld` 2, `closureret` 1), declared in `tests/heap-differences.txt`.
+
+**A new difference in the debug description.** A nested routine that uses its parent's `Result`: upstream describes it untyped and `pdr` prints an address; blaise-mir describes it with its type. Item 10 of the list in DEBUGGER.md.
+
+- Tests: `arr2d`, `callidx`, `outopen`, `fltmix`, `intfopen`, `indintf`, `intfrecv`, `envkinds`, `nestkinds`, `nestfor`, `setconst`, `weakintf`, `closfld`. 184 programs; 137 `pdr` sessions (five more left out: four for kinds already listed, `nestkinds` for item 10).
+- The four projects in `--mir-own` mode: no routine refused; the 65 builds complete. The test runners of three of them (ten programs, 1542 tests) print the same as upstream's builds of them, in hybrid and in `--mir-own` mode. The runners of the fourth open windows and wait for input, and were not run for this section.

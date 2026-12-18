@@ -289,7 +289,10 @@ begin
   for I := 0 to Body.TypeDecls.Count - 1 do
     if (not (TTypeDecl(Body.TypeDecls.Items[I]).ResolvedDesc is TTypeDesc)) or
        (TTypeDesc(TTypeDecl(Body.TypeDecls.Items[I]).ResolvedDesc).Kind in
-        [tyClass, tyRecord, tyInterface]) then
+        [tyClass, tyInterface]) or
+       { a record with nothing counted in it and no routines is its bytes }
+       ((TTypeDesc(TTypeDecl(Body.TypeDecls.Items[I]).ResolvedDesc).Kind = tyRecord) and
+        not IsPlainRecord(TTypeDesc(TTypeDecl(Body.TypeDecls.Items[I]).ResolvedDesc))) then
       Unsupported('routine with local types');
 
   Ret := mtVoid;
@@ -427,7 +430,9 @@ begin
         { or with what it counts, which the environment's cleanup walks;
           an interface is its two words there, a parameter's copied in }
         if V.ByRef or V.IsOpen or
-           ((KindOf(V.Desc) = vkNone) and (not IsRefProc(V.Desc)) and
+           ((KindOf(V.Desc) = vkNone) and (not IsRefProc(V.Desc)) and (not IsMethodPtr(V.Desc)) and
+            not ((J >= Params) and (V.Desc <> nil) and (V.Desc.Kind = tyStaticArray) and
+                 IsPlainStaticArray(V.Desc)) and
             not ((J >= Params) and (V.Desc <> nil) and (V.Desc.Kind = tyRecord)) and
             not (IsIntf(V.Desc) and
                  ((J >= Params) or not TMethodParam(FDecl.Params.Items[J]).IsConstParam))) then
@@ -539,6 +544,19 @@ begin
       end;
       { what the parent can hand over the address of (CaptureAddress): a
         word, a record, the two words of an interface }
+      if (CapDesc <> nil) and (FindVar(FDecl.CapturedVars.Strings[I]) = nil) and
+         ((IsRefProc(CapDesc) and CapParam and not CapRef) or
+          (IsMethodPtr(CapDesc) and not CapRef)) then
+      begin
+        { the two words of a closure the parent was given, or of a
+          'procedure of object': the parent hands over where its own copy
+          of them is, and the variable is that address }
+        CapV[I] := AddVar(FDecl.CapturedVars.Strings[I], CapReg[I], CapDesc, False);
+        CapV[I].HasPlace := True;
+        CapV[I].Place := CapReg[I];
+        Inc(NCapVars);
+        Continue;
+      end;
       if (CapDesc = nil) or (FindVar(FDecl.CapturedVars.Strings[I]) <> nil) or
          ((KindOf(CapDesc) = vkNone) and (not IsManaged(CapDesc)) and
           (CapDesc.Kind <> tyRecord) and not IsIntf(CapDesc)) or
@@ -595,6 +613,8 @@ begin
         V := AddVar(FDecl.EnvCaptured.Strings[I], EnvA,
           TRecordTypeDesc(FDecl.EnvType).FindField(FDecl.EnvCaptured.Strings[I]).TypeDesc, True);
         V.Weak := TRecordTypeDesc(FDecl.EnvType).FindField(FDecl.EnvCaptured.Strings[I]).IsWeak;
+        if IsMethodPtr(V.Desc) then
+          V.ByRef := False;
         if IsRefProc(V.Desc) then
           { a closure: the place owns the reference in its second word }
           V.Fields := MirArcKindName(akClass) + ' 8';
@@ -939,6 +959,9 @@ begin
         begin
           V.Reg := EnvA;
           V.ByRef := True;
+          if IsMethodPtr(V.Desc) then
+            { known by the address of its two words, as in the frame }
+            V.ByRef := False;
           if IsRefProc(V.Desc) then
             { a closure: two words the environment clears with itself }
             V.Fields := MirArcKindName(akClass) + ' 8';
@@ -965,6 +988,19 @@ begin
           EnvV := AddVar(FDecl.EnvCaptured.Strings[I], EnvA, V.Desc, True);
           EnvV.Fields := MirArcKindName(akClass) + ' 0';
           EnvV.Shared := True;
+          Inc(NCapVars);
+          Continue;
+        end;
+        if IsMethodPtr(V.Desc) then
+        begin
+          { a 'procedure of object': its two words copied in; they own
+            nothing }
+          B.Store(mtPtr, B.R(B.Load(mtPtr, B.R(V.Reg, mtPtr)), mtPtr), B.R(EnvA, mtPtr));
+          B.Store(mtPtr,
+            B.R(B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(V.Reg, mtPtr), B.Imm(8, mtPtr)), mtPtr)), mtPtr),
+            B.R(B.Binary(moAdd, mtPtr, B.R(EnvA, mtPtr), B.Imm(8, mtPtr)), mtPtr));
+          FVarNames.Strings[K] := '~' + FVarNames.Strings[K];
+          AddVar(FDecl.EnvCaptured.Strings[I], EnvA, V.Desc, False);
           Inc(NCapVars);
           Continue;
         end;

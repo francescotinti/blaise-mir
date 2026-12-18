@@ -185,7 +185,9 @@ begin
       Unsupported('assignment to a closure of something that is not a borrowed object');
     if FOwned then
     begin
-      if (AStmt.Expr is TFuncCallExpr) or (AStmt.Expr is TMethodCallExpr) or FRecvRecord then
+      { the object first, then the closure a call returns, which goes over
+        what the field held; the object is given up when the statement ends }
+      if FRecvRecord then
         Unsupported('assignment to a closure of something that is not a borrowed object');
       HoldForStatement(Recv, RecvType);
     end;
@@ -368,7 +370,14 @@ begin
   end;
   if IsIntf(AExpr.ResolvedType) then
   begin
-    IntfWords(AExpr, '', False, nil, 'interface given something', SObj, STab, Held);
+    { a weak field's two words are read as any field's, and the reference
+      the destination takes is its own }
+    FWeakIntfOk := True;
+    try
+      IntfWords(AExpr, '', False, nil, 'interface given something', SObj, STab, Held);
+    finally
+      FWeakIntfOk := False;
+    end;
     T := B.Load(mtPtr, B.R(STab, mtPtr));
     O := B.Load(mtPtr, B.R(SObj, mtPtr));
     B.Retain(akClass, B.R(O, mtPtr));
@@ -979,6 +988,23 @@ begin
     B.AddSlot(HeldSlot, 8, 8);
     B.Store(mtPtr, B.R(B.Load(mtPtr, Addr), mtPtr), B.R(B.SlotAddr(HeldSlot), mtPtr));
   end
+  else if (ASub <> nil) and (ASub.BaseExpr is TStringSubscriptExpr) and
+          IsPlainStaticArray(ASub.BaseExpr.ResolvedType) and (ASub.BaseExpr.ResolvedType.Kind = tyStaticArray) and
+          (ASub.PropWriteInfo = nil) and (ASub.SetterCall = nil) and (ASub.IndexExpr <> nil) and
+          IsFieldPlace(TStringSubscriptExpr(ASub.BaseExpr).StrExpr) then
+  begin
+    { a fixed array that is an element of a fixed array in a field: where
+      the inner one is (the outer index and its check), the value, then
+      the inner index and its check.  Upstream's order. }
+    Arr := ASub.BaseExpr.ResolvedType;
+    RecvReg := B.Copy(mtPtr, ArrayStorage(ASub.BaseExpr, HeldType));
+    Value := LowerValueOf(ASub.ValueExpr, ElemTypeOf(Arr));
+    Owned := FOwned;
+    Idx := LowerInt(ASub.IndexExpr, 'array index');
+    StoreAt(ElemAddr(B.R(RecvReg, mtPtr), Arr, Idx), ElemTypeOf(Arr), Value, Owned, False,
+      'array element');
+    Exit;
+  end
   else if ASub <> nil then
   begin
     if (not ASub.IsImplicitSelf) or (ASub.ImplicitFieldInfo = nil) or (ASub.BaseExpr <> nil) or
@@ -1087,26 +1113,7 @@ begin
   N := LowerInt(TASTExpr(ACall.Args.Items[1]), 'SetLength');
   Storage := ArrayStorage(TASTExpr(ACall.Args.Items[0]), Arr);
   Elem := ElemTypeOf(Arr);
-  Hook := '?';
-  case ArcScopeExitReleaseKind(Elem) of
-    arkNone:   Hook := '';
-    arkString: Hook := '_DynElemsString';
-    arkClass:  Hook := '_DynElemsClass';
-  end;
-  if (Hook = '?') and (ArcScopeExitReleaseKind(Elem) = arkAggregate) and (FEnv <> nil) then
-  begin
-    { elements with counted content: a routine made for their type; else
-      the one upstream made for them }
-    Hook := FEnv.OwnElemHook(Elem);
-    if Hook = '' then
-      Hook := FEnv.ElemHook(FFunc.Name);
-    if (Hook = '') and (Elem.Kind = tyRecord) then
-      { more than one in this routine: the one made for this shape }
-      Hook := FEnv.ElemHookFor(FFunc.Name,
-        IntToStr(Elem.RawSize()) + ' ' + RecordFields(Elem));
-    if Hook = '' then
-      Hook := '?';
-  end;
+  Hook := DynElemHook(Elem);
   if Hook = '?' then
     Unsupported('SetLength of an array of ' + Elem.Name);
   P := B.R(B.Load(mtPtr, Storage), mtPtr);
@@ -1394,7 +1401,10 @@ begin
      ((KindOf(V.Desc) <> KindOf(CurT)) or (IsManaged(V.Desc) <> IsManaged(CurT))) then
     Unsupported('for-in over an enumerator whose current value, a ' + CurT.Name +
       ', is not of the kind of the variable, a ' + V.Desc.Name)
-  else if (V = nil) or V.ByRef or (V.Desc = nil) or
+  { (a variable of the parent, in a nested routine, is written through the
+    place the parent handed over: a string or a value that is not counted) }
+  else if (V = nil) or (V.ByRef and not V.HasPlace) or (V.Desc = nil) or
+     (V.HasPlace and (CurT <> nil) and IsManaged(CurT) and (CurT.Kind <> tyString)) or
      (CurT = nil) or (CurT.Kind in [tyRecord, tyInterface, tyStaticArray]) or
      IsMethodPtr(CurT) or IsRefProc(CurT) or (KindOf(CurT) = vkNone) or
      (KindOf(V.Desc) <> KindOf(CurT)) or (IsManaged(V.Desc) <> IsManaged(CurT)) or

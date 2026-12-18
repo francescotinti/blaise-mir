@@ -286,6 +286,8 @@ type
     function ArrayStorage(AExpr: TASTExpr; out AArr: TTypeDesc): TMirOperand; virtual; abstract;
     function ElemAddr(AStorage: TMirOperand; AArr: TTypeDesc; AIdx: TMirOperand): TMirOperand; virtual; abstract;
     function OpenArrayVar(AExpr: TASTExpr): TLocal; virtual; abstract;
+    function DynElemHook(AElem: TTypeDesc): string;
+    function LowerDynLiteral(ALit: TArrayLiteralExpr): TMirOperand; virtual; abstract;
     function OpenElemCovered(AElem: TTypeDesc): Boolean;
     function OpenElemReached(AElem: TTypeDesc): Boolean;
   public
@@ -460,6 +462,17 @@ begin
     Result := IsIntf(AExpr.ResolvedType)
   else if (AExpr is TFieldAccessExpr) and TFieldAccessExpr(AExpr).IsInterfaceCall then
     Result := IsIntf(AExpr.ResolvedType)
+  else if (AExpr is TFuncCallExpr) and TFuncCallExpr(AExpr).IsIndirectCall and
+          (TFuncCallExpr(AExpr).ResolvedProcType is TProceduralTypeDesc) then
+    { a call through a variable that holds a routine or a closure }
+    Result := IsIntf(TProceduralTypeDesc(TFuncCallExpr(AExpr).ResolvedProcType).ReturnType)
+  else if (AExpr is TFuncCallExpr) and TFuncCallExpr(AExpr).IsProcFieldCall and
+          (TFuncCallExpr(AExpr).ProcFieldInfo <> nil) and
+          (TFuncCallExpr(AExpr).ProcFieldInfo.TypeDesc is TProceduralTypeDesc) then
+    Result := IsIntf(TProceduralTypeDesc(TFuncCallExpr(AExpr).ProcFieldInfo.TypeDesc).ReturnType)
+  else if (AExpr is TMethodCallExpr) and TMethodCallExpr(AExpr).IsProcFieldCall and
+          (TMethodCallExpr(AExpr).ResolvedMethod = nil) then
+    Result := IsIntf(AExpr.ResolvedType)
   else if (AExpr is TFieldAccessExpr) and (TFieldAccessExpr(AExpr).PropRead <> nil) and
           (TFieldAccessExpr(AExpr).PropReadDecl <> nil) and
           (TFieldAccessExpr(AExpr).PropIndexExpr = nil) and (not TFieldAccessExpr(AExpr).IsGlobal) then
@@ -581,6 +594,11 @@ begin
     if (not SameText(ADecl.EnvCaptured.Strings[I], 'Self')) and
        (F.IsUnretained or ((KindOf(F.TypeDesc) = vkNone) and (not IsPlainRecord(F.TypeDesc)) and
         (not IsRefProc(F.TypeDesc)) and (not IsIntf(F.TypeDesc)) and
+        { a 'procedure of object' is two words that own nothing; a fixed
+          array with nothing counted in it is its bytes }
+        (not IsMethodPtr(F.TypeDesc)) and
+        (not ((F.TypeDesc <> nil) and (F.TypeDesc.Kind = tyStaticArray) and
+              IsPlainStaticArray(F.TypeDesc))) and
         not ((F.TypeDesc <> nil) and (F.TypeDesc.Kind = tyRecord) and
              FlatRecordFields(F.TypeDesc, 0, Flat)))) then
     begin
@@ -948,8 +966,9 @@ begin
       Unsupported('external routine ' + ADecl.Name);
   end;
   { A routine declared inside this one is called with the addresses of the
-    variables it uses ahead of its arguments (LowerCall).  Its own body, and
-    anything deeper or with a closure's environment, stays upstream's. }
+    variables it uses ahead of its arguments (LowerCall).  One that makes
+    closures has an environment as any routine does; one whose closures
+    use Self, which it has only through its parent, stays upstream's. }
   if ((ADecl.EnclosingDecl <> nil) or ADecl.IsAnonThunk or
       ((ADecl.CapturedVars <> nil) and (ADecl.CapturedVars.Count > 0))) and
      { the body of a closure that shares nothing with the routine it is
@@ -962,16 +981,16 @@ begin
        parent's variables are its first parameters (TLowering.Run) }
      not ((not AIsCallee) and (ADecl.EnclosingDecl <> nil) and (not ADecl.IsAnonThunk) and
           (ADecl.OwnerTypeName = '') and
-          ((ADecl.EnvCaptured = nil) or (ADecl.EnvCaptured.Count = 0))) and
+          ((ADecl.EnvCaptured = nil) or (ADecl.EnvCaptured.IndexOf('Self') < 0))) and
      { a nested routine calling itself or one declared beside it }
      not (AIsCallee and (FDecl <> nil) and (FDecl.EnclosingDecl <> nil) and
           (not FDecl.IsAnonThunk) and (ADecl.EnclosingDecl = FDecl.EnclosingDecl) and
           (not ADecl.IsAnonThunk) and (ADecl.OwnerTypeName = '') and
-          ((ADecl.EnvCaptured = nil) or (ADecl.EnvCaptured.Count = 0))) and
+          ((ADecl.EnvCaptured = nil) or (ADecl.EnvCaptured.IndexOf('Self') < 0))) and
      not (AIsCallee and (ADecl.EnclosingDecl = FDecl) and (FDecl <> nil) and
           (not FDecl.IsAnonThunk) and
           (not ADecl.IsAnonThunk) and (ADecl.OwnerTypeName = '') and
-          ((ADecl.EnvCaptured = nil) or (ADecl.EnvCaptured.Count = 0))) then
+          ((ADecl.EnvCaptured = nil) or (ADecl.EnvCaptured.IndexOf('Self') < 0))) then
   begin
     if ADecl.IsAnonThunk and (EnvRefusal(ADecl) <> '') then
       Unsupported('closure with ' + EnvRefusal(ADecl));
@@ -996,7 +1015,10 @@ begin
         value only, which is the form that keeps its own reference }
       if P.IsVarParam or P.IsOutParam or P.IsOpenArray then
         Unsupported('interface parameter ' + P.ParamName + ' that is not by value');
-      if (ADecl.CapturedVars <> nil) and (ADecl.CapturedVars.Count > 0) then
+      { after the places of the parent's variables, which are arguments
+        as any other; only while everything is in a register }
+      if (ADecl.CapturedVars <> nil) and (ADecl.CapturedVars.Count > 0) and
+         (ADecl.CapturedVars.Count + ADecl.Params.Count + 1 > 6) then
         Unsupported('interface parameter ' + P.ParamName + ' of a nested routine');
       { its two words are two arguments one after the other, in registers
         while there are any and then on the stack, as upstream passes
@@ -1019,9 +1041,14 @@ begin
       { two words: where the elements start, and the last index.  The
         routine reads the caller's elements and never keeps them, const or
         not: upstream makes no copy of one passed by value. }
-      if P.IsOutParam or
-         not (P.ResolvedType is TOpenArrayTypeDesc) or
-         not OpenElemReached(TOpenArrayTypeDesc(P.ResolvedType).ElementType) then
+      { (out, with elements that hold nothing counted, is var: upstream
+        clears nothing on either side) }
+      if not (P.ResolvedType is TOpenArrayTypeDesc) or
+         not OpenElemReached(TOpenArrayTypeDesc(P.ResolvedType).ElementType) or
+         (P.IsOutParam and
+          (IsManaged(TOpenArrayTypeDesc(P.ResolvedType).ElementType) or
+           not (KindOf(TOpenArrayTypeDesc(P.ResolvedType).ElementType) in
+             [vkInt, vkBool, vkPtr, vkFloat, vkF32]))) then
         Unsupported('open-array parameter ' + P.ParamName);
       { its two words are two integer arguments one after the other; a
         float beside them goes in its own registers }
@@ -1162,6 +1189,33 @@ begin
     MirFieldAt(AFields, I, K, Ofs);
     B.Retain(K, B.R(B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(AAddr, mtPtr),
       B.Imm(Ofs, mtPtr)), mtPtr)), mtPtr));
+  end;
+end;
+
+{ The routine the runtime calls to retain and release the elements of a
+  dynamic array of AElem: '' when they hold nothing counted, '?' when there
+  is none to name. }
+function TLowerBase.DynElemHook(AElem: TTypeDesc): string;
+begin
+  Result := '?';
+  case ArcScopeExitReleaseKind(AElem) of
+    arkNone:   Result := '';
+    arkString: Result := '_DynElemsString';
+    arkClass:  Result := '_DynElemsClass';
+  end;
+  if (Result = '?') and (ArcScopeExitReleaseKind(AElem) = arkAggregate) and (FEnv <> nil) then
+  begin
+    { elements with counted content: a routine made for their type; else
+      the one upstream made for them }
+    Result := FEnv.OwnElemHook(AElem);
+    if Result = '' then
+      Result := FEnv.ElemHook(FFunc.Name);
+    if (Result = '') and (AElem.Kind = tyRecord) then
+      { more than one in this routine: the one made for this shape }
+      Result := FEnv.ElemHookFor(FFunc.Name,
+        IntToStr(AElem.RawSize()) + ' ' + RecordFields(AElem));
+    if Result = '' then
+      Result := '?';
   end;
 end;
 
