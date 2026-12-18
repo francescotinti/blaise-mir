@@ -1984,3 +1984,34 @@ A field declared twice by mistake in section 97 (`FSelfPlace`, already the place
 - Tests: `capclos`, `ownclos`, `intfchain`. 149 programs; `intfchain` is left out of the debugger sessions for the reason already listed (an interface `Result`).
 - The four projects in `--mir-own` mode: 412 routines refused.
 
+
+## 99. Records and interfaces everywhere a closure, a nested routine or a call meets them; weak variables (18 December 2026)
+
+Fifth step. Each form was read in upstream's output first and has a test program; the four projects' refusals were the list to work from.
+
+**Closures.**
+
+- A record with a closure field counts the closure's environment (its second word) among what the record holds, like any counted field.
+- A routine and its closures may share an interface (its two words in the environment, which owns the object's reference; a parameter's are copied in with a reference for the copy) and a record with counted fields (it lives in the environment, whose cleanup walks it). A call through a shared interface takes a reference of its own for the statement, as upstream's does.
+- A closure written inside a closure shares the outer routine's variables only (upstream refuses anything else) and is made with the environment the outer closure runs with.
+- The refusal of a routine whose closures share something not covered says what (`routine whose locals a closure captures: shared variable A of type array[0..1] of Float32`).
+
+**A receiver's reference lasts the statement.** A call through an interface that is not a variable the routine owns took its reference for the call only; upstream keeps it until the statement ends and gives the statement's references back last in, first out. The lowering does the same now. Nothing printed differently before; the order of the releases is upstream's now.
+
+**Interfaces.**
+
+- A method called through an interface that returns a record: the record comes back in the place being assigned, or in a block of the frame. What the place held is given up *and cleared* before the arguments are evaluated; a record that comes through a buffer is cleared again after them; no reference to the receiver is taken. So `R := FTool.Run(R.Output, R.Code)` passes an empty `R.Output`: that is what upstream's build does, and the test (`intfrec`) prints it.
+- An interface parameter no longer has to find two registers: its two words are two arguments one after the other, in registers while there are any and then on the stack, as upstream passes them.
+- The interface a call returns, used where it stands: as an argument (the call fills two words of the frame, which are lent; the reference is given back when the call it was an argument of has returned), as the value of an interface `Result`, dropped by a statement, and cast to a class (the object, borrowed; the reference lasts until the statement ends).
+- An interface place cast to a class is its first word, borrowed.
+
+**Nested routines** may use a record or an interface of the routine they are written in. Upstream hands the nested routine an address for each: of a local record, the record itself; of a record parameter (by value, const or var), the word of the frame that holds the record's address; of an interface, its two words. Both sides follow that, which is also what a hybrid build needs when only one of the two is lowered here.
+
+**Weak variables.** A `[Weak]` object variable of a routine is a word the runtime knows of: `_WeakAssign` writes it (a reference a call handed over is given back after), it is read as it is, a call on it takes a reference for the statement, and `_WeakClear` forgets it when the routine leaves. The IR has a slot kind for it, `managed weak`: the emitter clears the word on entry and lists it in the unwind table with upstream's shape (6), so that an exception passing through the routine has the runtime forget the place too. A weak variable shared with a closure is a word of the environment, which the environment's cleanup clears. Taking its address, `Free` on it and using it from a nested routine are refused.
+
+Differences from upstream:
+
+- a routine whose weak variable lives in the environment has, in upstream's frame, an unused word that it still clears on the way out (`_WeakClear` of a place the runtime was never told of, which does nothing). The lowering has no such word and makes no such call.
+
+- Tests: `recclos`, `caprec`, `nestclos`, `intfrec`, `intfstack`, `intfvals`, `intfcast`, `nestcap`, `weakloc`, `weakcap`; a unit test for the weak slot. 159 programs. `intfcast`, `intfrec`, `intfvals`, `nestcap` and `recclos` are left out of the debugger sessions: upstream shows a `Result` returned through an address as that address, and a record or an interface of the parent in a nested routine as an error or as the frame's bytes.
+- The four projects in `--mir-own` mode: 205 routines refused; 9 of the 65 builds complete.

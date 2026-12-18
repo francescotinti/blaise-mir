@@ -35,6 +35,7 @@ const
   UNW_SHAPE_STRING = 1;
   UNW_SHAPE_CLASS = 2;
   UNW_SHAPE_DYNARRAY = 4;
+  UNW_SHAPE_WEAK = 6;               { a weak reference: _WeakClear }
 
 type
   EUnwindTable = class(Exception);

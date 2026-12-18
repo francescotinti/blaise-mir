@@ -103,8 +103,13 @@ type
     IsOpen: Boolean;     { an open-array parameter: Reg is where its
                            elements start, the caller's and borrowed }
     High: Int;           { for one, the register its last index arrives in }
+    Shared: Boolean;     { an interface a closure shares with its routine: a call
+                           through it takes a reference of its own, as upstream's does }
     InEnv: Boolean;      { a local a closure of the routine uses: it lives in
                            the routine's environment, not in the frame }
+    Weak: Boolean;       { a [Weak] object variable: a word of the frame or of
+                           the environment that the runtime knows of; it is
+                           read as it is and written only by _WeakAssign }
     HasPlace: Boolean;   { a variable of the parent, in a nested routine }
     Place: Int;          { for one, the register its place arrived in }
   end;
@@ -141,6 +146,8 @@ type
     FStmtKinds: array of TMirArcKind;
     FSelfReg: Int;                { -1 outside a method }
     FWeakSelf: Int;               { where a closure's [Weak Self] is read from, each time; else -1 }
+    FEnvReg: Int;                 { in a closure, the register its environment arrived in: a
+                                    closure written inside it runs with the same one; else -1 }
     FWeakIntfOk: Boolean;         { the interface words being asked for are only read: a weak
                                     field's are read as any other's, as upstream reads them }
     FClosPre: TMirOperand;        { where the closure a field is being given is kept, when the
@@ -291,7 +298,9 @@ function IsPlainStaticArray(AType: TTypeDesc): Boolean;
 function IsRefProc(AType: TTypeDesc): Boolean;
 function EnvOnlySelf(ADecl: TMethodDecl): Boolean;
 function EnvCovered(ADecl: TMethodDecl): Boolean;
+function EnvRefusal(ADecl: TMethodDecl): string;
 function IsIntfCall(AExpr: TASTExpr): Boolean;
+function IsIntfRecordCall(AExpr: TASTExpr): Boolean;
 function EnvCleanupSymbol(ADecl: TMethodDecl): string;
 function CountedArrayFields(AType: TTypeDesc): string;
 function QuietIndex(AExpr: TASTExpr): Boolean;
@@ -424,58 +433,6 @@ end;
 { Whether the environment of the routine's closures is one the IR builds:
   one for the whole routine, every name it shares a field of the record
   the semantic pass made. }
-{ Why the environment a closure runs with is not covered: '' when it is. }
-function EnvRefusal(ADecl: TMethodDecl): string;
-var
-  I, J: Int;
-  F: TFieldInfo;
-  RT: TRecordTypeDesc;
-begin
-  Result := '';
-  { an environment made anew each time a block is entered, for variables
-    the block declares: one word each, or a record with nothing counted }
-  if ADecl.BlockEnvTypes <> nil then
-    for I := 0 to ADecl.BlockEnvTypes.Count - 1 do
-    begin
-      if not (ADecl.BlockEnvTypes.Items[I] is TRecordTypeDesc) then
-        Exit('a block''s environment that is not a record');
-      RT := TRecordTypeDesc(ADecl.BlockEnvTypes.Items[I]);
-      for J := 0 to RT.Fields.Count - 1 do
-      begin
-        F := TFieldInfo(RT.Fields.Items[J]);
-        if F.IsWeak or F.IsUnretained or (KindOf(F.TypeDesc) = vkNone) then
-          Exit('a block''s variable ' + F.Name + ' of a kind not covered');
-      end;
-    end;
-  if ADecl.EnvCaptured = nil then
-    Exit;
-  if not (ADecl.EnvType is TRecordTypeDesc) then
-    Exit('an environment that is not a record');
-  for I := 0 to ADecl.EnvCaptured.Count - 1 do
-  begin
-    F := TRecordTypeDesc(ADecl.EnvType).FindField(ADecl.EnvCaptured.Strings[I]);
-    { a [Weak Self] is a place the runtime knows of (_WeakAssign) and
-      clears; any other weak capture is not covered }
-    if (F = nil) or (F.IsWeak and not SameText(ADecl.EnvCaptured.Strings[I], 'Self')) then
-      Exit('a weak capture of ' + ADecl.EnvCaptured.Strings[I]);
-    { a closure the routine shares is two words of the environment, which
-      owns the reference to that closure's own environment }
-    if (not SameText(ADecl.EnvCaptured.Strings[I], 'Self')) and
-       (F.IsUnretained or ((KindOf(F.TypeDesc) = vkNone) and (not IsPlainRecord(F.TypeDesc)) and
-        not IsRefProc(F.TypeDesc))) then
-    begin
-      if F.TypeDesc <> nil then
-        Exit('shared variable ' + F.Name + ' of type ' + F.TypeDesc.Name);
-      Exit('shared variable ' + F.Name);
-    end;
-  end;
-end;
-
-function EnvCovered(ADecl: TMethodDecl): Boolean;
-begin
-  Result := EnvRefusal(ADecl) = '';
-end;
-
 { Whether AExpr is a call that returns an interface: to a routine of the
   program, or through an interface. }
 function IsIntfCall(AExpr: TASTExpr): Boolean;
@@ -491,6 +448,17 @@ begin
     Result := IsIntf(AExpr.ResolvedType)
   else if (AExpr is TFieldAccessExpr) and TFieldAccessExpr(AExpr).IsInterfaceCall then
     Result := IsIntf(AExpr.ResolvedType);
+end;
+
+{ Whether AExpr is a call through an interface that returns a record. }
+function IsIntfRecordCall(AExpr: TASTExpr): Boolean;
+begin
+  Result := (AExpr.ResolvedType <> nil) and (AExpr.ResolvedType.Kind = tyRecord) and
+    (((AExpr is TMethodCallExpr) and (TMethodCallExpr(AExpr).ResolvedClassType <> nil) and
+      (TMethodCallExpr(AExpr).ResolvedClassType.Kind = tyInterface) and
+      (TMethodCallExpr(AExpr).ResolvedMethod = nil) and
+      (not TMethodCallExpr(AExpr).IsProcFieldCall)) or
+     ((AExpr is TFieldAccessExpr) and TFieldAccessExpr(AExpr).IsInterfaceCall));
 end;
 
 { The routine upstream emits to clear the routine's environment. }
@@ -522,6 +490,15 @@ begin
         Exit(False);
       Continue;
     end;
+    if ArcTypeIsRefClosure(F.TypeDesc) and (not F.IsWeak) and (not F.IsUnretained) and
+       (((ABase + F.Offset) mod 8) = 0) then
+    begin
+      { a closure: its environment, the second word }
+      if AList <> '' then
+        AList := AList + ' ';
+      AList := AList + MirArcKindName(akClass) + ' ' + IntToStr(ABase + F.Offset + 8);
+      Continue;
+    end;
     if (not IsManaged(F.TypeDesc)) or F.IsWeak or F.IsUnretained or
        ArcTypeIsRefClosure(F.TypeDesc) or (((ABase + F.Offset) mod 8) <> 0) then
       Exit(False);
@@ -529,6 +506,66 @@ begin
       AList := AList + ' ';
     AList := AList + MirArcKindName(ArcKindOf(F.TypeDesc)) + ' ' + IntToStr(ABase + F.Offset);
   end;
+end;
+
+{ Why the environment a closure runs with is not covered: '' when it is. }
+function EnvRefusal(ADecl: TMethodDecl): string;
+var
+  I, J: Int;
+  F: TFieldInfo;
+  RT: TRecordTypeDesc;
+  Flat: string;
+begin
+  Result := '';
+  { an environment made anew each time a block is entered, for variables
+    the block declares: one word each, or a record with nothing counted }
+  if ADecl.BlockEnvTypes <> nil then
+    for I := 0 to ADecl.BlockEnvTypes.Count - 1 do
+    begin
+      if not (ADecl.BlockEnvTypes.Items[I] is TRecordTypeDesc) then
+        Exit('a block''s environment that is not a record');
+      RT := TRecordTypeDesc(ADecl.BlockEnvTypes.Items[I]);
+      for J := 0 to RT.Fields.Count - 1 do
+      begin
+        F := TFieldInfo(RT.Fields.Items[J]);
+        if F.IsWeak or F.IsUnretained or (KindOf(F.TypeDesc) = vkNone) then
+          Exit('a block''s variable ' + F.Name + ' of a kind not covered');
+      end;
+    end;
+  if ADecl.EnvCaptured = nil then
+    Exit;
+  if not (ADecl.EnvType is TRecordTypeDesc) then
+    Exit('an environment that is not a record');
+  for I := 0 to ADecl.EnvCaptured.Count - 1 do
+  begin
+    F := TRecordTypeDesc(ADecl.EnvType).FindField(ADecl.EnvCaptured.Strings[I]);
+    { a [Weak Self] is a place the runtime knows of (_WeakAssign) and
+      clears; any other weak capture is not covered }
+    if (F = nil) or (F.IsWeak and (not SameText(ADecl.EnvCaptured.Strings[I], 'Self')) and
+       ((F.TypeDesc = nil) or (F.TypeDesc.Kind <> tyClass))) then
+      Exit('a weak capture of ' + ADecl.EnvCaptured.Strings[I]);
+    { a closure the routine shares is two words of the environment, which
+      owns the reference to that closure's own environment }
+    { an interface is its two words, the environment owning the object's
+      reference; a record lives there with what it counts, which the
+      environment's cleanup walks }
+    Flat := '';
+    if (not SameText(ADecl.EnvCaptured.Strings[I], 'Self')) and
+       (F.IsUnretained or ((KindOf(F.TypeDesc) = vkNone) and (not IsPlainRecord(F.TypeDesc)) and
+        (not IsRefProc(F.TypeDesc)) and (not IsIntf(F.TypeDesc)) and
+        not ((F.TypeDesc <> nil) and (F.TypeDesc.Kind = tyRecord) and
+             FlatRecordFields(F.TypeDesc, 0, Flat)))) then
+    begin
+      if F.TypeDesc <> nil then
+        Exit('shared variable ' + F.Name + ' of type ' + F.TypeDesc.Name);
+      Exit('shared variable ' + F.Name);
+    end;
+  end;
+end;
+
+function EnvCovered(ADecl: TMethodDecl): Boolean;
+begin
+  Result := EnvRefusal(ADecl) = '';
 end;
 
 { For a fixed array of objects or strings that is not too long: its elements
@@ -786,6 +823,7 @@ begin
   FSelfPlace := -1;
   FWeakSelf := -1;
   FWeakIntfOk := False;
+  FEnvReg := -1;
   FClosPre := nil;
   FEnvSlot := '';
   FRecDestReg := -1;
@@ -929,31 +967,14 @@ begin
         Unsupported('interface parameter ' + P.ParamName + ' that is not by value');
       if (ADecl.CapturedVars <> nil) and (ADecl.CapturedVars.Count > 0) then
         Unsupported('interface parameter ' + P.ParamName + ' of a nested routine');
-      { its two words must both find a register among the six: a receiver
-        and the address of a result that comes through a buffer go first }
-      J := I;
-      if ADecl.OwnerTypeName <> '' then
-        Inc(J);
-      if (ADecl.ResolvedReturnType <> nil) and
-         ((ADecl.ResolvedReturnType.Kind in [tyRecord, tyStaticArray, tySet]) or
-          IsIntf(ADecl.ResolvedReturnType) or IsRefProc(ADecl.ResolvedReturnType) or
-          IsMethodPtr(ADecl.ResolvedReturnType)) then
-        Inc(J);
-      if J + 2 > 6 then
-        Unsupported('interface parameter ' + P.ParamName + ' that may be passed on the stack');
+      { its two words are two arguments one after the other, in registers
+        while there are any and then on the stack, as upstream passes
+        them: the first may be the last in a register.  Not after a float
+        or an open array, whose places are counted differently. }
       for K := 0 to I - 1 do
-      begin
-        { an interface before it took two registers }
-        if IsIntf(TMethodParam(ADecl.Params.Items[K]).ResolvedType) and
-           not (TMethodParam(ADecl.Params.Items[K]).IsVarParam or
-                TMethodParam(ADecl.Params.Items[K]).IsOutParam) then
-          Inc(J)
-        else if TMethodParam(ADecl.Params.Items[K]).IsOpenArray or
+        if TMethodParam(ADecl.Params.Items[K]).IsOpenArray or
            (KindOf(TMethodParam(ADecl.Params.Items[K]).ResolvedType) in [vkFloat, vkF32]) then
           Unsupported('interface parameter ' + P.ParamName + ' after one that is not one word');
-      end;
-      if J + 2 > 6 then
-        Unsupported('interface parameter ' + P.ParamName + ' that may be passed on the stack');
       Continue;
     end;
     if IsRefProc(P.ResolvedType) then
@@ -1076,6 +1097,16 @@ begin
         Unsupported('record ' + AType.Name + ', whose field ' + F.Name +
           ' is counted in a way that is not handled');
       AddRecordFields(F.TypeDesc, ABase + F.Offset, AList);
+      Continue;
+    end;
+    if ArcTypeIsRefClosure(F.TypeDesc) and (not F.IsWeak) and (not F.IsUnretained) and
+       (((ABase + F.Offset) mod 8) = 0) then
+    begin
+      { a closure: its environment, the second word, counted as an object
+        is.  As upstream's walk of the record has it. }
+      if AList <> '' then
+        AList := AList + ' ';
+      AList := AList + MirArcKindName(akClass) + ' ' + IntToStr(ABase + F.Offset + 8);
       Continue;
     end;
     if (not IsManaged(F.TypeDesc)) or F.IsWeak or ArcTypeIsRefClosure(F.TypeDesc) then
@@ -1371,6 +1402,8 @@ end;
 
 function TLowerBase.AddrOf(AVar: TLocal): TMirOperand;
 begin
+  if AVar.Weak then
+    Unsupported('address of a weak variable');
   if AVar.Slot <> '' then
     Result := B.R(B.SlotAddr(AVar.Slot), mtPtr)
   else

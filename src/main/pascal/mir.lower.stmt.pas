@@ -14,6 +14,8 @@ type
   protected
     procedure LowerFieldAssignment(AStmt: TFieldAssignment);
     procedure WeakIntfStore(APlace: Int; AExpr: TASTExpr);
+    function IntfDiscardPlace: Int;
+    procedure IntfDiscard(APlace: Int);
     procedure WeakStore(AAddr, AValue: TMirOperand; AOwned: Boolean);
     procedure LowerAssignment(AStmt: TAssignment);
     procedure StoreElement(AField: TFieldAssignment; ASub: TStaticSubscriptAssign);
@@ -226,6 +228,29 @@ begin
     B.Call('_ClassRelease', mtVoid, [Keep]);
 end;
 
+{ Two words of the frame for an interface a call returns and the statement
+  does not use: the next call that returns one writes them. }
+function TLowerStmt.IntfDiscardPlace: Int;
+var
+  Sym: string;
+begin
+  Sym := 'it.' + IntToStr(B.NewReg());
+  B.AddSlot(Sym, 16, 8);
+  Result := B.SlotAddr(Sym);
+  FIntfDestReg := Result;
+end;
+
+{ The reference those two words came to hold is given back. }
+procedure TLowerStmt.IntfDiscard(APlace: Int);
+begin
+  if FIntfDestReg >= 0 then
+  begin
+    FIntfDestReg := -1;
+    Unsupported('interface result of a call of a kind not covered, in a statement');
+  end;
+  B.Release(akClass, B.R(B.Load(mtPtr, B.R(APlace, mtPtr)), mtPtr));
+end;
+
 { A weak interface field, its two words at APlace, given nil or another
   interface value: the table's word is stored and the runtime is told of
   the object's (_WeakAssign), which it clears when the object goes.  No
@@ -344,7 +369,26 @@ begin
     Exit;
   end;
   if AStmt.IsWeakLhs then
-    Unsupported('assignment to a weak variable');
+  begin
+    { a [Weak] object variable of this routine, in the frame or shared with
+      a closure: the runtime writes the word and notes where it is; no
+      reference is taken, and one a call handed over is given back after.
+      As upstream has it. }
+    V := nil;
+    if AStmt.ImplicitSelfField = nil then
+      V := FindVar(AStmt.Name);
+    if (V = nil) or (not V.Weak) or (not V.ByRef) then
+      Unsupported('assignment to a weak variable');
+    Mark := FHeld.Count;
+    Value := LowerExpr(AStmt.Expr);
+    Owned := FOwned;
+    FOwned := False;
+    B.Call('_WeakAssign', mtVoid, [B.R(V.Reg, mtPtr), Value]);
+    if Owned and Value.IsReg then
+      B.Release(akClass, Dup(Value));
+    DropTemps(Mark);
+    Exit;
+  end;
   if AStmt.ImplicitSelfField <> nil then
   begin
     { a bare field name inside a method }
@@ -388,6 +432,13 @@ begin
        not IsPlainRecord(Field.TypeDesc) then
     begin
       CallViaTemp(FieldAddr(SelfValue(), Field), Field.TypeDesc, AStmt.Expr);
+      Exit;
+    end;
+    if IsIntfRecordCall(AStmt.Expr) and (Field.TypeDesc <> nil) and (Field.TypeDesc.Kind = tyRecord) then
+    begin
+      { through an interface the call writes the field itself: its place
+        first, as upstream has it }
+      CallInto(B.R(B.Copy(mtPtr, FieldAddr(SelfValue(), Field)), mtPtr), AStmt.Expr);
       Exit;
     end;
     if IsPlainStaticArray(Field.TypeDesc) and IsPlainStaticArray(AStmt.Expr.ResolvedType) and
@@ -434,6 +485,12 @@ begin
     end;
     if IsRecordCall(AStmt.Expr) and not CallAliasesDest(AStmt.Expr, AStmt.Name, True) then
     begin
+      CallInto(GlobalAddr(AStmt.Name), AStmt.Expr);
+      Exit;
+    end;
+    if IsIntfRecordCall(AStmt.Expr) and (AStmt.ResolvedLhsType.Kind = tyRecord) then
+    begin
+      { through an interface the call always writes the variable itself }
       CallInto(GlobalAddr(AStmt.Name), AStmt.Expr);
       Exit;
     end;
@@ -500,6 +557,8 @@ begin
     AssignClosure(V.Reg, AStmt.Expr, 0);
     Exit;
   end;
+  if V.Weak then
+    Unsupported('assignment to a weak variable');
   if IsMethodPtr(V.Desc) then
   begin
     if V.ByRef or (V.Slot <> '') then
@@ -511,8 +570,10 @@ begin
   begin
     if not V.ByRef then
       Unsupported('assignment to an interface that is not a variable of this routine');
+    { Result too: the call fills two words of the frame, then what the
+      caller's place held is given up and it takes them, as upstream has it }
     AssignIntf(V.Reg, B.Binary(moAdd, mtPtr, B.R(V.Reg, mtPtr), B.Imm(8, mtPtr)), AStmt.Expr,
-      V.Fields <> '', V.Desc);
+      True, V.Desc);
     Exit;
   end;
   Tail := InPlaceAppendTail(AStmt, FAppendReach);
@@ -532,6 +593,15 @@ begin
      ((V.Desc.Kind = tyRecord) or IsPlainStaticArray(V.Desc)) and (not V.IsConst) and
      not CallAliasesDest(AStmt.Expr, AStmt.Name, False) then
   begin
+    CallInto(B.R(V.Reg, mtPtr), AStmt.Expr);
+    Exit;
+  end;
+  if IsIntfRecordCall(AStmt.Expr) and V.ByRef and (V.Slot = '') and (V.Desc <> nil) and
+     (V.Desc.Kind = tyRecord) and (not V.IsConst) then
+  begin
+    { through an interface the call always writes the variable itself:
+      what it held is given up before the arguments are evaluated, and an
+      argument that reads it finds it so.  As upstream. }
     CallInto(B.R(V.Reg, mtPtr), AStmt.Expr);
     Exit;
   end;
@@ -2158,7 +2228,7 @@ begin
     V := nil;
     if AStmt.ObjExpr = nil then
       V := FindVar(AStmt.ObjectName);
-    if (V = nil) or (V.Desc = nil) or (V.Desc.Kind <> tyClass) or
+    if (V = nil) or (V.Desc = nil) or (V.Desc.Kind <> tyClass) or V.Weak or
        ((V.Slot = '') and not V.ByRef) then
       Unsupported('Free of something that is not a local or a field of Self');
     if V.Slot <> '' then
@@ -2274,6 +2344,7 @@ end;
 
 procedure TLowerStmt.LowerOneStmt(AStmt: TASTStmt);
 var
+  IDisc: Int;
   ThenL, ElseL, Join, Head, Body, Done: string;
   Cond, Addr: TMirOperand;
   Call: TProcCall;
@@ -2465,6 +2536,19 @@ begin
     else if (Call.ResolvedDecl = nil) and (not Call.ResolvesToUserRoutine) and
             LowerBuiltinProc(Call) then
       { done }
+    else if (Call.ResolvedDecl <> nil) and
+            IsIntf(TMethodDecl(Call.ResolvedDecl).ResolvedReturnType) then
+    begin
+      { an interface nobody takes: the call fills two words of the frame,
+        and their reference is given back.  As upstream. }
+      IDisc := IntfDiscardPlace();
+      if Call.IsImplicitSelfMethod then
+        LowerCall(TMethodDecl(Call.ResolvedDecl), Call.Args, Call.Name,
+          SelfValue(), TMethodDecl(Call.ResolvedDecl).VTableSlot >= 0)
+      else
+        LowerCall(TMethodDecl(Call.ResolvedDecl), Call.Args, Call.Name);
+      IntfDiscard(IDisc);
+    end
     else if Call.IsImplicitSelfMethod and (Call.ResolvedDecl <> nil) then
       DiscardResult(LowerCall(TMethodDecl(Call.ResolvedDecl), Call.Args, Call.Name,
         SelfValue(), TMethodDecl(Call.ResolvedDecl).VTableSlot >= 0),
@@ -2531,6 +2615,9 @@ begin
     begin
       if MS.IsImplicitSelf and (MS.ImplicitBaseInfo = nil) then
         Unsupported('interface call on a field');
+      IDisc := -1;
+      if IsIntf(MS.ResolvedReturnTypeDesc) then
+        IDisc := IntfDiscardPlace();
       if MS.IsImplicitSelf then
         Cond := LowerIntfCall(MS.ObjectName, MS.ObjExpr, MS.IsGlobal or MS.IsVarParam,
           MS.ResolvedClassType, MS.Name, MS.Args, MS.ResolvedReturnTypeDesc, MS.ImplicitBaseInfo)
@@ -2538,7 +2625,9 @@ begin
         Cond := LowerIntfCall(MS.ObjectName, MS.ObjExpr, MS.IsGlobal or MS.IsVarParam,
           MS.ResolvedClassType, MS.Name, MS.Args, MS.ResolvedReturnTypeDesc);
       { the reference a function returns is dropped }
-      if (Cond <> nil) and IsManaged(MS.ResolvedReturnTypeDesc) then
+      if IDisc >= 0 then
+        IntfDiscard(IDisc)
+      else if (Cond <> nil) and IsManaged(MS.ResolvedReturnTypeDesc) then
         B.Release(ArcKindOf(MS.ResolvedReturnTypeDesc), Cond);
     end
     else if MS.IsStaticCall then
@@ -2555,9 +2644,15 @@ begin
       Base := nil;
       if MS.IsImplicitSelf then
         Base := MS.ImplicitBaseInfo;
+      IDisc := -1;
+      if (MS.ResolvedMethod <> nil) and IsIntf(TMethodDecl(MS.ResolvedMethod).ResolvedReturnType) then
+        IDisc := IntfDiscardPlace();
       Cond := LowerMemberCall(MS.ObjectName, MS.ObjExpr, Base, TMethodDecl(MS.ResolvedMethod),
         MS.Args, MS.Name, MS.ResolvedClassType, MS.IsGlobal);
-      DiscardResult(Cond, TMethodDecl(MS.ResolvedMethod));
+      if IDisc >= 0 then
+        IntfDiscard(IDisc)
+      else
+        DiscardResult(Cond, TMethodDecl(MS.ResolvedMethod));
     end;
   end
   else if AStmt is TStaticSubscriptAssign then

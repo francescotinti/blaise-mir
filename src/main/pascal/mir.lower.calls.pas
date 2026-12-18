@@ -39,6 +39,7 @@ type
       out AData, AHigh: TMirOperand);
     function MethodPtrPlace(AExpr: TASTExpr): TMirOperand;
     function IntfVar(AExpr: TASTExpr; const AName, AWhat: string): TLocal;
+    function IntfObject(AExpr: TASTExpr; const AWhat: string): TMirOperand;
     procedure IntfWords(AExpr: TASTExpr; const AName: string; AIsGlobal: Boolean;
       ABase: TFieldInfo; const AWhat: string; out AObj, ATab: Int; out AHeld: Boolean);
     function LowerIntfCall(const AObjName: string; AObjExpr: TASTExpr; AIsGlobal: Boolean;
@@ -349,9 +350,10 @@ begin
     N := TIdentExpr(AExpr).Name;
   end;
   Result := FindVar(N);
-  { a const parameter's two words are in the frame too, lent by the caller }
+  { a const parameter's two words are in the frame too, lent by the caller;
+    those of the parent's variable are in the parent's frame }
   if (Result = nil) or (not IsIntf(Result.Desc)) or
-     ((Result.Fields = '') and not Result.IsConst) or not Result.ByRef then
+     ((Result.Fields = '') and (not Result.IsConst) and not Result.HasPlace) or not Result.ByRef then
     Unsupported(AWhat + ' that is not a variable of this routine');
 end;
 
@@ -430,7 +432,40 @@ begin
   V := IntfVar(nil, N, AWhat);
   AObj := V.Reg;
   ATab := B.Binary(moAdd, mtPtr, B.R(V.Reg, mtPtr), B.Imm(8, mtPtr));
-  AHeld := V.Fields <> '';
+  AHeld := (V.Fields <> '') and not V.Shared;
+end;
+
+{ The object behind an interface value, for a cast to a class: the first of
+  its two words, borrowed.  What a call returned is in two words of the
+  frame, and its reference is given back when the statement ends.  As
+  upstream has it. }
+function TLowerCalls.IntfObject(AExpr: TASTExpr; const AWhat: string): TMirOperand;
+var
+  Sym: string;
+  Op: TMirOperand;
+  WObj, WTab: Int;
+  WHeld: Boolean;
+begin
+  if IsIntfCall(AExpr) then
+  begin
+    Sym := 'it.' + IntToStr(B.NewReg());
+    B.AddSlot(Sym, 16, 8);
+    WObj := B.SlotAddr(Sym);
+    FIntfDestReg := WObj;
+    Op := LowerExpr(AExpr);
+    if (FIntfDestReg >= 0) or (not Op.IsReg) or (Op.Reg <> WObj) then
+    begin
+      FIntfDestReg := -1;
+      Unsupported(AWhat + ' from a call of a kind not covered');
+    end;
+    Result := B.R(B.Load(mtPtr, B.R(WObj, mtPtr)), mtPtr);
+    HoldKindForStatement(Dup(Result), akClass);
+    FOwned := False;
+    Exit;
+  end;
+  IntfWords(AExpr, '', False, nil, AWhat, WObj, WTab, WHeld);
+  Result := B.R(B.Load(mtPtr, B.R(WObj, mtPtr)), mtPtr);
+  FOwned := False;
 end;
 
 { An argument for an interface parameter, two operands added to AOps: the
@@ -475,6 +510,28 @@ begin
   end;
   if not IsIntf(AExpr.ResolvedType) then
     Unsupported('argument to ' + AName + ' converted to an interface');
+  if IsIntfCall(AExpr) then
+  begin
+    { what a call returns: that call writes two words of the frame, which
+      are lent as they are; their reference is given back when the call
+      this argument is for has returned.  As upstream. }
+    Sym := 'it.' + IntToStr(B.NewReg());
+    B.AddSlot(Sym, 16, 8);
+    WObj := B.SlotAddr(Sym);
+    FIntfDestReg := WObj;
+    Op := LowerExpr(AExpr);
+    if (FIntfDestReg >= 0) or (not Op.IsReg) or (Op.Reg <> WObj) then
+    begin
+      FIntfDestReg := -1;
+      Unsupported('interface argument to ' + AName + ' from a call of a kind not covered');
+    end;
+    FOwned := False;
+    WTab := B.Load(mtPtr, B.R(WObj, mtPtr));
+    HoldKind(B.R(WTab, mtPtr), akClass);
+    AOps.Add(B.R(WTab, mtPtr));
+    AOps.Add(B.R(B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(WObj, mtPtr), B.Imm(8, mtPtr)), mtPtr)), mtPtr));
+    Exit;
+  end;
   IntfWords(AExpr, '', False, nil, 'interface argument to ' + AName, WObj, WTab, WHeld);
   AOps.Add(B.R(B.Load(mtPtr, B.R(WObj, mtPtr)), mtPtr));
   AOps.Add(B.R(B.Load(mtPtr, B.R(WTab, mtPtr)), mtPtr));
@@ -492,20 +549,26 @@ var
   Intf: TInterfaceTypeDesc;
   Params, Ops: TObjectList;
   P: TIntfParamInfo;
-  I, Idx, Mark, RMark, N, Obj, Tab, Fn, Reg, WObj, WTab, IDest, RTmp: Int;
-  Held, PinPlain, IntfRet: Boolean;
+  I, Idx, Mark, RMark, N, Obj, Tab, Fn, Reg, WObj, WTab, IDest, RTmp, Dest: Int;
+  Held, PinPlain, IntfRet, RecRet, RecSret: Boolean;
   Op: TMirOperand;
-  Ret: TMirType;
+  Ret, RLo, RHi: TMirType;
   MP: TMethodParam;
   Sym: string;
+  FK: TMirArcKind;
+  FOfs: Int;
 begin
   Result := nil;
   { taken before anything else is lowered: an argument's own call must not
     find it }
   IDest := FIntfDestReg;
   FIntfDestReg := -1;
-  if FRecDestReg >= 0 then
-    Unsupported('record assigned from a call through an interface');
+  Dest := FRecDestReg;
+  FRecDestReg := -1;
+  RecRet := (ARet <> nil) and (ARet.Kind = tyRecord);
+  RecSret := False;
+  if (Dest >= 0) and not RecRet then
+    Unsupported('record assigned from a call through an interface that does not return one');
   if not (AIntf is TInterfaceTypeDesc) then
     Unsupported('interface call ' + AMethod + ' on something that is not a variable of this routine');
   Intf := TInterfaceTypeDesc(AIntf);
@@ -522,7 +585,44 @@ begin
   IntfRet := IsIntf(ARet);
   if IntfRet <> (IDest >= 0) then
     Unsupported('interface result of the interface call ' + AMethod + ' that is not assigned to a variable');
-  if (ARet <> nil) and not IntfRet then
+  if RecRet then
+  begin
+    { A record comes back in a place of the caller's: the variable being
+      assigned, or a block of the frame.  What the place held goes first,
+      before the arguments are evaluated; one that comes through a buffer
+      is cleared after them, just before the call.  As upstream has it. }
+    if (AObjExpr <> nil) and IsIntfCall(AObjExpr) then
+      Unsupported('interface call ' + AMethod + ' with a record result, on what a call returns');
+    RecSret := RecordResultBySret(ARet);
+    if (Dest < 0) and not IsPlainRecord(ARet) then
+      Dest := NewRecordTemp(ARet);
+    if Dest < 0 then
+    begin
+      Inc(FRecTemps);
+      Sym := 'rt' + IntToStr(FRecTemps);
+      B.AddSlot(Sym, ((ARet.RawSize() + 7) div 8) * 8, 8);
+      Dest := B.SlotAddr(Sym);
+    end;
+    if not IsPlainRecord(ARet) then
+    begin
+      { given up and cleared: an argument that reads the place finds it
+        empty, as in upstream's build }
+      Sym := RecordFields(ARet);
+      ReleaseFields(Sym, Dest);
+      for I := 0 to MirFieldCount(Sym) - 1 do
+      begin
+        MirFieldAt(Sym, I, FK, FOfs);
+        B.Store(mtPtr, B.Imm(0, mtPtr),
+          B.R(B.Binary(moAdd, mtPtr, B.R(Dest, mtPtr), B.Imm(FOfs, mtPtr)), mtPtr));
+      end;
+    end;
+    if not RecSret then
+    begin
+      RecordResultWords(ARet, RLo, RHi);
+      Ret := RecordResultType(RLo);
+    end;
+  end
+  else if (ARet <> nil) and not IntfRet then
   begin
     if KindOf(ARet) = vkNone then
       Unsupported('interface call ' + AMethod + ' with a result of type ' + ARet.Name);
@@ -580,10 +680,7 @@ begin
       end;
       if (not P.IsVar) and IsIntf(P.TypeDesc) then
       begin
-        { the receiver goes ahead of these: the two words must both be in
-          registers }
-        if Ops.Count > 3 then
-          Unsupported('interface argument to ' + AMethod + ' that may be passed on the stack');
+        { two arguments one after the other }
         IntfArgument(TASTExpr(AArgs.Items[I]), P.TypeDesc, AMethod, Ops);
         Continue;
       end;
@@ -641,12 +738,22 @@ begin
       Obj := B.Load(mtPtr, B.R(WObj, mtPtr));
       Tab := B.Load(mtPtr, B.R(WTab, mtPtr));
     end;
+    if RecRet then
+    begin
+      { upstream takes no reference to the receiver for a call that
+        returns a record }
+      Held := True;
+      if RecSret then
+        B.Call('memset', mtVoid, [B.R(Dest, mtPtr), B.Imm(0, mtI64),
+          B.Imm(ARet.RawSize(), mtI64)]);
+    end;
     if not Held then
     begin
       { nothing of this routine's keeps the object alive: it gets a
-        reference for the call, which may give the place another object }
+        reference, which upstream gives back when the statement ends (the
+        call may give the place another object) }
       B.Retain(akClass, B.R(Obj, mtPtr));
-      HoldKind(B.R(Obj, mtPtr), akClass);
+      HoldKindForStatement(B.R(Obj, mtPtr), akClass);
     end;
     if Idx = 0 then
       Fn := B.Load(mtPtr, B.R(Tab, mtPtr))
@@ -656,12 +763,19 @@ begin
     { the place of an interface result goes ahead of the receiver }
     if IntfRet then
       Ops.Insert(0, B.R(IDest, mtPtr));
+    if RecSret then
+      Ops.Insert(0, B.R(Dest, mtPtr));
     Reg := B.CallIndList(B.R(Fn, mtPtr), Ret, Ops);
+    if RecRet and not RecSret then
+      StoreRecordResult(ARet, Dest, Reg);
     FlushRecordTemps(RMark);
     DropTemps(Mark);
     if IntfRet then
       { the address of the two words, for what asked }
       Result := B.R(IDest, mtPtr)
+    else if RecRet then
+      { a record's value is its address }
+      Result := B.R(Dest, mtPtr)
     else if Ret <> mtVoid then
       Result := Narrow(B.R(Reg, Ret), ARet);
     FCallOwned := IsManaged(ARet);
@@ -814,7 +928,7 @@ begin
   end;
   AME := TAnonMethodExpr(AExpr);
   if AME.ValueSlotName = '' then
-    Unsupported('closure argument to ' + AName + ' of a kind not covered');
+    Unsupported('closure argument to ' + AName + ' with no place set aside for it');
   V := FindVar(AME.ValueSlotName);
   if (V = nil) and (FSection <> nil) then
   begin
@@ -824,7 +938,8 @@ begin
     Exit(B.R(Slot, mtPtr));
   end;
   if (V = nil) or (not IsRefProc(V.Desc)) or (not V.ByRef) or (V.Fields = '') then
-    Unsupported('closure argument to ' + AName + ' of a kind not covered');
+    Unsupported('closure argument to ' + AName + ' whose place ' + AME.ValueSlotName +
+      ' is not a variable of this routine');
   FillClosure(V.Reg, AME, AName);
   Result := B.R(V.Reg, mtPtr);
 end;
@@ -898,7 +1013,14 @@ begin
   if (MD = nil) or (not MD.IsAnonThunk) or
      (not EnvCovered(MD)) or
      ((MD.EnvCaptured <> nil) and (MD.EnvSlotName = '') and (FEnvSlot = '')) or
-     ((MD.EnvSlotName <> '') and ((FDecl.BlockEnvTypes = nil) or FDecl.IsAnonThunk)) then
+     { a closure written inside a closure shares the routine's variables
+       and no others (upstream refuses the rest): it runs with the
+       environment the outer one was handed, which the semantic pass
+       names by the outer one's parameter }
+     ((MD.EnvSlotName <> '') and FDecl.IsAnonThunk and
+      not (SameText(MD.EnvSlotName, '__env') and (FEnvReg >= 0) and (MD.EnvCaptured <> nil) and
+           (MD.EnvType = FDecl.EnvType))) or
+     ((MD.EnvSlotName <> '') and (not FDecl.IsAnonThunk) and (FDecl.BlockEnvTypes = nil)) then
     Unsupported('closure argument to ' + AName + ' of a kind not covered');
   Sym := MirRoutineSymbol(MD);
   if (FEnv = nil) or not FEnv.HasSymbol(Sym) then
@@ -909,7 +1031,9 @@ begin
   if MD.EnvCaptured <> nil then
   begin
     { the routine's environment, or the one its block has at this turn }
-    if MD.EnvSlotName <> '' then
+    if (MD.EnvSlotName <> '') and FDecl.IsAnonThunk then
+      Env := B.R(FEnvReg, mtPtr)
+    else if MD.EnvSlotName <> '' then
       Env := SlotValue('l.' + MD.EnvSlotName)
     else
       Env := SlotValue(FEnvSlot);
@@ -942,7 +1066,9 @@ begin
   if (AField = nil) or (AField.TypeDesc = nil) or (AField.TypeDesc.Kind <> tyProcedural) then
     Unsupported('method call ' + AName + ' of a kind not covered');
   Recv := LowerReceiver(AObj, AExpr, ABase, RecvType, GlobalKind(AGlobal, False));
-  if FRecvRecord then
+  { a record's field is called where the record is; a record a call
+    returned is not covered }
+  if FRecvRecord and FOwned then
     Unsupported('call through a closure of something that is not a borrowed object');
   { an object a call returned is kept until the statement ends, as upstream
     keeps it; a 'procedure of object' field is called as a closure is: its
@@ -1377,13 +1503,20 @@ begin
   end;
   V := FindVar(AName);
   if (V = nil) or (V.Desc = nil) or
-     ((KindOf(V.Desc) = vkNone) and not IsManaged(V.Desc)) or (V.Desc.Kind = tyRecord) then
+     ((KindOf(V.Desc) = vkNone) and (not IsManaged(V.Desc)) and
+      (V.Desc.Kind <> tyRecord) and not IsIntf(V.Desc)) or
+     V.Weak or
+     (((V.Desc.Kind = tyRecord) or IsIntf(V.Desc)) and
+      ((not V.ByRef) or (V.Slot <> '') or V.InEnv or SameText(AName, 'Result'))) then
     Unsupported('variable ' + AName + ' captured by ' + ACallee);
   IsRefParam := False;
   for I := 0 to FDecl.Params.Count - 1 do
     if SameText(TMethodParam(FDecl.Params.Items[I]).ParamName, AName) and
        (TMethodParam(FDecl.Params.Items[I]).IsVarParam or
-        TMethodParam(FDecl.Params.Items[I]).IsOutParam) then
+        TMethodParam(FDecl.Params.Items[I]).IsOutParam or
+        (V.Desc.Kind = tyRecord)) then
+      { a record parameter of any mode is an address the routine holds:
+        the nested routine is handed the place that holds it, as for var }
       IsRefParam := True;
   if V.ByRef and IsRefParam then
   begin
@@ -1575,8 +1708,6 @@ begin
       begin
         { the two words of a variable of this routine, lent for the call:
           the callee takes its own reference }
-        if (Ops.Count > 4) or ((AGlobalSelf <> '') and (Ops.Count > 3)) then
-          Unsupported('interface argument to ' + AName + ' that may be passed on the stack');
         IntfArgument(TASTExpr(AArgs.Items[I]), TMethodParam(ADecl.Params.Items[I]).ResolvedType,
           AName, Ops);
         Continue;
@@ -2866,6 +2997,13 @@ begin
         Result := B.R(B.Convert(moBitcast, mtI64, Result), mtI64)
       else
         Result := B.Imm(Result.Value, mtI64);
+      Exit;
+    end;
+    if (ArgType <> nil) and (ACall.ResolvedType <> nil) and IsIntf(ArgType) and
+       (ACall.ResolvedType.Kind = tyClass) then
+    begin
+      { an interface taken as the object behind it }
+      Result := IntfObject(TASTExpr(ACall.Args.Items[0]), 'cast of an interface to ' + ACall.Name);
       Exit;
     end;
     if (ArgType <> nil) and (ACall.ResolvedType <> nil) and (KindOf(ArgType) = vkInt) and
