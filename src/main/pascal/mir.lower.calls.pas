@@ -228,8 +228,7 @@ begin
   { cdecl is this target's own convention (upstream's ForeignDiffers is
     False for System V), so such an address is called as any other }
   if (PT.IsReference and not IsClosure) or
-     ((PT.CallingConv <> '') and (PT.CallingConv <> 'cdecl')) or (PT.IsMethodPtr and AGlobal) or
-     (PT.IsMethodPtr and (APlace >= 0)) then
+     ((PT.CallingConv <> '') and (PT.CallingConv <> 'cdecl')) or (PT.IsMethodPtr and AGlobal) then
     Unsupported('call through ' + AName + ', which is not a plain routine address');
   if AArgs.Count <> PT.Params.Count then
     Unsupported('call through ' + AName + ' relying on default arguments');
@@ -398,11 +397,12 @@ begin
     else if (AExpr is TFieldAccessExpr) and IsFieldPlace(AExpr) and not ExprMayCall(AExpr) then
     begin
       A := FieldPlace(AExpr, AWhat, Field);
-      if FOwned or (Field = nil) or (not IsIntf(Field.TypeDesc)) or Field.IsWeak or
-         (not A.IsReg) then
+      if FOwned or (Field = nil) or (not IsIntf(Field.TypeDesc)) or
+         (Field.IsWeak and not FWeakIntfOk) or (not A.IsReg) then
         Unsupported(AWhat + ' that is not a variable of this routine');
       AObj := A.Reg;
       ATab := B.Binary(moAdd, mtPtr, B.R(AObj, mtPtr), B.Imm(8, mtPtr));
+      AHeld := Field.IsWeak;
       Exit;
     end
     else
@@ -411,11 +411,14 @@ begin
   if Field <> nil then
   begin
     { a field of Self }
-    if (not IsIntf(Field.TypeDesc)) or Field.IsWeak or (FSelfReg < 0) then
+    if (not IsIntf(Field.TypeDesc)) or (Field.IsWeak and not FWeakIntfOk) or (FSelfReg < 0) then
       Unsupported(AWhat + ' that is not a variable of this routine');
     A := FieldAddr(SelfValue(), Field);
     AObj := B.Copy(mtPtr, A);
     ATab := B.Binary(moAdd, mtPtr, B.R(AObj, mtPtr), B.Imm(8, mtPtr));
+    { a weak field's object is called as it is: upstream takes no
+      reference for the call }
+    AHeld := Field.IsWeak;
     Exit;
   end;
   if G then
@@ -489,13 +492,18 @@ var
   Intf: TInterfaceTypeDesc;
   Params, Ops: TObjectList;
   P: TIntfParamInfo;
-  I, Idx, Mark, RMark, N, Obj, Tab, Fn, Reg, WObj, WTab: Int;
-  Held, PinPlain: Boolean;
+  I, Idx, Mark, RMark, N, Obj, Tab, Fn, Reg, WObj, WTab, IDest, RTmp: Int;
+  Held, PinPlain, IntfRet: Boolean;
   Op: TMirOperand;
   Ret: TMirType;
   MP: TMethodParam;
+  Sym: string;
 begin
   Result := nil;
+  { taken before anything else is lowered: an argument's own call must not
+    find it }
+  IDest := FIntfDestReg;
+  FIntfDestReg := -1;
   if FRecDestReg >= 0 then
     Unsupported('record assigned from a call through an interface');
   if not (AIntf is TInterfaceTypeDesc) then
@@ -511,7 +519,10 @@ begin
   if ((Params = nil) and (N > 0)) or ((Params <> nil) and (Params.Count <> N)) then
     Unsupported('interface call ' + AMethod + ' whose parameters are not known');
   Ret := mtVoid;
-  if ARet <> nil then
+  IntfRet := IsIntf(ARet);
+  if IntfRet <> (IDest >= 0) then
+    Unsupported('interface result of the interface call ' + AMethod + ' that is not assigned to a variable');
+  if (ARet <> nil) and not IntfRet then
   begin
     if KindOf(ARet) = vkNone then
       Unsupported('interface call ' + AMethod + ' with a result of type ' + ARet.Name);
@@ -526,6 +537,32 @@ begin
   { a record an argument's call returns is given up when this call returns }
   RMark := FRecLive.Count;
   try
+    RTmp := -1;
+    if (AObjExpr <> nil) and IsIntfCall(AObjExpr) then
+    begin
+      { the receiver is what a call returns: that call first, into two
+        words of the frame, which hold its reference until this call has
+        returned.  As upstream, which keeps them on the stack. }
+      Sym := 'it.' + IntToStr(B.NewReg());
+      B.AddSlot(Sym, 16, 8);
+      RTmp := B.SlotAddr(Sym);
+      FIntfDestReg := RTmp;
+      Op := LowerExpr(AObjExpr);
+      if (FIntfDestReg >= 0) or (not Op.IsReg) or (Op.Reg <> RTmp) then
+      begin
+        FIntfDestReg := -1;
+        Unsupported('interface call ' + AMethod + ' on a call of a kind not covered');
+      end;
+      FOwned := False;
+    end;
+    if IntfRet then
+    begin
+      { the two words the method writes, cleared before the arguments are
+        evaluated, as upstream has it }
+      B.Store(mtPtr, B.Imm(0, mtPtr), B.R(IDest, mtPtr));
+      B.Store(mtPtr, B.Imm(0, mtPtr),
+        B.R(B.Binary(moAdd, mtPtr, B.R(IDest, mtPtr), B.Imm(8, mtPtr)), mtPtr));
+    end;
     for I := 0 to N - 1 do
     begin
       P := TIntfParamInfo(Params.Items[I]);
@@ -584,10 +621,26 @@ begin
       end;
       Ops.Add(Op);
     end;
-    IntfWords(AObjExpr, AObjName, AIsGlobal, ABase,
-      'interface call ' + AMethod + ' on something', WObj, WTab, Held);
-    Obj := B.Load(mtPtr, B.R(WObj, mtPtr));
-    Tab := B.Load(mtPtr, B.R(WTab, mtPtr));
+    if RTmp >= 0 then
+    begin
+      Obj := B.Load(mtPtr, B.R(RTmp, mtPtr));
+      Tab := B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(RTmp, mtPtr), B.Imm(8, mtPtr)), mtPtr));
+      { given back when this call has returned, after the arguments }
+      HoldKind(B.R(Obj, mtPtr), akClass);
+      Held := True;
+    end
+    else
+    begin
+      FWeakIntfOk := True;
+      try
+        IntfWords(AObjExpr, AObjName, AIsGlobal, ABase,
+          'interface call ' + AMethod + ' on something', WObj, WTab, Held);
+      finally
+        FWeakIntfOk := False;
+      end;
+      Obj := B.Load(mtPtr, B.R(WObj, mtPtr));
+      Tab := B.Load(mtPtr, B.R(WTab, mtPtr));
+    end;
     if not Held then
     begin
       { nothing of this routine's keeps the object alive: it gets a
@@ -600,10 +653,16 @@ begin
     else
       Fn := B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(Tab, mtPtr), B.Imm(Idx * 8, mtPtr)), mtPtr));
     Ops.Insert(0, B.R(Obj, mtPtr));
+    { the place of an interface result goes ahead of the receiver }
+    if IntfRet then
+      Ops.Insert(0, B.R(IDest, mtPtr));
     Reg := B.CallIndList(B.R(Fn, mtPtr), Ret, Ops);
     FlushRecordTemps(RMark);
     DropTemps(Mark);
-    if Ret <> mtVoid then
+    if IntfRet then
+      { the address of the two words, for what asked }
+      Result := B.R(IDest, mtPtr)
+    else if Ret <> mtVoid then
       Result := Narrow(B.R(Reg, Ret), ARet);
     FCallOwned := IsManaged(ARet);
     FCallFresh := False;
@@ -880,12 +939,16 @@ var
   RecvType: TTypeDesc;
   Place: Int;
 begin
-  if (AField = nil) or (AField.TypeDesc = nil) or (AField.TypeDesc.Kind <> tyProcedural) or
-     IsMethodPtr(AField.TypeDesc) then
+  if (AField = nil) or (AField.TypeDesc = nil) or (AField.TypeDesc.Kind <> tyProcedural) then
     Unsupported('method call ' + AName + ' of a kind not covered');
   Recv := LowerReceiver(AObj, AExpr, ABase, RecvType, GlobalKind(AGlobal, False));
-  if FOwned or FRecvRecord then
+  if FRecvRecord then
     Unsupported('call through a closure of something that is not a borrowed object');
+  { an object a call returned is kept until the statement ends, as upstream
+    keeps it; a 'procedure of object' field is called as a closure is: its
+    object gets a reference for the call }
+  if FOwned then
+    HoldForStatement(Recv, RecvType);
   Place := B.Copy(mtPtr, FieldAddr(Recv, AField));
   Result := LowerIndirectCall(AField.TypeDesc, AName, False, AArgs, nil, Place);
 end;
@@ -941,7 +1004,13 @@ begin
     FillClosure(ADest, TAnonMethodExpr(AExpr), 'an assignment');
     Exit;
   end;
-  if AExpr is TAnonMethodExpr then
+  if FClosPre <> nil then
+  begin
+    { taken before the place was, by the statement }
+    S := FClosPre;
+    FClosPre := nil;
+  end
+  else if AExpr is TAnonMethodExpr then
     S := ClosureArgument(AExpr, 'an assignment')
   else
     S := ClosurePlace(AExpr, 'closure assigned from something that is not a variable or a field');

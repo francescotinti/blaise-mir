@@ -279,6 +279,7 @@ var
   IV: TLocal;
   WObj, WTab: Int;
   WHeld: Boolean;
+  CmpField: TFieldInfo;
 begin
   LT := AExpr.Left.ResolvedType;
   RT := AExpr.Right.ResolvedType;
@@ -301,14 +302,37 @@ begin
     Exit(B.R(B.Compare(moICmp, Cond, B.R(B.Load(mtPtr, L), mtPtr), B.Imm(0, mtPtr)), mtI8));
   end;
   if (AExpr.Op in [boEQ, boNE]) and
+     ((IsMethodPtr(LT) and (AExpr.Right is TNilLiteral) and (AExpr.Left is TFieldAccessExpr)) or
+      (IsMethodPtr(RT) and (AExpr.Left is TNilLiteral) and (AExpr.Right is TFieldAccessExpr))) then
+  begin
+    { a 'procedure of object' field against nil: its first word, the
+      routine, as upstream reads it }
+    if AExpr.Right is TNilLiteral then
+      L := FieldPlace(AExpr.Left, 'closure compared', CmpField)
+    else
+      L := FieldPlace(AExpr.Right, 'closure compared', CmpField);
+    if AExpr.Op = boEQ then
+      Cond := mcEq
+    else
+      Cond := mcNe;
+    FOwned := False;
+    Exit(B.R(B.Compare(moICmp, Cond, B.R(B.Load(mtPtr, L), mtPtr), B.Imm(0, mtPtr)), mtI8));
+  end;
+  if (AExpr.Op in [boEQ, boNE]) and
      ((IsIntf(LT) and (AExpr.Right is TNilLiteral)) or
       (IsIntf(RT) and (AExpr.Left is TNilLiteral))) then
   begin
     { an interface variable against nil: its first word, the object }
-    if AExpr.Right is TNilLiteral then
-      IntfWords(AExpr.Left, '', False, nil, 'interface compared', WObj, WTab, WHeld)
-    else
-      IntfWords(AExpr.Right, '', False, nil, 'interface compared', WObj, WTab, WHeld);
+    { a weak field's first word is read as any other's }
+    FWeakIntfOk := True;
+    try
+      if AExpr.Right is TNilLiteral then
+        IntfWords(AExpr.Left, '', False, nil, 'interface compared', WObj, WTab, WHeld)
+      else
+        IntfWords(AExpr.Right, '', False, nil, 'interface compared', WObj, WTab, WHeld);
+    finally
+      FWeakIntfOk := False;
+    end;
     if AExpr.Op = boEQ then
       Cond := mcEq
     else
@@ -1870,7 +1894,7 @@ begin
      (FA.IsGlobal and (FA.IsImplicitSelf or (FA.Base <> nil))) then
     Unsupported(AWhat + ' of a member that is not a field of a class instance');
   AField := FA.FieldInfo;
-  if AField.IsWeak or AField.IsUnretained then
+  if (AField.IsWeak and not (FWeakIntfOk and IsIntf(AField.TypeDesc))) or AField.IsUnretained then
     Unsupported(AWhat + ' of a field that is weak or unretained');
   Base := nil;
   if FA.IsImplicitSelf then
@@ -1884,7 +1908,11 @@ begin
     { an array that is a field of the object a call gave: the object is
       kept to the statement's end, as upstream keeps it, and the array is
       read where it is }
-    if (AField.TypeDesc = nil) or not (AField.TypeDesc.Kind in [tyDynArray, tyStaticArray]) or
+    { the same for a closure field compared with nil }
+    if (AField.TypeDesc = nil) or
+       not ((AField.TypeDesc.Kind in [tyDynArray, tyStaticArray]) or
+            ((IsRefProc(AField.TypeDesc) or IsMethodPtr(AField.TypeDesc)) and
+             (AWhat = 'closure compared'))) or
        (RecvType = nil) or (RecvType.Kind <> tyClass) or (Recv.Typ <> mtPtr) or
        ((FA.PropIndexExpr <> nil) and not QuietIndex(FA.PropIndexExpr)) then
       Unsupported(AWhat + ' of a field of a call''s result');

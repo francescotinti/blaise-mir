@@ -425,7 +425,8 @@ begin
         { a record with nothing counted in it lives there too, when it is
           a local: reached by its address as any record is }
         if V.ByRef or V.IsOpen or
-           ((KindOf(V.Desc) = vkNone) and not ((J >= Params) and IsPlainRecord(V.Desc))) then
+           ((KindOf(V.Desc) = vkNone) and (not IsRefProc(V.Desc)) and
+            not ((J >= Params) and IsPlainRecord(V.Desc))) then
           Unsupported('closure that shares ' + FDecl.EnvCaptured.Strings[I]);
         if J >= Params then
           V.InEnv := True;
@@ -555,7 +556,7 @@ begin
           B.Imm(TRecordTypeDesc(FDecl.EnvType).FindField('Self').Offset, mtPtr));
         FSelfReg := B.Load(mtPtr, B.R(EnvA, mtPtr));
         if TRecordTypeDesc(FDecl.EnvType).FindField('Self').IsWeak then
-          FSelfPlace := EnvA;
+          FWeakSelf := EnvA;
       end;
       { what it shares with the routine it is written in: each a field of
         the environment, used where it is }
@@ -566,8 +567,11 @@ begin
           Continue;
         EnvA := B.Binary(moAdd, mtPtr, B.R(K, mtPtr),
           B.Imm(TRecordTypeDesc(FDecl.EnvType).FindField(FDecl.EnvCaptured.Strings[I]).Offset, mtPtr));
-        AddVar(FDecl.EnvCaptured.Strings[I], EnvA,
+        V := AddVar(FDecl.EnvCaptured.Strings[I], EnvA,
           TRecordTypeDesc(FDecl.EnvType).FindField(FDecl.EnvCaptured.Strings[I]).TypeDesc, True);
+        if IsRefProc(V.Desc) then
+          { a closure: the place owns the reference in its second word }
+          V.Fields := MirArcKindName(akClass) + ' 8';
         Inc(NCapVars);
       end;
     end;
@@ -832,7 +836,7 @@ begin
           V.ByRef := True;
         end;
       end;
-    if (FAddrTaken <> nil) and (FAddrTaken.IndexOf('self') >= 0) and (FSelfPlace >= 0) then
+    if (FAddrTaken <> nil) and (FAddrTaken.IndexOf('self') >= 0) and (FWeakSelf >= 0) then
       Unsupported('[Weak Self] whose address is taken');
     if (FAddrTaken <> nil) and (FAddrTaken.IndexOf('self') >= 0) and (FSelfReg >= 0) then
     begin
@@ -897,9 +901,22 @@ begin
         begin
           V.Reg := EnvA;
           V.ByRef := True;
+          if IsRefProc(V.Desc) then
+            { a closure: two words the environment clears with itself }
+            V.Fields := MirArcKindName(akClass) + ' 8';
           Continue;
         end;
-        if IsManaged(V.Desc) then
+        if IsRefProc(V.Desc) then
+        begin
+          { a closure: its two words copied in, and a reference to its
+            environment for the copy, as upstream has it }
+          B.Store(mtPtr, B.R(B.Load(mtPtr, B.R(V.Reg, mtPtr)), mtPtr), B.R(EnvA, mtPtr));
+          DbgI := B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(V.Reg, mtPtr), B.Imm(8, mtPtr)), mtPtr));
+          B.Store(mtPtr, B.R(DbgI, mtPtr),
+            B.R(B.Binary(moAdd, mtPtr, B.R(EnvA, mtPtr), B.Imm(8, mtPtr)), mtPtr));
+          B.Retain(akClass, B.R(DbgI, mtPtr));
+        end
+        else if IsManaged(V.Desc) then
         begin
           B.Store(mtPtr, ReadVar(V), B.R(EnvA, mtPtr));
           B.Retain(ArcKindOf(V.Desc), ReadVar(V));
@@ -908,6 +925,8 @@ begin
           StoreAt(B.R(EnvA, mtPtr), V.Desc, ReadVar(V), False, False, 'shared parameter');
         FVarNames.Strings[K] := '~' + FVarNames.Strings[K];
         EnvV := AddVar(FDecl.EnvCaptured.Strings[I], EnvA, V.Desc, True);
+        if IsRefProc(V.Desc) then
+          EnvV.Fields := MirArcKindName(akClass) + ' 8';
         EnvV.IsConst := V.IsConst;
         Inc(NCapVars);
       end;
@@ -937,7 +956,9 @@ begin
       V := TLocal(FVars.Items[I]);
       if (V.Slot <> '') and (V.Slot <> 'result') then
         B.Release(ArcKindOf(V.Desc), SlotValue(V.Slot));
-      if (V.Fields <> '') and not (ClosRet and (FVarNames.Strings[I] = 'result')) then
+      { what lives in the environment is given up with it }
+      if (V.Fields <> '') and (not V.InEnv) and
+         not (ClosRet and (FVarNames.Strings[I] = 'result')) then
         ReleaseFields(V.Fields, V.Reg);
     end;
     for I := 0 to Params - 1 do

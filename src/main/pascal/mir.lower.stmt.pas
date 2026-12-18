@@ -13,6 +13,7 @@ type
   TLowerStmt = class(TLowerExpr)
   protected
     procedure LowerFieldAssignment(AStmt: TFieldAssignment);
+    procedure WeakIntfStore(APlace: Int; AExpr: TASTExpr);
     procedure WeakStore(AAddr, AValue: TMirOperand; AOwned: Boolean);
     procedure LowerAssignment(AStmt: TAssignment);
     procedure StoreElement(AField: TFieldAssignment; ASub: TStaticSubscriptAssign);
@@ -84,6 +85,19 @@ begin
      (AStmt.FieldInfo = nil) or
      (AStmt.IsGlobal and (AStmt.IsImplicitSelf or (AStmt.ObjExpr <> nil))) then
     Unsupported('assignment to member ' + AStmt.FieldName + ' of a kind not covered');
+  if AStmt.FieldInfo.IsWeak and IsIntf(AStmt.FieldInfo.TypeDesc) then
+  begin
+    { a weak interface field: the place first, then what it is given }
+    Base := nil;
+    if AStmt.IsImplicitSelf then
+      Base := AStmt.ImplicitBaseInfo;
+    Recv := LowerReceiver(AStmt.RecordName, AStmt.ObjExpr, Base, RecvType,
+      GlobalKind(AStmt.IsGlobal, AStmt.IsClassAccess));
+    if FOwned or FRecvRecord or not PlaceHolds(RecvType, AStmt.IsClassAccess) then
+      Unsupported('weak field ' + AStmt.FieldName);
+    WeakIntfStore(B.Copy(mtPtr, FieldAddr(Recv, AStmt.FieldInfo)), AStmt.Expr);
+    Exit;
+  end;
   if AStmt.FieldInfo.IsWeak and
      ((AStmt.FieldInfo.TypeDesc = nil) or (AStmt.FieldInfo.TypeDesc.Kind <> tyClass)) then
     Unsupported('weak field ' + AStmt.FieldName);
@@ -95,23 +109,45 @@ begin
       Base := AStmt.ImplicitBaseInfo;
     Recv := LowerReceiver(AStmt.RecordName, AStmt.ObjExpr, Base, RecvType,
       GlobalKind(AStmt.IsGlobal, AStmt.IsClassAccess));
-    if FOwned or FRecvRecord or not PlaceHolds(RecvType, AStmt.IsClassAccess) then
+    if FRecvRecord or not PlaceHolds(RecvType, AStmt.IsClassAccess) then
       Unsupported('assignment to a method pointer of something that is not a borrowed object');
+    { what a call returned is kept until the statement ends }
+    if FOwned then
+      HoldForStatement(Recv, RecvType);
     AssignMethodPtr(FieldAddr(Recv, AStmt.FieldInfo), AStmt.Expr);
     Exit;
   end;
   if IsRefProc(AStmt.FieldInfo.TypeDesc) and (not AStmt.FieldInfo.IsWeak) and
      (not AStmt.FieldInfo.IsUnretained) then
   begin
-    { a closure field: the place first, then its two words }
+    { a closure field.  Upstream takes where the closure assigned is kept,
+      then the place, then moves the two words; an object a call returned
+      for the place is kept until the statement ends. }
+    FClosPre := nil;
+    if not ((AStmt.Expr is TFuncCallExpr) or (AStmt.Expr is TMethodCallExpr) or
+            (AStmt.Expr is TNilLiteral)) then
+    begin
+      if AStmt.Expr is TAnonMethodExpr then
+        Value := ClosureArgument(AStmt.Expr, 'an assignment')
+      else
+        Value := ClosurePlace(AStmt.Expr, 'closure assigned from something that is not a variable or a field');
+      FClosPre := B.R(B.Copy(mtPtr, Value), mtPtr);
+    end;
     Base := nil;
     if AStmt.IsImplicitSelf then
       Base := AStmt.ImplicitBaseInfo;
     Recv := LowerReceiver(AStmt.RecordName, AStmt.ObjExpr, Base, RecvType,
       GlobalKind(AStmt.IsGlobal, AStmt.IsClassAccess));
-    if FOwned or ((not FRecvRecord) and not PlaceHolds(RecvType, AStmt.IsClassAccess)) then
+    if (not FRecvRecord) and not PlaceHolds(RecvType, AStmt.IsClassAccess) then
       Unsupported('assignment to a closure of something that is not a borrowed object');
+    if FOwned then
+    begin
+      if (AStmt.Expr is TFuncCallExpr) or (AStmt.Expr is TMethodCallExpr) or FRecvRecord then
+        Unsupported('assignment to a closure of something that is not a borrowed object');
+      HoldForStatement(Recv, RecvType);
+    end;
     AssignClosure(B.Copy(mtPtr, FieldAddr(Recv, AStmt.FieldInfo)), AStmt.Expr, 2);
+    FClosPre := nil;
     Exit;
   end;
   if IsIntf(AStmt.FieldInfo.TypeDesc) and (not AStmt.FieldInfo.IsWeak) and
@@ -190,15 +226,30 @@ begin
     B.Call('_ClassRelease', mtVoid, [Keep]);
 end;
 
-{ Whether AExpr is a call to a routine of the program that returns an
-  interface. }
-function IsIntfCall(AExpr: TASTExpr): Boolean;
+{ A weak interface field, its two words at APlace, given nil or another
+  interface value: the table's word is stored and the runtime is told of
+  the object's (_WeakAssign), which it clears when the object goes.  No
+  reference is taken or given back.  As upstream. }
+procedure TLowerStmt.WeakIntfStore(APlace: Int; AExpr: TASTExpr);
+var
+  SObj, STab, O, T: Int;
+  Held: Boolean;
 begin
-  Result := False;
-  if (AExpr is TFuncCallExpr) and (TFuncCallExpr(AExpr).ResolvedDecl <> nil) then
-    Result := IsIntf(TMethodDecl(TFuncCallExpr(AExpr).ResolvedDecl).ResolvedReturnType)
-  else if (AExpr is TMethodCallExpr) and (TMethodCallExpr(AExpr).ResolvedMethod <> nil) then
-    Result := IsIntf(TMethodDecl(TMethodCallExpr(AExpr).ResolvedMethod).ResolvedReturnType);
+  if AExpr is TNilLiteral then
+  begin
+    B.Store(mtPtr, B.Imm(0, mtPtr),
+      B.R(B.Binary(moAdd, mtPtr, B.R(APlace, mtPtr), B.Imm(8, mtPtr)), mtPtr));
+    B.Call('_WeakAssign', mtVoid, [B.R(APlace, mtPtr), B.Imm(0, mtPtr)]);
+    Exit;
+  end;
+  if (not IsIntf(AExpr.ResolvedType)) or IsIntfCall(AExpr) then
+    Unsupported('weak interface field given something that is not an interface variable');
+  IntfWords(AExpr, '', False, nil, 'weak interface field given something', SObj, STab, Held);
+  O := B.Load(mtPtr, B.R(SObj, mtPtr));
+  T := B.Load(mtPtr, B.R(STab, mtPtr));
+  B.Store(mtPtr, B.R(T, mtPtr),
+    B.R(B.Binary(moAdd, mtPtr, B.R(APlace, mtPtr), B.Imm(8, mtPtr)), mtPtr));
+  B.Call('_WeakAssign', mtVoid, [B.R(APlace, mtPtr), B.R(O, mtPtr)]);
 end;
 
 { A value given to an interface's two words, the object's at AObj and the
@@ -312,8 +363,13 @@ begin
     end;
     if IsIntf(Field.TypeDesc) then
     begin
-      if Field.IsWeak or Field.IsUnretained then
+      if Field.IsUnretained then
         Unsupported('weak field ' + Field.Name);
+      if Field.IsWeak then
+      begin
+        WeakIntfStore(B.Copy(mtPtr, FieldAddr(SelfValue(), Field)), AStmt.Expr);
+        Exit;
+      end;
       Mark := B.Copy(mtPtr, FieldAddr(SelfValue(), Field));
       AssignIntf(Mark, B.Binary(moAdd, mtPtr, B.R(Mark, mtPtr), B.Imm(8, mtPtr)), AStmt.Expr, True,
         Field.TypeDesc);
