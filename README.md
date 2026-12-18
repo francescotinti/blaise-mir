@@ -63,4 +63,4 @@ The full list is in [docs/TESTING.md](docs/TESTING.md).
 
 ## License
 
-Apache-2.0 WITH Swift-exception, as Blaise. Blaise is Copyright (c) 2026 Graeme Geldenhuys and contributors.
+Apache-2.0 WITH Swift-exception, the license Blaise's author chose for Blaise: see [LICENSE](LICENSE) and [NOTICE](NOTICE). Blaise is Copyright (c) 2026 Graeme Geldenhuys and contributors.
