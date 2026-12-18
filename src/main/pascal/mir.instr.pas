@@ -74,7 +74,10 @@ type
   TMirCond = (mcEq, mcNe, mcSLt, mcSLe, mcSGt, mcSGe, mcULt, mcULe, mcUGt, mcUGe);
 
   { What a retain or release acts on; selects the runtime routine. }
-  TMirArcKind = (akString, akClass, akIntf, akDynArray);
+  { akWeak is a slot's kind only: a word the runtime knows of and clears
+    when the object it points at goes (_WeakAssign, _WeakClear); it counts
+    no reference, and nothing is retained or released with it }
+  TMirArcKind = (akString, akClass, akIntf, akDynArray, akWeak);
 
   { A register or an integer constant, with the type it is used at. }
   TMirOperand = class
@@ -294,6 +297,7 @@ begin
     akString: Result := 'string';
     akClass: Result := 'class';
     akIntf: Result := 'intf';
+    akWeak: Result := 'weak';
   else
     Result := 'dynarray';
   end;
@@ -352,7 +356,7 @@ var
   K: TMirArcKind;
 begin
   Result := False;
-  for K := akString to akDynArray do
+  for K := akString to akWeak do
     if MirArcKindName(K) = AName then
     begin
       AKind := K;

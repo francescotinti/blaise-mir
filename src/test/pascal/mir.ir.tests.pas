@@ -64,6 +64,7 @@ type
     procedure TestFloatInstructionsRoundTrip;
     procedure TestTwoWordResultsOfEitherClassRoundTrip;
     procedure TestSecondWordMustFollowACall;
+    procedure TestWeakSlotRoundTrips;
     procedure TestTryNeedsAnExceptionFrameSlot;
     procedure TestRegisterAssignedInATryBodyIsNotAssignedInItsHandler;
   end;
@@ -904,6 +905,34 @@ begin
       ret i64 %2
     }
     ''');
+end;
+
+{ A weak reference's word: a managed slot that counts nothing, written and
+  cleared only by the runtime. }
+procedure TMirIrTests.TestWeakSlotRoundTrips;
+const
+  SRC = '''
+    func @Watch(%0: ptr): void {
+      slot $w 8 8 managed weak
+    entry:
+      %1 = slotaddr $w
+      call void @_WeakAssign(ptr %1, ptr %0)
+      br exit
+    exit:
+      %2 = slotaddr $w
+      call void @_WeakClear(ptr %2)
+      ret void
+    }
+    ''';
+var
+  M: TMirModule;
+begin
+  M := ParseMirModule(SRC);
+  AssertEquals(Norm(SRC), Norm(MirModuleText(M)));
+  AssertTrue('the slot is managed', M.Func(0).FindSlot('w').Managed);
+  AssertTrue('and weak', M.Func(0).FindSlot('w').ArcKind = akWeak);
+  AssertEquals('', Errors(SRC));
+  M.Free();
 end;
 
 procedure TMirIrTests.TestLineMarkerRoundTrips;

@@ -260,7 +260,7 @@ var
   CapV: array[0..23] of TLocal;
   CapTwice: array[0..23] of Boolean;
   CapDesc: TTypeDesc;
-  CapRef, CapConst: Boolean;
+  CapRef, CapConst, CapParam: Boolean;
   Outer: TMethodDecl;
   RecRet, RecSret, IntfRet, ClosRet: Boolean;
   RLo, RHi: TMirType;
@@ -276,7 +276,7 @@ begin
   { closures that share nothing with the routine but Self: the environment
     holds Self alone, and every variable stays where it is }
   if not EnvCovered(FDecl) then
-    Unsupported('routine whose locals a closure captures');
+    Unsupported('routine whose locals a closure captures: ' + EnvRefusal(FDecl));
   if (FDecl.EnvCaptured <> nil) and (not FDecl.IsAnonThunk) and
      ((FEnv = nil) or not FEnv.HasSymbol(EnvCleanupSymbol(FDecl))) then
     Unsupported('routine whose locals a closure captures');
@@ -395,15 +395,15 @@ begin
     for I := 0 to Body.Decls.Count - 1 do
     begin
       D := TVarDecl(Body.Decls.Items[I]);
-      if D.IsGlobal or D.IsThreadVar or (D.InitConst <> nil) or
-         D.IsWeak or D.IsUnretained then
+      if D.IsGlobal or D.IsThreadVar or (D.InitConst <> nil) or D.IsUnretained or
+         (D.IsWeak and ((D.ResolvedType = nil) or (D.ResolvedType.Kind <> tyClass))) then
         Unsupported('local declaration that is not a plain variable');
       if (not IsPlainStaticArray(D.ResolvedType)) and (not IsIntf(D.ResolvedType)) and
          (not IsMethodPtr(D.ResolvedType)) and (not IsRefProc(D.ResolvedType)) and
          (CountedArrayFields(D.ResolvedType) = '') then
         OwnedType(D.ResolvedType, 'local');
       for J := 0 to D.Names.Count - 1 do
-        AddVar(D.Names.Strings[J], -1, D.ResolvedType, False);
+        AddVar(D.Names.Strings[J], -1, D.ResolvedType, False).Weak := D.IsWeak;
     end;
     { the managed slots, in the order the runtime releases them when an
       exception unwinds the frame: locals, parameters, Result }
@@ -424,9 +424,13 @@ begin
         V := TLocal(FVars.Items[J]);
         { a record with nothing counted in it lives there too, when it is
           a local: reached by its address as any record is }
+        { or with what it counts, which the environment's cleanup walks;
+          an interface is its two words there, a parameter's copied in }
         if V.ByRef or V.IsOpen or
            ((KindOf(V.Desc) = vkNone) and (not IsRefProc(V.Desc)) and
-            not ((J >= Params) and IsPlainRecord(V.Desc))) then
+            not ((J >= Params) and (V.Desc <> nil) and (V.Desc.Kind = tyRecord)) and
+            not (IsIntf(V.Desc) and
+                 ((J >= Params) or not TMethodParam(FDecl.Params.Items[J]).IsConstParam))) then
           Unsupported('closure that shares ' + FDecl.EnvCaptured.Strings[I]);
         if J >= Params then
           V.InEnv := True;
@@ -460,6 +464,13 @@ begin
       V := TLocal(FVars.Items[I]);
       if V.InEnv then
         Continue;
+      if V.Weak then
+      begin
+        { a word the runtime clears: listed with the references, where it
+          was declared, so that an exception passing through gives it back }
+        B.AddManagedSlot('w.' + FVarNames.Strings[I], akWeak);
+        Continue;
+      end;
       if IsManaged(V.Desc) and (FVarNames.Strings[I] <> 'result') then
       begin
         V.Slot := 'l.' + FVarNames.Strings[I];
@@ -494,6 +505,7 @@ begin
       CapDesc := nil;
       CapRef := False;
       CapConst := False;
+      CapParam := False;
       { the variable is the nearest enclosing routine's that declares it:
         one further out reaches this routine through the places the ones
         between were handed and pass on }
@@ -507,6 +519,7 @@ begin
           CapRef := TMethodParam(Outer.Params.Items[J]).IsVarParam or
             TMethodParam(Outer.Params.Items[J]).IsOutParam;
           CapConst := TMethodParam(Outer.Params.Items[J]).IsConstParam;
+          CapParam := True;
           if TMethodParam(Outer.Params.Items[J]).IsOpenArray then
             Unsupported('open array ' + FDecl.CapturedVars.Strings[I] + ' of the parent used by a nested routine');
         end;
@@ -521,10 +534,18 @@ begin
           Break;
         Outer := Outer.EnclosingDecl;
       end;
-      { what the parent can hand over the address of (CaptureAddress) }
-      if (CapDesc = nil) or ((KindOf(CapDesc) = vkNone) and not IsManaged(CapDesc)) or
-         (CapDesc.Kind = tyRecord) or (FindVar(FDecl.CapturedVars.Strings[I]) <> nil) then
+      { what the parent can hand over the address of (CaptureAddress): a
+        word, a record, the two words of an interface }
+      if (CapDesc = nil) or (FindVar(FDecl.CapturedVars.Strings[I]) <> nil) or
+         ((KindOf(CapDesc) = vkNone) and (not IsManaged(CapDesc)) and
+          (CapDesc.Kind <> tyRecord) and not IsIntf(CapDesc)) or
+         (((CapDesc.Kind = tyRecord) or IsIntf(CapDesc)) and
+          SameText(FDecl.CapturedVars.Strings[I], 'Result')) then
         Unsupported('variable ' + FDecl.CapturedVars.Strings[I] + ' of the parent used by a nested routine');
+      { a record that is a parameter of the parent: the parent hands over
+        the place that holds the record's address, whatever the mode }
+      if (CapDesc.Kind = tyRecord) and CapParam then
+        CapRef := True;
       CapV[I] := AddVar(FDecl.CapturedVars.Strings[I], CapReg[I], CapDesc, True);
       CapV[I].HasPlace := True;
       CapV[I].Place := CapReg[I];
@@ -550,6 +571,7 @@ begin
       if (V = nil) or V.ByRef or (V.Slot <> '') then
         Unsupported('closure without its environment');
       K := V.Reg;
+      FEnvReg := K;
       if FDecl.EnvCaptured.IndexOf('Self') >= 0 then
       begin
         EnvA := B.Binary(moAdd, mtPtr, B.R(K, mtPtr),
@@ -569,9 +591,16 @@ begin
           B.Imm(TRecordTypeDesc(FDecl.EnvType).FindField(FDecl.EnvCaptured.Strings[I]).Offset, mtPtr));
         V := AddVar(FDecl.EnvCaptured.Strings[I], EnvA,
           TRecordTypeDesc(FDecl.EnvType).FindField(FDecl.EnvCaptured.Strings[I]).TypeDesc, True);
+        V.Weak := TRecordTypeDesc(FDecl.EnvType).FindField(FDecl.EnvCaptured.Strings[I]).IsWeak;
         if IsRefProc(V.Desc) then
           { a closure: the place owns the reference in its second word }
           V.Fields := MirArcKindName(akClass) + ' 8';
+        if IsIntf(V.Desc) then
+        begin
+          { an interface: the place owns the reference in its first word }
+          V.Fields := MirArcKindName(akClass) + ' 0';
+          V.Shared := True;
+        end;
         Inc(NCapVars);
       end;
     end;
@@ -689,6 +718,12 @@ begin
       V := TLocal(FVars.Items[I]);
       if V.InEnv then
         Continue;      { cleared with the environment, where it lives }
+      if V.Weak then
+      begin
+        V.ByRef := True;
+        V.Reg := B.SlotAddr('w.' + FVarNames.Strings[I]);
+        Continue;
+      end;
       if RecRet and (FVarNames.Strings[I] = 'result') then
       begin
         V.ByRef := True;
@@ -904,6 +939,30 @@ begin
           if IsRefProc(V.Desc) then
             { a closure: two words the environment clears with itself }
             V.Fields := MirArcKindName(akClass) + ' 8';
+          if IsIntf(V.Desc) then
+          begin
+            V.Fields := MirArcKindName(akClass) + ' 0';
+            V.Shared := True;
+          end;
+          Continue;
+        end;
+        if IsIntf(V.Desc) then
+        begin
+          { an interface: its two words copied in, and a reference to the
+            object for the copy, as upstream has it }
+          if (not V.ByRef) or (V.Fields = '') then
+            Unsupported('closure that shares ' + FDecl.EnvCaptured.Strings[I]);
+          DbgI := B.Load(mtPtr, B.R(V.Reg, mtPtr));
+          B.Store(mtPtr, B.R(DbgI, mtPtr), B.R(EnvA, mtPtr));
+          B.Store(mtPtr,
+            B.R(B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(V.Reg, mtPtr), B.Imm(8, mtPtr)), mtPtr)), mtPtr),
+            B.R(B.Binary(moAdd, mtPtr, B.R(EnvA, mtPtr), B.Imm(8, mtPtr)), mtPtr));
+          B.Retain(akClass, B.R(DbgI, mtPtr));
+          FVarNames.Strings[K] := '~' + FVarNames.Strings[K];
+          EnvV := AddVar(FDecl.EnvCaptured.Strings[I], EnvA, V.Desc, True);
+          EnvV.Fields := MirArcKindName(akClass) + ' 0';
+          EnvV.Shared := True;
+          Inc(NCapVars);
           Continue;
         end;
         if IsRefProc(V.Desc) then
@@ -956,6 +1015,9 @@ begin
       V := TLocal(FVars.Items[I]);
       if (V.Slot <> '') and (V.Slot <> 'result') then
         B.Release(ArcKindOf(V.Desc), SlotValue(V.Slot));
+      { a weak one in the frame: the runtime forgets the place }
+      if V.Weak and not V.InEnv then
+        B.Call('_WeakClear', mtVoid, [B.R(V.Reg, mtPtr)]);
       { what lives in the environment is given up with it }
       if (V.Fields <> '') and (not V.InEnv) and
          not (ClosRet and (FVarNames.Strings[I] = 'result')) then

@@ -508,7 +508,7 @@ begin
       Any := True;
       if (S.Size <> 8) or (S.Align <> 8) then
         Err('managed slot $' + S.Name + ' must be 8 bytes, aligned to 8');
-      if not (S.ArcKind in [akString, akClass, akDynArray]) then
+      if not (S.ArcKind in [akString, akClass, akDynArray, akWeak]) then
         Err('managed slot $' + S.Name + ' of a kind that is not supported');
       if S.Fields <> '' then
         Err('slot $' + S.Name + ' is one reference or a record of them, not both');

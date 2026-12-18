@@ -1515,6 +1515,8 @@ begin
       FUnwind.AddSlot(FSlotOfs[I], UNW_SHAPE_CLASS)
     else if S.ArcKind = akDynArray then
       FUnwind.AddSlot(FSlotOfs[I], UNW_SHAPE_DYNARRAY)
+    else if S.ArcKind = akWeak then
+      FUnwind.AddSlot(FSlotOfs[I], UNW_SHAPE_WEAK)
     else
       Unsupported('managed slot of kind ' + MirArcKindName(S.ArcKind));
   end;
