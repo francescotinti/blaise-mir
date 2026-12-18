@@ -1958,3 +1958,29 @@ The same here. `SelfValue` loads from the environment's field at each use when t
 - Tests: `weakself` (a closure called after its object is gone, one sharing a parameter and a local beside the weak `Self`, one during which the object goes), `intfcallargs`. 146 programs. `intfcallargs` is left out of the debugger sessions for the reason already listed (an interface `Result` comes through a hidden address).
 - The four projects in `--mir-own` mode: 644 routines refused.
 
+## 98. Closures that share closures; fields of what a call returned; interfaces in a chain (18 December 2026)
+
+Fourth step, three groups of the forms the four projects still had refused.
+
+**A closure shared with a closure.** A routine's parameter or local of a `reference to` type that one of its closures uses lives in the environment as two words, and the environment owns the reference to that closure's own environment: its cleanup gives it back (`mir.synth` already wrote that). A parameter's two words are copied in with a reference for the copy, as upstream copies them; a local lives there from the start and is not given up again when the routine ends (the first version released it twice; the heap count showed it).
+
+**A closure or method-pointer field of an object a call returned** (`FSlots[I].Action := nil`, `FHeap[I].Proc()`). Read in upstream's output:
+
+- assignment: where the closure assigned is kept is taken first, then the object (kept until the statement ends), then the two words move: the new environment gets a reference, the old one gives its own back. A method pointer's two words are stored with no counting;
+- call: the field's place, the arguments, a reference to the object in the second word for the call, the call; then that reference and the object are given back. A `procedure of object` field is called in the same way;
+- compared with nil: the first word.
+
+**Interfaces.**
+
+- The receiver is what a call returns (`W.Backend().StopTimer(Id)`): that call first, into two words of the frame; then the arguments; the object is given back when the call has returned, after the arguments' temporaries. In a chain each link gives its receiver back as soon as its own call returns.
+- A method called through an interface that returns an interface: the place for the two words goes ahead of the receiver, cleared before the arguments.
+- A weak interface field: its first word is read as any other's to compare it with nil, and a call through it takes no reference. Assigning one stores the table's word and tells the runtime of the object's (`_WeakAssign`); nil the same with no object.
+- An interface parameter after another: the registers the earlier ones took are counted, and the routine is refused only when the two words would not both find one.
+
+The refusal of a closure says why now (`closure with shared variable R of type TProcessResult`).
+
+A field declared twice by mistake in section 97 (`FSelfPlace`, already the place of the parent's `Self` in a nested routine) is `FWeakSelf` now.
+
+- Tests: `capclos`, `ownclos`, `intfchain`. 149 programs; `intfchain` is left out of the debugger sessions for the reason already listed (an interface `Result`).
+- The four projects in `--mir-own` mode: 412 routines refused.
+

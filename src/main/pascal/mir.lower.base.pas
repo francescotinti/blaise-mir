@@ -140,7 +140,11 @@ type
                                     the statement, or its condition, is done }
     FStmtKinds: array of TMirArcKind;
     FSelfReg: Int;                { -1 outside a method }
-    FSelfPlace: Int;              { where a closure's [Weak Self] is read from, each time; else -1 }
+    FWeakSelf: Int;               { where a closure's [Weak Self] is read from, each time; else -1 }
+    FWeakIntfOk: Boolean;         { the interface words being asked for are only read: a weak
+                                    field's are read as any other's, as upstream reads them }
+    FClosPre: TMirOperand;        { where the closure a field is being given is kept, when the
+                                    statement took it before the field's place }
     FEnvSlot: string;             { the frame slot that holds the environment
                                     the routine's closures run with; '' for
                                     none }
@@ -287,6 +291,7 @@ function IsPlainStaticArray(AType: TTypeDesc): Boolean;
 function IsRefProc(AType: TTypeDesc): Boolean;
 function EnvOnlySelf(ADecl: TMethodDecl): Boolean;
 function EnvCovered(ADecl: TMethodDecl): Boolean;
+function IsIntfCall(AExpr: TASTExpr): Boolean;
 function EnvCleanupSymbol(ADecl: TMethodDecl): string;
 function CountedArrayFields(AType: TTypeDesc): string;
 function QuietIndex(AExpr: TASTExpr): Boolean;
@@ -419,43 +424,73 @@ end;
 { Whether the environment of the routine's closures is one the IR builds:
   one for the whole routine, every name it shares a field of the record
   the semantic pass made. }
-function EnvCovered(ADecl: TMethodDecl): Boolean;
+{ Why the environment a closure runs with is not covered: '' when it is. }
+function EnvRefusal(ADecl: TMethodDecl): string;
 var
   I, J: Int;
   F: TFieldInfo;
   RT: TRecordTypeDesc;
 begin
+  Result := '';
   { an environment made anew each time a block is entered, for variables
     the block declares: one word each, or a record with nothing counted }
   if ADecl.BlockEnvTypes <> nil then
     for I := 0 to ADecl.BlockEnvTypes.Count - 1 do
     begin
       if not (ADecl.BlockEnvTypes.Items[I] is TRecordTypeDesc) then
-        Exit(False);
+        Exit('a block''s environment that is not a record');
       RT := TRecordTypeDesc(ADecl.BlockEnvTypes.Items[I]);
       for J := 0 to RT.Fields.Count - 1 do
       begin
         F := TFieldInfo(RT.Fields.Items[J]);
         if F.IsWeak or F.IsUnretained or (KindOf(F.TypeDesc) = vkNone) then
-          Exit(False);
+          Exit('a block''s variable ' + F.Name + ' of a kind not covered');
       end;
     end;
   if ADecl.EnvCaptured = nil then
-    Exit(True);
+    Exit;
   if not (ADecl.EnvType is TRecordTypeDesc) then
-    Exit(False);
+    Exit('an environment that is not a record');
   for I := 0 to ADecl.EnvCaptured.Count - 1 do
   begin
     F := TRecordTypeDesc(ADecl.EnvType).FindField(ADecl.EnvCaptured.Strings[I]);
     { a [Weak Self] is a place the runtime knows of (_WeakAssign) and
       clears; any other weak capture is not covered }
     if (F = nil) or (F.IsWeak and not SameText(ADecl.EnvCaptured.Strings[I], 'Self')) then
-      Exit(False);
+      Exit('a weak capture of ' + ADecl.EnvCaptured.Strings[I]);
+    { a closure the routine shares is two words of the environment, which
+      owns the reference to that closure's own environment }
     if (not SameText(ADecl.EnvCaptured.Strings[I], 'Self')) and
-       (F.IsUnretained or ((KindOf(F.TypeDesc) = vkNone) and not IsPlainRecord(F.TypeDesc))) then
-      Exit(False);
+       (F.IsUnretained or ((KindOf(F.TypeDesc) = vkNone) and (not IsPlainRecord(F.TypeDesc)) and
+        not IsRefProc(F.TypeDesc))) then
+    begin
+      if F.TypeDesc <> nil then
+        Exit('shared variable ' + F.Name + ' of type ' + F.TypeDesc.Name);
+      Exit('shared variable ' + F.Name);
+    end;
   end;
-  Result := True;
+end;
+
+function EnvCovered(ADecl: TMethodDecl): Boolean;
+begin
+  Result := EnvRefusal(ADecl) = '';
+end;
+
+{ Whether AExpr is a call that returns an interface: to a routine of the
+  program, or through an interface. }
+function IsIntfCall(AExpr: TASTExpr): Boolean;
+begin
+  Result := False;
+  if (AExpr is TFuncCallExpr) and (TFuncCallExpr(AExpr).ResolvedDecl <> nil) then
+    Result := IsIntf(TMethodDecl(TFuncCallExpr(AExpr).ResolvedDecl).ResolvedReturnType)
+  else if (AExpr is TMethodCallExpr) and (TMethodCallExpr(AExpr).ResolvedMethod <> nil) then
+    Result := IsIntf(TMethodDecl(TMethodCallExpr(AExpr).ResolvedMethod).ResolvedReturnType)
+  else if (AExpr is TMethodCallExpr) and (TMethodCallExpr(AExpr).ResolvedClassType <> nil) and
+          (TMethodCallExpr(AExpr).ResolvedClassType.Kind = tyInterface) and
+          (not TMethodCallExpr(AExpr).IsProcFieldCall) then
+    Result := IsIntf(AExpr.ResolvedType)
+  else if (AExpr is TFieldAccessExpr) and TFieldAccessExpr(AExpr).IsInterfaceCall then
+    Result := IsIntf(AExpr.ResolvedType);
 end;
 
 { The routine upstream emits to clear the routine's environment. }
@@ -749,7 +784,9 @@ begin
   FFreeExc := TStringList.Create();
   FSelfReg := -1;
   FSelfPlace := -1;
-  FSelfPlace := -1;
+  FWeakSelf := -1;
+  FWeakIntfOk := False;
+  FClosPre := nil;
   FEnvSlot := '';
   FRecDestReg := -1;
   FIntfDestReg := -1;
@@ -815,7 +852,7 @@ end;
 
 procedure TLowerBase.CheckSignature(ADecl: TMethodDecl; AIsCallee: Boolean);
 var
-  I, J: Int;
+  I, J, K: Int;
   P: TMethodParam;
 begin
   if (ADecl.TypeParams <> nil) or (ADecl.OwnerTypeParams <> nil) then
@@ -866,7 +903,11 @@ begin
           (not FDecl.IsAnonThunk) and
           (not ADecl.IsAnonThunk) and (ADecl.OwnerTypeName = '') and
           ((ADecl.EnvCaptured = nil) or (ADecl.EnvCaptured.Count = 0))) then
+  begin
+    if ADecl.IsAnonThunk and (EnvRefusal(ADecl) <> '') then
+      Unsupported('closure with ' + EnvRefusal(ADecl));
     Unsupported('nested routine or closure ' + ADecl.Name);
+  end;
   for I := 0 to ADecl.Params.Count - 1 do
   begin
     P := TMethodParam(ADecl.Params.Items[I]);
@@ -900,11 +941,19 @@ begin
         Inc(J);
       if J + 2 > 6 then
         Unsupported('interface parameter ' + P.ParamName + ' that may be passed on the stack');
-      for J := 0 to I - 1 do
-        if IsIntf(TMethodParam(ADecl.Params.Items[J]).ResolvedType) or
-           TMethodParam(ADecl.Params.Items[J]).IsOpenArray or
-           (KindOf(TMethodParam(ADecl.Params.Items[J]).ResolvedType) in [vkFloat, vkF32]) then
+      for K := 0 to I - 1 do
+      begin
+        { an interface before it took two registers }
+        if IsIntf(TMethodParam(ADecl.Params.Items[K]).ResolvedType) and
+           not (TMethodParam(ADecl.Params.Items[K]).IsVarParam or
+                TMethodParam(ADecl.Params.Items[K]).IsOutParam) then
+          Inc(J)
+        else if TMethodParam(ADecl.Params.Items[K]).IsOpenArray or
+           (KindOf(TMethodParam(ADecl.Params.Items[K]).ResolvedType) in [vkFloat, vkF32]) then
           Unsupported('interface parameter ' + P.ParamName + ' after one that is not one word');
+      end;
+      if J + 2 > 6 then
+        Unsupported('interface parameter ' + P.ParamName + ' that may be passed on the stack');
       Continue;
     end;
     if IsRefProc(P.ResolvedType) then
@@ -1690,8 +1739,8 @@ begin
   { a [Weak Self] is read where the environment keeps it each time it is
     used, as upstream reads it: the runtime clears the place when the
     object goes, which may be while the closure runs }
-  if FSelfPlace >= 0 then
-    Exit(B.R(B.Load(mtPtr, B.R(FSelfPlace, mtPtr)), mtPtr));
+  if FWeakSelf >= 0 then
+    Exit(B.R(B.Load(mtPtr, B.R(FWeakSelf, mtPtr)), mtPtr));
   Result := B.R(FSelfReg, mtPtr);
 end;
 
