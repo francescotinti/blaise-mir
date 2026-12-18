@@ -8,7 +8,7 @@ In `--mir-own` mode nothing of upstream's backend, assembler or linker takes par
 
 | Stage | Written here | How it is checked |
 |---|---|---|
-| Code | Every routine is lowered from upstream's AST to the IR and emitted as x86-64 assembly, including generic instances, nested routines, closures, `main`, unit initialisation and the routines a backend makes up (field cleanup, interface thunks). | Same output as upstream's build and the same heap block counts, but for the blocks upstream leaks and blaise-mir frees (declared program by program), for 184 test programs, the compiler and both upstream test suites. |
+| Code | Every routine is lowered from upstream's AST to the IR and emitted as x86-64 assembly, including generic instances, nested routines, closures, `main`, unit initialisation and the routines a backend makes up (field cleanup, interface thunks). | Same output as upstream's build and the same heap block counts, but for the blocks upstream leaks and blaise-mir frees (declared program by program), for 185 test programs, the compiler and both upstream test suites. |
 | Data | String pool, type information, vtables, interface tables, published-method tables, globals, thread variables, unwind tables, imports. | Block by block against upstream's assembly text (`tests/data.sh`). |
 | Assembler | `mir.encode.x86_64`, `mir.obj`: assembly text to an ELF object. | Byte-identical to upstream's assembler on the same text. |
 | Linker | `mir.link.elf`: static executables and position-independent executables linked against libc and other shared libraries. | Byte-identical to upstream's linker on the same objects. |
@@ -32,7 +32,7 @@ Numbers from the last full run:
 - **Other targets.** arm64, macOS and Windows are not started, and the driver has no `--target` option: it builds for the host.
 - **GOT-relative relocations** in the linker (`GOTPCREL`). Neither the generated code nor the runtime uses them; an object that does is refused.
 - **Incremental builds.** The driver follows the whole-program path only: every unit is analysed and generated into one module. Prebuilt unit objects on the search path are not used.
-- **Optimisation.** Without `--mir-opt` the IR has a register promotion pass, a liveness analysis and a few instruction-selection rules, and the code is about 20% larger than upstream's. `--mir-opt` (off by default, work in progress: design log from section 104) folds addresses into instructions, cleans up each block, places the registers by a linear scan and simplifies the jumps; with it the Blaise compiler's code is 28% smaller than upstream's build of it.
+- **Optimisation.** Without `--mir-opt` the IR has a register promotion pass, a liveness analysis and a few instruction-selection rules, and the code is about 20% larger than upstream's. `--mir-opt` (off by default; design log, sections 104 to 110) folds addresses into instructions, cleans up each block, places the registers by a linear scan and simplifies the jumps; it found no retain/release pair it could prove superfluous. With it the Blaise compiler's code is 28% smaller than upstream's build of it.
 
 ## Known differences from upstream
 

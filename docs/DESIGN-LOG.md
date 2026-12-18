@@ -2246,3 +2246,33 @@ Checked for stages 3 and 4 together:
 - The chain twice, plain and with `BLAISE_MIR_OPT=1`: 46 lines `ok` in each, the same lines (numbers apart), no `FAIL`.
 - The four projects with `--mir-own --mir-opt`: 65 of 65 built; the ten test runners that need no display print what upstream's builds print.
 - Unit tests: 104 (two new for this stage: a condition with `and` branches on each part; a branch on a negation).
+
+## 109. The optimiser, stage 5: retain and release in pairs (18 December 2026)
+
+The plan: remove a retain and the release that undoes it when they are in the same block and nothing between them can free the object, in the cases that can be proved. Measured first, on the IR of the optimised compiler (28,011 retains, 42,826 releases):
+
+- 16,156 pairs on the same register inside one block. In every one there is a call between the two; with nothing but loads, stores and arithmetic between: none. Those were the holds of a receiver or of an argument for the length of a call, which is what they are for.
+- A release followed at once by a retain of the same register: 4.
+- A hold on an object that a variable of the routine also keeps, the variable's address never taken: 35. The lowering already takes no hold when the receiver is read from a local variable; these are parameters read through a cast.
+
+The 35 look removable and are not. `Free` is a release: a method called on the object, or anything it calls, may release it once more than it retained (`Self.Free()` inside a method, observed on upstream's build: the destructor runs when the count the caller's hold kept reaches zero, not at the `Free`). With the hold, the destructor runs after the call returns; without it, inside the call. No call can be shown not to do that, so the order in which the destructors print could change. **Nothing is removed**: the stage ends with no pass, by its own rule.
+
+What stays from it is `tests/programs/arcpairs.pas`: holds on objects that a local, a record's field, a cast parameter and a global keep, across calls that return, raise inside a `try` and raise out of the routine, its destructors printing. It joins the programs every check runs (185 now), plain and optimised.
+
+## 110. The optimiser: where it stands (18 December 2026)
+
+| | upstream | `--mir-own` | `--mir-own --mir-opt` |
+|---|---|---|---|
+| Blaise compiler, code | 5,806,431 | 6,928,829 | 4,191,140 |
+| Blaise compiler, instructions | 1,324,240 | 1,590,050 | 839,328 |
+| blaise-mir, code | 7,275,101 | 8,772,685 | 5,298,900 |
+| four other Blaise projects (65 programs), code | 104,839,743 | 105,270,601 | 72,331,160 |
+| compiling the compiler (best of 3) | 23.4 s | 17.4 s | 16.0 s |
+
+The aim was code no larger than upstream's and times no worse: the optimised code is 28% smaller on the compiler and 31% smaller on the four projects, and the optimised compiler does its work in 69% of the time of upstream's build of it.
+
+The last run of the chain, on the stages together and with the new program: plain and with `BLAISE_MIR_OPT=1`, 46 lines `ok` in each, the same lines, no `FAIL`; 185 programs.
+
+What the optimiser does not do, by plan: inlining, anything on loops, vectors, other targets. What it could not do: retain/release pairs (section 109).
+
+`--mir-opt` is still off by default. Without it the code is, byte for byte, what it was before the optimiser; a build for `--debug-opdf` is never optimised. Whether it becomes the default is an open decision.
