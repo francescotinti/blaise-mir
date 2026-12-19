@@ -2377,3 +2377,32 @@ The figures at this pin (`tools/measure.sh 3`, idle machine):
 | compiling the compiler (best of 3) | 22.3 s | 17.4 s | 16.1 s |
 
 The three compilers write the same compiler.
+
+## 115. The pin moves to upstream `ea91d220` (19 December 2026)
+
+Eleven upstream commits past `e23fa5c0`: a constant's visibility checked when it is read through an instance, a static variable's visibility kept in the unit cache, an inherited constant or static variable found by the descendant's name, the values of an enumeration subrange, set ranges over explicit ordinals, a member name shared by two enumerations chosen by the set it goes into, the overload for the argument's own enumeration, the generic methods of same-named types kept apart, an implementation required to repeat its declaration's parameter names (`f098bdef`: a new compile error), a Mach-O fix, and a pointer-sized slot for a `var` parameter on x86-64.
+
+What the move asked of this project: nothing. The reference compiler was built in two steps as UPSTREAM.md says (7,651,240 bytes; a third build gives the same file); `./build.sh` and the whole chain passed with the sources as they were, the new rule on parameter names included.
+
+Checked: the chain plain and with `BLAISE_MIR_OPT=1`, 46 lines `ok` each, no `FAIL`. 189 programs, 141 debugger sessions; the compiler: 4456 routines through the IR, none kept; the compiler's tests: 6482, the one failure upstream's build has too.
+
+**Upstream's new test programs**, built four ways as in section 113.
+
+- Programs of one file, 9: 3 are the same in the four builds; 3 need the units of another test; 3 stop in `--mir-own`, and hybrid builds them, printing what upstream's build prints. The three have a `for … in` whose loop variable is a module-level variable, which the lowering has always refused; one of them the compiler of the pin before built too, and it was refused then as now.
+- Programs of several units, 6: 3 are the same in the four builds; 3 stop in `--mir-own` (hybrid: the same output). One for the `for … in` above; one for a class-level array constant; one is the test of inherited members, whose main body reads a member through a module-level variable. That program's statements, put one to a routine, show what is taken and what is not: constants, static variables, static properties and procedural static variables read and written through a descendant's name or an instance are lowered and print the same; `Inc` of a static variable, an element written in a static array variable and the class-level array constant are refused, as they were at the pin before when written with the declaring class's name. Nothing the lowering took before is refused now.
+
+**The four projects, and a correction to sections 111 and 114.** The copies of the four projects were lost with the machine's temporary files and were made again from the projects' current sources, built from nothing by `pasbuild`. That showed something the earlier runs could not: BlaiseUI and hexagram at the commits used so far (8 December) no longer compile from nothing with upstream's compiler, and did not at `22dca1fc` or `e23fa5c0` either (an enumeration member used in a unit that does not name the declaring unit: `Undeclared identifier 'smBilinear'`). The "65 of 65 with upstream's new compiler" of sections 111 and 114 were true of the commands replayed, but those commands found the unit files compiled at the first pin beside the sources; they were not builds from nothing. This time they are: BlaiseUI at `67bfdf2` and hexagram at `5a165fa` (both of 17 December), basedb and PasBuild as before, every module installed and its tests compiled by `pasbuild` with upstream's compiler of this pin, then the same 65 compiler runs repeated with blaise-mir plain and optimised: 65 of 65 each, no routine refused, the ten test runners that need no display (1545 tests) printing what upstream's builds print. BlaiseUI's own tests, which open windows, were not run.
+
+The compile test outside the repository stays at its commit (it does not follow the pin): its seven programs build with upstream and with `--mir-own`, and its own checks pass on both builds.
+
+The figures at this pin (`tools/measure.sh 3`, idle machine):
+
+| | upstream | `--mir-own` | `--mir-own --mir-opt` |
+|---|---|---|---|
+| Blaise compiler, code | 5,841,968 | 6,968,187 | 4,217,529 |
+| Blaise compiler, instructions | 1,333,630 | 1,600,288 | 845,795 |
+| blaise-mir, code | 7,321,349 | 8,826,555 | 5,334,345 |
+| four other Blaise projects (65 programs), code | 104,919,070 | 105,406,234 | 72,418,280 |
+| compiling the compiler (best of 3) | 22.1 s | 17.3 s | 16.0 s |
+
+The three compilers write the same compiler.
