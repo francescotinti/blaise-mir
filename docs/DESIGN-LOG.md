@@ -2415,3 +2415,15 @@ The three compilers write the same compiler.
 Both passed on 17 December in another desktop session; why they did then was not looked into.
 
 **A test for the one commit that touches code generation.** `ea91d220` gives a `var` or `out` parameter a pointer-sized slot; before it, a parameter by reference of a record type without fields got no room and its address went over the saved frame pointer. The emitter of this project sizes such a slot by the address, so nothing changed here, but no test said so. `tests/programs/emptyrecref.pas`, reduced from upstream's test of the fix: built by upstream `e23fa5c0` it prints its lines and ends with a segmentation fault; built by upstream `ea91d220`, by `--mir-own` and by `--mir-own --mir-opt` it prints the same and ends with 0. Upstream's test whole builds in hybrid mode and prints what is expected; `--mir-own` refuses its main body, for which form was not looked into. The program's debugger session is left out of the comparison (now 49, 141 compared): upstream describes the `Result` of a record type without fields with no type, as it does an interface's. Run for this addition, plain and optimised: `check.sh --self`, `own.sh`, `debug.sh`, `leak.sh`, `data.sh`; not the whole chain.
+
+**How fast the code runs.** Asked by the user; until now the only time measured was the compiler compiling itself (the table above: 22.1 s built by upstream, 17.3 s by `--mir-own`, 16.0 s with `--mir-opt`: 22% and 27% less). The four projects had been compared for output and size, never for time. The test runners of the four projects that need no display, each in its three builds, best of 7 runs, user plus system seconds:
+
+| test runner | upstream | `--mir-own` | `--mir-own --mir-opt` |
+|---|---|---|---|
+| hexagram `ui` (307 tests) | 56.80 | 50.13 (-12%) | 43.35 (-24%) |
+| hexagram `spikes` (5 tests) | 5.01 | 5.07 (+1%) | 5.16 (+3%) |
+| hexagram `lang` (153 tests) | 0.80 | 0.68 (-15%) | 0.63 (-21%) |
+| PasBuild (637 tests) | 0.34 | 0.34 | 0.34 |
+| basedb (26 tests) | 0.20 | 0.20 | 0.20 |
+
+The other five runners of hexagram end in under 0.05 s, with a clock that counts hundredths: they say nothing. Where a runner computes, the gain is near the compiler's; PasBuild's and basedb's do not move. `spikes` is slightly slower in blaise-mir's builds, and whether that is noise or a real difference was not looked into. What these figures are not: the machine was not fully idle while they were taken (one other job was waiting on the network), they are test runners and not workloads, and the web server of the compile test was not timed at all, which would take the same load on both builds.
