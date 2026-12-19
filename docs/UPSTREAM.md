@@ -78,4 +78,4 @@ In hybrid mode a routine the lowering refuses keeps upstream's body, leaks inclu
 
 ## If any of this is offered upstream
 
-Upstream's `CONTRIBUTING.adoc` asks for discussion before code, pull requests under 1,500 lines, and `Assisted-by:` rather than `Co-Authored-By:` for AI assistance. The commits in this repository carry `Co-Authored-By:` lines and would need rewording.
+Upstream's `CONTRIBUTING.adoc` asks for discussion before code, pull requests under 1,500 lines, and `Assisted-by:` rather than `Co-Authored-By:` for AI assistance. The commits in this repository end with `Assisted-by: Claude:claude-fable-5-2`, as upstream's `docs/coding-assistants.adoc` asks; those made before 19 December 2026 carried a `Co-Authored-By:` line and were reworded that day, which changed every commit hash. None carries a `Signed-off-by` line: that is the owner's to add, after reading the commit. The source files do not begin with upstream's licence header but with one of their own.

@@ -76,6 +76,10 @@ The full list is in [docs/TESTING.md](docs/TESTING.md).
 | [docs/UPSTREAM.md](docs/UPSTREAM.md) | what ties this to upstream's internals, moving the pin, defects met in upstream |
 | [docs/DESIGN-LOG.md](docs/DESIGN-LOG.md) | the full working log: decisions, measurements, dead ends |
 
+## How this was written
+
+The code, the tests and the documentation were written with an AI coding assistant (Claude Code), directed by the repository's owner. The commits say so with an `Assisted-by:` trailer, as upstream's [coding-assistants.adoc](https://github.com/graemeg/blaise/blob/master/docs/coding-assistants.adoc) asks. Nothing in this repository has been submitted to Blaise.
+
 ## License
 
 Apache-2.0 WITH Swift-exception, the license Blaise's author chose for Blaise: see [LICENSE](LICENSE) and [NOTICE](NOTICE). Blaise is Copyright (c) 2026 Graeme Geldenhuys and contributors.

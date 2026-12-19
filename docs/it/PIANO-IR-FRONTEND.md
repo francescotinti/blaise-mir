@@ -249,7 +249,7 @@ Limiti noti di ciò che era stato scritto (aggiornati nella sezione 11):
 
 ## 11. Stato della tappa 3 (15 dicembre 2026)
 
-Stato in `~/IdeaProjects/blaise-mir` al commit `6d64f54`: 64 test di unità verdi, 16 verifiche su programmi interi verdi (`./tests/check.sh --self`), nessun file di upstream modificato.
+Stato in `~/IdeaProjects/blaise-mir` al commit `763364d`: 64 test di unità verdi, 16 verifiche su programmi interi verdi (`./tests/check.sh --self`), nessun file di upstream modificato.
 
 | Incremento | Routine del compilatore dall'IR |
 |---|---|
@@ -752,7 +752,7 @@ Conseguenze:
 
 - **Il totale è uno solo: 3194.** Le percentuali «su 3135» delle sezioni 21, 22, 29, 30 e 31 sono gonfiate di circa due punti. Le righe «Su 3194» delle stesse tabelle sono giuste.
 - **Il traguardo della tappa 3 (90%) è 2875 routine, non 2822.** La sezione 22 lo dava per raggiunto a 2828 (che è l'88,5%): non lo era. È stato raggiunto davvero nella sezione 29, a 2925.
-- Le frasi «di cui 59 senza corpo» nelle sezioni 29 e 31 vanno lette senza quell'inciso: le routine rimaste avevano tutte un corpo, quindi l'IR poteva arrivare a coprirle. Lo stesso vale per il messaggio del commit `bb25a00`, che riporta «98,0% delle 3135 con un corpo»: il numero giusto è il 96,2% di 3194.
+- Le frasi «di cui 59 senza corpo» nelle sezioni 29 e 31 vanno lette senza quell'inciso: le routine rimaste avevano tutte un corpo, quindi l'IR poteva arrivare a coprirle. Lo stesso vale per il messaggio del commit `3d902dd`, che riporta «98,0% delle 3135 con un corpo»: il numero giusto è il 96,2% di 3194.
 
 | Sezione | Routine dall'IR | Percentuale dichiarata (su 3135) | Percentuale vera (su 3194) |
 |---|---|---|---|
@@ -1062,7 +1062,7 @@ Secondo incremento sulla misura delle due suite: da 936 a **803** routine lascia
 - **Riferimenti a classe (`class of`) come valori.** Il valore è l'indirizzo di `typeinfo_<classe>`: un puntatore semplice, niente di contato. Parametri, locali, risultati, campi, il nome di una classe usato come valore, il confronto `=`/`<>` (anche con `nil`), che upstream fa sulle metà basse a 32 bit e l'IR ripete. La chiamata attraverso un riferimento a classe (`C.Create()`) resta a upstream.
 - **Scrittura di un carattere in una variabile stringa** (`S[I] := …` su una locale, su `Result`, su un parametro `var`): indice, byte, poi `_StringUnique` sulla stringa, rimessa al suo posto, controllo (stringa vuota o indice oltre la lunghezza: `_Raise_RangeError`) e scrittura.
 - **Un difetto che c'era già.** Una routine annidata che usa un parametro `var` o `out` della routine che la contiene riceve da upstream il posto del frame che tiene l'indirizzo, e lo segue due volte; l'IR le passava l'indirizzo stesso. Nel compilatore il caso non c'è, quindi l'auto-ricompilazione non poteva vederlo; l'ha visto `suite.sh` appena `TScramServer.HandleClientFinal` è passata all'IR (errore di segmentazione nel runner della libreria). Ora l'IR tiene l'indirizzo in un posto del frame e passa quello. Il programma `nestedref` lo copre: con la build precedente va in errore di segmentazione, ora dà l'uscita e i blocchi di upstream. **Le build pubblicate prima di questo commit hanno il difetto** per i programmi con quella forma.
-- **Un errore mio nel commit precedente**, già corretto in `d660985`: il nuovo programma di prova aveva preso il nome di uno esistente (`builtins2`) e l'aveva sostituito.
+- **Un errore mio nel commit precedente**, già corretto in `cf2d389`: il nuovo programma di prova aveva preso il nome di uno esistente (`builtins2`) e l'aveva sostituito.
 
 Programmi di prova: `classrefs`, `strwrite` (anche i due errori di indice), `nestedref`.
 

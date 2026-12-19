@@ -10,6 +10,7 @@ Code generator, assembler and linker for the Blaise Object Pascal compiler, arou
 - A leak of upstream's is not reproduced (the IR frees it), except `Pointer(F())`, kept by decision.
 - A form that is not verified against upstream is refused with `Unsupported('...')`, never approximated.
 - Everything in the repository is in English: code comments, docs, commit messages.
+- Commits follow upstream's `docs/coding-assistants.adoc`: a commit an assistant wrote a substantial part of ends with the one trailer `Assisted-by: AGENT_NAME:MODEL_VERSION` (`Assisted-by: Claude:claude-fable-5-2`). Never a `Co-Authored-By` or `Signed-off-by` line for an assistant, never a link to a session or transcript, never an author or committer identity other than the owner's. Only the owner signs off, and only the owner opens an issue, pull request or discussion upstream or comments there.
 - One section per increment in `docs/DESIGN-LOG.md`; update `docs/STATUS.md` and the program counts in `docs/TESTING.md` and `docs/DEBUGGER.md` when they change.
 
 ## Commands

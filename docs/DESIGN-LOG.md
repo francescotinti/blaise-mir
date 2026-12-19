@@ -257,7 +257,7 @@ Known limits of what had been written (updated in section 11):
 
 ## 11. State of stage 3 (15 December 2026)
 
-State in `~/IdeaProjects/blaise-mir` at commit `6d64f54`: 64 unit tests green, 16 whole-program checks green (`./tests/check.sh --self`), no upstream file modified.
+State in `~/IdeaProjects/blaise-mir` at commit `763364d`: 64 unit tests green, 16 whole-program checks green (`./tests/check.sh --self`), no upstream file modified.
 
 | Increment | Compiler routines from the IR |
 |---|---|
@@ -760,7 +760,7 @@ Consequences:
 
 - **There is only one total: 3194.** The percentages "out of 3135" in sections 21, 22, 29, 30 and 31 are inflated by about two points. The "Out of 3194" rows of the same tables are right.
 - **The goal of stage 3 (90%) is 2875 routines, not 2822.** Section 22 gave it as reached at 2828 (which is 88.5%): it was not. It was actually reached in section 29, at 2925.
-- The phrases "of which 59 without a body" in sections 29 and 31 are to be read without that aside: the remaining routines all had a body, so the IR could get to cover them. The same holds for the message of commit `bb25a00`, which reports "98.0% of the 3135 with a body": the right number is 96.2% of 3194.
+- The phrases "of which 59 without a body" in sections 29 and 31 are to be read without that aside: the remaining routines all had a body, so the IR could get to cover them. The same holds for the message of commit `3d902dd`, which reports "98.0% of the 3135 with a body": the right number is 96.2% of 3194.
 
 | Section | Routines from the IR | Declared percentage (out of 3135) | True percentage (out of 3194) |
 |---|---|---|---|
@@ -1070,7 +1070,7 @@ Second increment on the measure of the two suites: from 936 to **803** routines 
 - **Class references (`class of`) as values.** The value is the address of `typeinfo_<classe>`: a simple pointer, nothing reference-counted. Parameters, locals, results, fields, the name of a class used as a value, the `=`/`<>` comparison (also with `nil`), which upstream does on the low 32-bit halves and the IR repeats. The call through a class reference (`C.Create()`) stays with upstream.
 - **Writing a character into a string variable** (`S[I] := …` on a local, on `Result`, on a `var` parameter): index, byte, then `_StringUnique` on the string, put back in its place, check (empty string or index beyond the length: `_Raise_RangeError`) and write.
 - **A defect that was already there.** A nested routine that uses a `var` or `out` parameter of the routine that contains it receives from upstream the frame slot that holds the address, and follows it twice; the IR passed it the address itself. The case does not occur in the compiler, so self-recompilation could not see it; `suite.sh` saw it as soon as `TScramServer.HandleClientFinal` moved to the IR (segmentation fault in the library runner). Now the IR keeps the address in a frame slot and passes that. The `nestedref` program covers it: with the previous build it hits a segmentation fault, now it gives upstream's output and blocks. **The builds published before this commit have the defect** for programs with that form.
-- **A mistake of mine in the previous commit**, already corrected in `d660985`: the new test program had taken the name of an existing one (`builtins2`) and had replaced it.
+- **A mistake of mine in the previous commit**, already corrected in `cf2d389`: the new test program had taken the name of an existing one (`builtins2`) and had replaced it.
 
 Test programs: `classrefs`, `strwrite` (also the two index errors), `nestedref`.
 
@@ -2427,3 +2427,14 @@ Both passed on 17 December in another desktop session; why they did then was not
 | basedb (26 tests) | 0.20 | 0.20 | 0.20 |
 
 The other five runners of hexagram end in under 0.05 s, with a clock that counts hundredths: they say nothing. Where a runner computes, the gain is near the compiler's; PasBuild's and basedb's do not move. `spikes` is slightly slower in blaise-mir's builds, and whether that is noise or a real difference was not looked into. What these figures are not: the machine was not fully idle while they were taken (one other job was waiting on the network), they are test runners and not workloads, and the web server of the compile test was not timed at all, which would take the same load on both builds.
+
+## 116. Upstream's rules for work done with an assistant (19 December 2026)
+
+Upstream's `CONTRIBUTING.adoc` now has a section on AI-assisted contributions, and `docs/coding-assistants.adoc` behind it. Read in full and held against this repository:
+
+- **Attribution.** A commit ends with `Assisted-by: AGENT_NAME:MODEL_VERSION`; a `Co-Authored-By` line naming an assistant is not accepted. The 139 commits before this one carried `Co-Authored-By: Claude Fable 5.2`. From this one on they carry `Assisted-by: Claude:claude-fable-5-2`, and `CLAUDE.md` says so. The earlier ones were reworded the same day, on the owner's decision: that one line of each message and nothing else, so every tree, date and author is what it was and every commit hash is new. The three hashes this log cites (sections on the first state, on the 59 routines and on `builtins2`) are the new ones.
+- **Sign-off.** No commit has a `Signed-off-by` line, of a person or of an assistant. Only the owner can add one.
+- **Sessions and identities.** No commit and no file links a session or a transcript; author and committer of every commit are the owner.
+- **The dialect.** Searched in `src/`: no inline `var`, no column-aligned assignment or declaration, 234 text block delimiters. Two expected strings in the unit tests are still two lines joined with `+ LineEnding +` and `+ #10 +` (`mir.splice.tests.pas`, `mir.ir.tests.pas`); left, since each is compared character by character and has no line end after its last line.
+- **Not met.** The source files begin with a header of their own, not with upstream's licence header. The commit messages were not held against upstream's format.
+- `README.md` says how the repository was written.
