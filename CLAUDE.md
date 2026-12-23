@@ -53,6 +53,8 @@ The full chain (order and meaning in `docs/TESTING.md`) takes about an hour. Run
 - A new program in `tests/programs/` also goes in the list of `tests/check.sh`; one made of several units goes in `tests/units/` and in the loop of `tests/own.sh`.
 - In the chain's output `ok  suite: … FAIL (N tests, 1 failures)` is a pass: the one failure is upstream's too. Count the lines that start with `ok` (63 with every line of every step kept) and look for lines that start with `FAIL`.
 - A debug session can differ by where the pointer or a window happens to be; so can upstream's GUI tests. Repeat before concluding.
+- BlaiseUI's `platform-x11` tests send XTEST input to fixed screen points: in a Wayland session it reaches the real desktop. Run them on an X server of their own: `Xvfb :99 -screen 0 1280x800x24 -nolisten tcp`, then `env -u WAYLAND_DISPLAY -u XAUTHORITY DISPLAY=:99 dbus-run-session -- RUNNER`.
+- To show that a call added under gdb is what makes a test pass, run the same breakpoints without the call as a control.
 - Before a pin move, list what touches generated code: `git -C upstream log --oneline OLD..NEW -- compiler/src/main/pascal/blaise.codegen*.pas`. No commit there means no lowering work; otherwise read each diff first. The pin may be a release tag.
 - After a lowering change, replay the four outside projects in `--mir-own` before the full chain: they reach forms no test program has (29 of 65 builds were refused at v0.17.0 while the chain was green).
 - Run `tests/debug/one.sh` on a new program before starting the chain: a session that differs fails `debug.sh` forty minutes later.
