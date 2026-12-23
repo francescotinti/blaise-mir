@@ -2492,3 +2492,5 @@ The figures at this pin (`tools/measure.sh 3`, idle machine; the four projects f
 The three compilers write the same compiler. Upstream's own build takes 4.5 s more than at `ea91d220` to compile the compiler (22.1 s then); blaise-mir's builds 1.5 s and 1.1 s more. Why was not looked into; the compiler compiled is larger too. The test runners of the four projects were not timed again.
 
 **Not done.** BlaiseUI's display tests. The forms of weak references listed as refused. The times of the projects' test runners.
+
+**Added the same day.** The six new programs were missing from the list of `tests/check.sh`, so the hybrid heap check had not run them (the other checks had). They are in it now: `check.sh --self` alone, plain and optimised, passes with 140 programs.
