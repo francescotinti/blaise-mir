@@ -2491,6 +2491,8 @@ The figures at this pin (`tools/measure.sh 3`, idle machine; the four projects f
 
 The three compilers write the same compiler. Upstream's own build takes 4.5 s more than at `ea91d220` to compile the compiler (22.1 s then); blaise-mir's builds 1.5 s and 1.1 s more. Why was not looked into; the compiler compiled is larger too. The test runners of the four projects were not timed again.
 
-**Not done.** BlaiseUI's display tests. The forms of weak references listed as refused. The times of the projects' test runners.
+**Not done.** The forms of weak references listed as refused. The times of the projects' test runners.
 
 **Added the same day.** The six new programs were missing from the list of `tests/check.sh`, so the hybrid heap check had not run them (the other checks had). They are in it now: `check.sh --self` alone, plain and optimised, passes with 140 programs.
+
+**BlaiseUI's tests, run afterwards with the user at the screen.** The fourteen test runners, each built by upstream `v0.17.0`, by blaise-mir and by blaise-mir optimised. Twelve pass and print the same in the three builds (717 tests). `platform-wayland` fails `TestKeymapLoadedThroughXkb` in the three builds alike, as in section 115. `platform-x11` fails in the three builds, and how many of its tests fail follows the state of the desktop, not the build: in the first run upstream's and blaise-mir's plain build failed `TestPointerInputThroughXTest` alone and the optimised one `TestKeyboardInputThroughXTest` too (typed text expected `aA`, got nothing); in three runs straight after, the three builds failed the same three tests each time. Which window had the keyboard was not controlled.
