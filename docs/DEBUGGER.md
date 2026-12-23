@@ -27,12 +27,12 @@ The routines are written in the module in upstream's order (methods, instances o
 
 ## What is checked
 
-`tests/debug.sh`, for each of the 189 test programs, built here and by upstream:
+`tests/debug.sh`, for each of the 196 test programs, built here and by upstream:
 
 - the image is the one upstream's linker writes from the same objects, `.opdf` included;
 - the routines are in upstream's order;
 - the debug records are upstream's, positions aside, with the differences listed below;
-- `pdr` prints the same for the two builds, given a breakpoint on the first line of each routine and, at each stop, the stack, the variables and two lines further: 102 programs. The other 26 are not compared, each for a reason the script states; 20 of them because of the differences below.
+- `pdr` prints the same for the two builds, given a breakpoint on the first line of each routine and, at each stop, the stack, the variables and two lines further: 142 programs. The other 54 are not compared, each for a reason the script states; most of them because of the differences below.
 
 The Blaise compiler built this way (4376 routines) has upstream's records and routine order too, and a session inside its lexer prints the same.
 
@@ -53,10 +53,13 @@ Where upstream's description of a variable is wrong or missing, blaise-mir does 
 | 9 | Types | — | a type that only items 1 and 2 make visible is described too | the compiler: 3 more type records |
 | 10 | The parent's `Result`, used by a nested routine | untyped; `pdr` prints an address | typed | `nestkinds`: `Result = 'p:'` against `Result = @0x…` |
 
-Two things are not differences of description but follow from different code:
+Three things are not differences of description but follow from different code:
 
 - **The line a routine returns to.** In the call stack, the line of an outer frame is where its call comes back to. When the call is the last thing its statement does, that is the next statement's first instruction, and `pdr` shows the next line. Upstream and blaise-mir agree in most places and disagree where one has code after the call and the other has not. `tests/debug.sh` compares the routine names of the outer frames, not their lines; stepping out of a routine can stop one line apart for the same reason.
 - **A constructor that raises.** The stack inside the destructor that then runs has different frames in the two builds.
+- **`Self` in a `[Weak Self]` closure.** On the closure's first line upstream's build has not yet read `Self` out of its weak box and shows it a line later; blaise-mir's has read it (`weakself`).
+
+A `[Weak]` local is described as a weak reference, as upstream describes it since `v0.17.0`; one a closure captures is not, in either build.
 
 ## Not done
 
@@ -77,7 +80,7 @@ Blaise leak report:
 
 The tracker is the runtime's (`runtime.arc`), unchanged. What blaise-mir adds is what upstream's backend adds: a call to `_LeakTrackerRegister` after each object is allocated, with the class's name from its type information, the unit's name and the line (for the methods of a generic record, the unit that declares the record, as upstream has it), and `_LeakTrackerEnable` at the start of the program. The report is printed through libc's `__cxa_atexit`, so `--debug` asks for a dynamic link unless `--static` is given, with upstream's note; blaise-mir's own linker does it.
 
-`tests/leak.sh` checks that the 189 test programs and one written for the purpose print the same lines and end the same in the three builds, and that the compiler built with `--debug` reports after a compilation no leak that upstream's, built the same way, does not report (118 lines in both today). Lines are compared sorted: the report walks a table keyed by address, and upstream's own report changes order from run to run.
+`tests/leak.sh` checks that the 196 test programs and one written for the purpose print the same lines and end the same in the three builds, and that the compiler built with `--debug` reports after a compilation no leak that upstream's, built the same way, does not report (118 lines in both today). Lines are compared sorted: the report walks a table keyed by address, and upstream's own report changes order from run to run.
 
 ### Where the report is shorter than upstream's
 

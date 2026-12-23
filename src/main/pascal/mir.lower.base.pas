@@ -35,6 +35,8 @@ type
     { The label of the pooled literal AValue, '' when there is none. }
     function StringLabel(const AValue: string): string; virtual;
     function HasSymbol(const AName: string): Boolean; virtual;
+    { A module-level variable of this name is declared [Weak]. }
+    function WeakGlobal(const AName: string): Boolean; virtual;
     { The label of the module-level variable AName, '' unless exactly one
       label can be it.  When variables of several units have the name, the
       one upstream's body of ARoutine names. }
@@ -140,6 +142,11 @@ type
                                     routine took the first reference }
     FCallFresh: Boolean;          { the same, for what LowerFuncCall returned }
     FTemps: Int;
+    FFrontSlots: Int;             { the temporaries' slots, of a word or a record,
+                                    come first in the frame's list and in the
+                                    order they were taken: an unwinding gives
+                                    them up in that order, before the variables,
+                                    as upstream's does }
     FHeld: TStringList;           { slots of the temporaries held for the
                                     calls being lowered, innermost last }
     FHeldKinds: array of TMirArcKind;
@@ -150,6 +157,7 @@ type
     FWeakSelf: Int;               { where a closure's [Weak Self] is read from, each time; else -1 }
     FEnvReg: Int;                 { in a closure, the register its environment arrived in: a
                                     closure written inside it runs with the same one; else -1 }
+    FWeakPlaceOk: Boolean;        { FieldPlace is asked for the address of a [Weak] field }
     FWeakIntfOk: Boolean;         { the interface words being asked for are only read: a weak
                                     field's are read as any other's, as upstream reads them }
     FClosPre: TMirOperand;        { where the closure a field is being given is kept, when the
@@ -161,6 +169,12 @@ type
                                     of the parent's Self arrived in; -1 for none }
     FSelfSlot: string;            { the frame slot that holds Self, when a
                                     nested routine is handed its address }
+    FCtorType: TTypeDesc;         { the next call is a constructor's: the instance
+                                    is made once its arguments are evaluated }
+    FCtorMeta: TMirOperand;
+    FCtorLine: Int;
+    FCtorSlot: string;
+    FCtorObj: Int;
     FIntfDestReg: Int;            { the same for the next call that returns
                                     an interface: -1 when there is none }
     FRecDestReg: Int;             { the register with the address the next
@@ -194,10 +208,14 @@ type
     FRecLive: TStringList;        { the blocks of the frame that hold a record
                                     a call returned and the statement being
                                     lowered uses, as 'slot|size|fields' }
+    FRecLog: TStringList;         { the blocks calls filled on the way to a place
+                                    (CallViaTemp), in order: a try gives up
+                                    those of its body where it catches }
     FRecAll: TStringList;         { every such block of the routine }
     FTries: TObjectList;          { the try statements open here, outermost
                                     first; not owning }
     FTryPool: TObjectList;        { owns every TTryCtx }
+    FParked: array of Int;        { what a record's counted fields held, read by ParkFields }
     FLoopTry: array of Int;       { per open loop, FTries.Count when entered }
     FInFinally: Int;              { depth of finally blocks being lowered }
     FFinallyLoops: Int;           { FBreakTo.Count when the innermost began }
@@ -227,6 +245,8 @@ type
     procedure AddRecordFields(AType: TTypeDesc; ABase: Int; var AList: string);
     procedure RetainFields(const AFields: string; AAddr: Int);
     procedure ReleaseFields(const AFields: string; AAddr: Int);
+    procedure ParkFields(const AFields: string; AAddr: Int);
+    procedure ReleaseParked(const AFields: string);
     function NewRecordTemp(AType: TTypeDesc): Int;
     procedure DropRecordTemp(const AEntry: string);
     procedure FlushRecordTemps(AMark: Int);
@@ -833,6 +853,7 @@ begin
   FAppendReach := TStringList.Create();
   FRecLive := TStringList.Create();
   FRecAll := TStringList.Create();
+  FRecLog := TStringList.Create();
   FAppendReach.CaseSensitive := False;
   CollectReachableLocals(ADecl, FAppendReach);
   FPinUnsafe := TStringList.Create();
@@ -869,6 +890,7 @@ begin
   FSelfPlace := -1;
   FWeakSelf := -1;
   FWeakIntfOk := False;
+  FWeakPlaceOk := False;
   FEnvReg := -1;
   FClosPre := nil;
   FEnvSlot := '';
@@ -893,6 +915,7 @@ begin
   FPinUnsafe.Free();
   FRecLive.Free();
   FRecAll.Free();
+  FRecLog.Free();
   FHandlerVars.Free();
   FTryPool.Free();
   FTries.Free();
@@ -1234,6 +1257,36 @@ begin
   end;
 end;
 
+{ A record about to be written over: what its counted fields hold is read
+  now and released by ReleaseParked once the new bytes are in, so that code
+  a release runs (a destructor) finds the new value in the record.  As
+  upstream, which parks the old bytes in a buffer (EmitAggParkOld). }
+procedure TLowerBase.ParkFields(const AFields: string; AAddr: Int);
+var
+  I, Ofs: Int;
+  K: TMirArcKind;
+begin
+  SetLength(FParked, MirFieldCount(AFields));
+  for I := 0 to MirFieldCount(AFields) - 1 do
+  begin
+    MirFieldAt(AFields, I, K, Ofs);
+    FParked[I] := B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(AAddr, mtPtr),
+      B.Imm(Ofs, mtPtr)), mtPtr));
+  end;
+end;
+
+procedure TLowerBase.ReleaseParked(const AFields: string);
+var
+  I, Ofs: Int;
+  K: TMirArcKind;
+begin
+  for I := 0 to MirFieldCount(AFields) - 1 do
+  begin
+    MirFieldAt(AFields, I, K, Ofs);
+    B.Release(K, B.R(FParked[I], mtPtr));
+  end;
+end;
+
 { A block of the frame for a record with counted fields that a call
   returns and an expression uses.  The frame owns what the block holds: the
   unwind table lists its fields, the statement that used it gives them up
@@ -1248,10 +1301,12 @@ begin
   Size := ((AType.RawSize() + 7) div 8) * 8;
   Inc(FRecTemps);
   Slot := 'rt' + IntToStr(FRecTemps);
-  B.AddRecordSlot(Slot, Size, Fields);
+  B.AddRecordSlot(Slot, Size, Fields, FFrontSlots);
+  Inc(FFrontSlots);
   Entry := Slot + '|' + IntToStr(Size) + '|' + Fields;
   FRecLive.Add(Entry);
   FRecAll.Add(Entry);
+  FRecLog.Add(Entry);
   Result := B.SlotAddr(Slot);
 end;
 
@@ -1500,7 +1555,9 @@ end;
 
 { Stores a reference where the frame, or a caller's variable, owns one: the
   new value is retained unless the routine already owns it (nil needs
-  nothing), then the value stored before is released. }
+  nothing) and stored, and only then is the value stored before released:
+  code the release runs finds the new value in the place.  As upstream
+  (EmitArcSwapOp, EmitArcClearOp). }
 procedure TLowerBase.StoreManaged(AAddr: TMirOperand; AKind: TMirArcKind;
   AValue: TMirOperand; AOwned: Boolean);
 var
@@ -1509,8 +1566,8 @@ begin
   if AValue.IsReg and (not AOwned) then
     B.Retain(AKind, Dup(AValue));
   Old := B.Load(mtPtr, Dup(AAddr));
-  B.Release(AKind, B.R(Old, mtPtr));
   B.Store(mtPtr, AValue, AAddr);
+  B.Release(AKind, B.R(Old, mtPtr));
 end;
 
 { The value of type AType stored at AAddr, extended as a variable of that
@@ -1553,14 +1610,15 @@ begin
       ' to ' + MirTypeName(Want));
   if (AType.Kind = tyRecord) and not IsPlainRecord(AType) then
   begin
-    { upstream's order: a reference more to what the source holds, one
-      fewer to what the destination held, then the bytes.  Both addresses
+    { upstream's order: a reference more to what the source holds, the
+      bytes, then one fewer to what the destination held.  Both addresses
       are used more than once. }
     if (not AValue.IsReg) or (not AAddr.IsReg) then
       Unsupported(AWhat + ' of a whole record at a constant address');
     RetainFields(RecordFields(AType), AValue.Reg);
-    ReleaseFields(RecordFields(AType), AAddr.Reg);
+    ParkFields(RecordFields(AType), AAddr.Reg);
     B.Call('memcpy', mtVoid, [AAddr, AValue, B.Imm(AType.RawSize(), mtI64)]);
+    ReleaseParked(RecordFields(AType));
     Exit;
   end;
   if IsPlainRecord(AType) then
@@ -1595,6 +1653,17 @@ end;
 
 function TLowerBase.ReadVar(AVar: TLocal): TMirOperand;
 begin
+  if AVar.Weak then
+  begin
+    { a [Weak] variable is read through the runtime, which gives the
+      object with a reference of the statement's, or nil (upstream's
+      atomic weak read) }
+    if (AVar.Desc = nil) or (AVar.Desc.Kind <> tyClass) or (not AVar.ByRef) then
+      Unsupported('[Weak] variable of a kind not covered');
+    Result := B.R(B.Call('_WeakLoad', mtPtr, [B.R(AVar.Reg, mtPtr)]), mtPtr);
+    HoldKindForStatement(Dup(Result), akClass);
+    Exit;
+  end;
   if AVar.Slot <> '' then
     Result := SlotValue(AVar.Slot)
   else if AVar.ByRef then
@@ -1653,7 +1722,8 @@ begin
   else
   begin
     Result := 'tmp' + IntToStr(FTemps + 1);
-    B.AddManagedSlot(Result, AKind, FTemps);
+    B.AddManagedSlot(Result, AKind, FFrontSlots);
+    Inc(FFrontSlots);
     SetLength(FTempKinds, FTemps + 1);
     FTempKinds[FTemps] := AKind;
     Inc(FTemps);
@@ -1852,11 +1922,8 @@ function TLowerBase.SelfValue: TMirOperand;
 begin
   if FSelfReg < 0 then
     Unsupported('Self outside a method');
-  { a [Weak Self] is read where the environment keeps it each time it is
-    used, as upstream reads it: the runtime clears the place when the
-    object goes, which may be while the closure runs }
-  if FWeakSelf >= 0 then
-    Exit(B.R(B.Load(mtPtr, B.R(FWeakSelf, mtPtr)), mtPtr));
+  { a closure's [Weak Self] was read once on the way in (_WeakLoad) and is
+    held for the call: the object cannot go while the closure runs }
   Result := B.R(FSelfReg, mtPtr);
 end;
 
@@ -1904,6 +1971,10 @@ var
   Lbl: string;
 begin
   Lbl := '';
+  { a [Weak] one holds a box of the runtime's, read and written only
+    through the runtime: left to upstream }
+  if (FEnv <> nil) and FEnv.WeakGlobal(AName) then
+    Unsupported('[Weak] module-level variable ' + AName);
   if FEnv <> nil then
     Lbl := FEnv.GlobalLabel(AName, FFunc.Name);
   { a thread variable reached as a receiver comes here too }
@@ -2025,6 +2096,11 @@ begin
 end;
 
 function TMirEnv.HasSymbol(const AName: string): Boolean;
+begin
+  Result := False;
+end;
+
+function TMirEnv.WeakGlobal(const AName: string): Boolean;
 begin
   Result := False;
 end;

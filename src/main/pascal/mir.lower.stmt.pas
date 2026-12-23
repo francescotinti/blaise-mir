@@ -294,10 +294,10 @@ begin
   B.Release(akClass, B.R(B.Load(mtPtr, B.R(APlace, mtPtr)), mtPtr));
 end;
 
-{ A weak interface field, its two words at APlace, given nil or another
-  interface value: the table's word is stored and the runtime is told of
-  the object's (_WeakAssign), which it clears when the object goes.  No
-  reference is taken or given back.  As upstream. }
+{ A weak interface field at APlace, given nil or another interface value:
+  the runtime stores the object and its table as one (_WeakAssignIntf), in
+  a box the place's first word names; the second word is not used.  No
+  reference to the object is taken or given back.  As upstream. }
 procedure TLowerStmt.WeakIntfStore(APlace: Int; AExpr: TASTExpr);
 var
   SObj, STab, O, T: Int;
@@ -305,9 +305,7 @@ var
 begin
   if AExpr is TNilLiteral then
   begin
-    B.Store(mtPtr, B.Imm(0, mtPtr),
-      B.R(B.Binary(moAdd, mtPtr, B.R(APlace, mtPtr), B.Imm(8, mtPtr)), mtPtr));
-    B.Call('_WeakAssign', mtVoid, [B.R(APlace, mtPtr), B.Imm(0, mtPtr)]);
+    B.Call('_WeakAssignIntf', mtVoid, [B.R(APlace, mtPtr), B.Imm(0, mtPtr), B.Imm(0, mtPtr)]);
     Exit;
   end;
   if (not IsIntf(AExpr.ResolvedType)) or IsIntfCall(AExpr) then
@@ -315,9 +313,7 @@ begin
   IntfWords(AExpr, '', False, nil, 'weak interface field given something', SObj, STab, Held);
   O := B.Load(mtPtr, B.R(SObj, mtPtr));
   T := B.Load(mtPtr, B.R(STab, mtPtr));
-  B.Store(mtPtr, B.R(T, mtPtr),
-    B.R(B.Binary(moAdd, mtPtr, B.R(APlace, mtPtr), B.Imm(8, mtPtr)), mtPtr));
-  B.Call('_WeakAssign', mtVoid, [B.R(APlace, mtPtr), B.R(O, mtPtr)]);
+  B.Call('_WeakAssignIntf', mtVoid, [B.R(APlace, mtPtr), B.R(O, mtPtr), B.R(T, mtPtr)]);
 end;
 
 { A value given to an interface's two words, the object's at AObj and the
@@ -343,9 +339,10 @@ var
 begin
   if AExpr is TNilLiteral then
   begin
-    B.Release(akClass, B.R(B.Load(mtPtr, B.R(AObj, mtPtr)), mtPtr));
-    B.Store(mtPtr, B.Imm(0, mtPtr), B.R(AObj, mtPtr));
+    O := B.Load(mtPtr, B.R(AObj, mtPtr));
     B.Store(mtPtr, B.Imm(0, mtPtr), B.R(ATab, mtPtr));
+    B.Store(mtPtr, B.Imm(0, mtPtr), B.R(AObj, mtPtr));
+    B.Release(akClass, B.R(O, mtPtr));
     Exit;
   end;
   if IsIntfCall(AExpr) then
@@ -362,10 +359,11 @@ begin
       FIntfDestReg := -1;
       Unsupported('interface variable given a call of a kind not covered');
     end;
-    B.Release(akClass, B.R(B.Load(mtPtr, B.R(AObj, mtPtr)), mtPtr));
-    B.Store(mtPtr, B.R(B.Load(mtPtr, B.R(Mark, mtPtr)), mtPtr), B.R(AObj, mtPtr));
     B.Store(mtPtr, B.R(B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(Mark, mtPtr),
       B.Imm(8, mtPtr)), mtPtr)), mtPtr), B.R(ATab, mtPtr));
+    O := B.Load(mtPtr, B.R(AObj, mtPtr));
+    B.Store(mtPtr, B.R(B.Load(mtPtr, B.R(Mark, mtPtr)), mtPtr), B.R(AObj, mtPtr));
+    B.Release(akClass, B.R(O, mtPtr));
     Exit;
   end;
   if IsIntf(AExpr.ResolvedType) then
@@ -381,9 +379,10 @@ begin
     T := B.Load(mtPtr, B.R(STab, mtPtr));
     O := B.Load(mtPtr, B.R(SObj, mtPtr));
     B.Retain(akClass, B.R(O, mtPtr));
-    B.Release(akClass, B.R(B.Load(mtPtr, B.R(AObj, mtPtr)), mtPtr));
-    B.Store(mtPtr, B.R(O, mtPtr), B.R(AObj, mtPtr));
     B.Store(mtPtr, B.R(T, mtPtr), B.R(ATab, mtPtr));
+    Mark := B.Load(mtPtr, B.R(AObj, mtPtr));
+    B.Store(mtPtr, B.R(O, mtPtr), B.R(AObj, mtPtr));
+    B.Release(akClass, B.R(Mark, mtPtr));
     Exit;
   end;
   if (AExpr.ResolvedType = nil) or (AExpr.ResolvedType.Kind <> tyClass) then
@@ -395,9 +394,12 @@ begin
     Unsupported('interface variable whose table of methods is not certain');
   Value := LowerExpr(AExpr);
   Owned := FOwned;
-  StoreAt(B.R(AObj, mtPtr), AExpr.ResolvedType, Value, Owned, False,
-    'assignment to an interface variable');
+  { the table first, then the object, what the place held released last }
+  if Value.IsReg and not Owned then
+    B.Retain(akClass, Dup(Value));
   B.Store(mtPtr, B.R(B.SymAddr(Sym), mtPtr), B.R(ATab, mtPtr));
+  StoreAt(B.R(AObj, mtPtr), AExpr.ResolvedType, Value, True, False,
+    'assignment to an interface variable');
 end;
 
 procedure TLowerStmt.LowerAssignment(AStmt: TAssignment);
@@ -691,15 +693,24 @@ begin
   Fields := RecordFields(AType);
   Inc(FRecTemps);
   Slot := 'rt' + IntToStr(FRecTemps);
-  B.AddRecordSlot(Slot, ((AType.RawSize() + 7) div 8) * 8, Fields);
+  B.AddRecordSlot(Slot, ((AType.RawSize() + 7) div 8) * 8, Fields, FFrontSlots);
+  Inc(FFrontSlots);
+  { a call that raises leaves what it had put in the block: the try that
+    catches it in this routine gives it up (upstream releases its scratch
+    on the unwind) }
+  FRecLog.Add(Slot + '|' + IntToStr(((AType.RawSize() + 7) div 8) * 8) + '|' + Fields);
   T := B.SlotAddr(Slot);
   FRecDestReg := T;
   Value := LowerExpr(ACall);
   if (FRecDestReg >= 0) or (not Value.IsReg) or (Value.Reg <> T) then
     Unsupported('record assigned from a call that is not a plain call');
-  ReleaseFields(Fields, AAddr.Reg);
+  { the place takes the block's bytes, the block is cleared, and only then
+    is what the place held released: code a release runs finds the new
+    value there, and the frame no longer owns what the place now does }
+  ParkFields(Fields, AAddr.Reg);
   B.Call('memcpy', mtVoid, [AAddr, B.R(T, mtPtr), B.Imm(AType.RawSize(), mtI64)]);
   B.Call('memset', mtVoid, [B.R(T, mtPtr), B.Imm(0, mtI64), B.Imm(AType.RawSize(), mtI64)]);
+  ReleaseParked(Fields);
 end;
 
 { A call to a routine of the program whose result is a record. }
@@ -748,13 +759,22 @@ begin
   end;
 end;
 
-{ Variable := Call(...) for a record: the call writes the variable itself,
-  as upstream's does, not a copy made afterwards.  The routine is left to
-  upstream when it was not that call that took the variable's address. }
+{ Variable := Call(...) for a record with nothing counted: the call writes
+  the variable itself, as upstream's does, not a copy made afterwards.  The
+  routine is left to upstream when it was not that call that took the
+  variable's address.  A record with counted fields always comes through a
+  block of the frame, so that what the variable held is released once the
+  new value is in (upstream, since f2f1ffc4). }
 procedure TLowerStmt.CallInto(AAddr: TMirOperand; ACall: TASTExpr);
 var
   Value: TMirOperand;
 begin
+  if (ACall.ResolvedType <> nil) and (ACall.ResolvedType.Kind = tyRecord) and
+     not IsPlainRecord(ACall.ResolvedType) then
+  begin
+    CallViaTemp(AAddr, ACall.ResolvedType, ACall);
+    Exit;
+  end;
   FRecDestReg := AAddr.Reg;
   Value := LowerExpr(ACall);
   if (FRecDestReg >= 0) or (not Value.IsReg) or (Value.Reg <> AAddr.Reg) then
@@ -1834,9 +1854,11 @@ begin
       if Flds <> '' then
       begin
         RetainFields(Flds, Src);
-        ReleaseFields(Flds, V.Reg);
+        ParkFields(Flds, V.Reg);
       end;
       B.Call('memcpy', mtVoid, [B.R(V.Reg, mtPtr), B.R(Src, mtPtr), B.Imm(Size, mtI64)]);
+      if Flds <> '' then
+        ReleaseParked(Flds);
     end
     else
       WriteVar(V, LoadAt(St, ElT, 'for-in'), False, 'for-in');
@@ -2230,14 +2252,16 @@ end;
 procedure TLowerStmt.LowerTryFinally(AStmt: TTryFinallyStmt);
 var
   Caught, Done, Exc: string;
-  First, Last, E: Int;
+  First, Last, E, RFirst, RLast, R: Int;
 begin
   Done := NewLabel('endtry');
+  RFirst := FRecLog.Count;
   First := BeginTry(AStmt.FinallyBody, Caught);
   Exc := FLastExcSlot;
   LowerStmts(AStmt.TryBody.Stmts);
   FTries.Delete(FTries.Count - 1);
   Last := FTmpLog.Count;
+  RLast := FRecLog.Count;
   if not FOpen then
     StartBlock(NewLabel('dead'));
   PopExcFrame();
@@ -2246,6 +2270,8 @@ begin
   { the exception path: the block runs, then the exception goes on }
   StartBlock(Caught);
   ReleaseTempsSince(First, Last);
+  for R := RLast - 1 downto RFirst do
+    DropRecordTemp(FRecLog.Strings[R]);
   E := B.CallList('_CurrentException', mtPtr, FNoArgs);
   PopExcFrame();
   LowerFinally(AStmt.FinallyBody);
@@ -2258,23 +2284,27 @@ end;
 procedure TLowerStmt.LowerTryExcept(AStmt: TTryExceptStmt);
 var
   Caught, Done, Match, Next, Exc: string;
-  First, Last, E, I, T: Int;
+  First, Last, E, I, T, RFirst, RLast, R: Int;
   H: TExceptHandlerClause;
   V: TLocal;
   Addr: TMirOperand;
 begin
   Done := NewLabel('endtry');
+  RFirst := FRecLog.Count;
   First := BeginTry(nil, Caught);
   Exc := FLastExcSlot;
   LowerStmts(AStmt.TryBody.Stmts);
   FTries.Delete(FTries.Count - 1);
   Last := FTmpLog.Count;
+  RLast := FRecLog.Count;
   if not FOpen then
     StartBlock(NewLabel('dead'));
   PopExcFrame();
   Jump(Done);
   StartBlock(Caught);
   ReleaseTempsSince(First, Last);
+  for R := RLast - 1 downto RFirst do
+    DropRecordTemp(FRecLog.Strings[R]);
   E := B.CallList('_CurrentException', mtPtr, FNoArgs);
   PopExcFrame();
   if AStmt.Handlers.Count = 0 then
@@ -2376,8 +2406,8 @@ begin
       Unsupported('Free of something that is not a local or a field of Self');
     Addr := GlobalAddr(AStmt.ObjectName);
     T := B.Load(mtPtr, Addr);
-    B.Release(akClass, B.R(T, mtPtr));
     B.Store(mtPtr, B.Imm(0, mtPtr), Dup(Addr));
+    B.Release(akClass, B.R(T, mtPtr));
     Exit;
   end;
   if (AStmt.ObjExpr <> nil) and (not AStmt.IsImplicitSelf) and IsFieldPlace(AStmt.ObjExpr) and
@@ -2464,9 +2494,10 @@ begin
     else
       Addr := B.R(V.Reg, mtPtr);    { a var parameter: the caller's variable }
   end;
+  { cleared before the release: a destructor finds the place nil }
   T := B.Load(mtPtr, Addr);
-  B.Release(akClass, B.R(T, mtPtr));
   B.Store(mtPtr, B.Imm(0, mtPtr), Dup(Addr));
+  B.Release(akClass, B.R(T, mtPtr));
 end;
 
 { raise E: the exception in flight owns one reference - the one a call or a
@@ -2536,8 +2567,8 @@ begin
   { what the expression read through a temporary (the object a call
     returned, whose field went into the message) is kept for the
     statement's end, which a raise never reaches: it is given back here,
-    once the exception has its own reference.  Upstream never releases it
-    (UPSTREAM.md) }
+    once the exception has its own reference, as upstream does since
+    ef0b6c22 }
   Owned := FOwned;
   if not Owned then
     B.Retain(akClass, E);

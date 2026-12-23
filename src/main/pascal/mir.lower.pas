@@ -330,6 +330,7 @@ begin
   FRecLive.Clear();
   FRecLate := '';
   FRecAll.Clear();
+  FRecLog.Clear();
   FStmtHeld.Clear();
   if (FSection <> nil) and FSection.IsMain then
     FFunc := TMirFunction.Create(FSection.Name, mtI64)
@@ -441,6 +442,13 @@ begin
           V.InEnv := True;
       end;
     end;
+    if FDecl.IsAnonThunk and (FDecl.EnvCaptured <> nil) and (FDecl.EnvType <> nil) and
+       (FDecl.EnvCaptured.IndexOf('Self') >= 0) and
+       TRecordTypeDesc(FDecl.EnvType).FindField('Self').IsWeak then
+      { a closure's [Weak Self]: the object, or nil, read on the way in and
+        held by the frame for the call (upstream's FrameSlotInventory lists
+        it here) }
+      B.AddManagedSlot('l.__wself', akClass);
     if FDecl.BlockEnvTypes <> nil then
     begin
       { the environments of blocks, after the routine's as upstream has
@@ -597,9 +605,16 @@ begin
       begin
         EnvA := B.Binary(moAdd, mtPtr, B.R(K, mtPtr),
           B.Imm(TRecordTypeDesc(FDecl.EnvType).FindField('Self').Offset, mtPtr));
-        FSelfReg := B.Load(mtPtr, B.R(EnvA, mtPtr));
         if TRecordTypeDesc(FDecl.EnvType).FindField('Self').IsWeak then
+        begin
+          { the environment's word is a weak reference: the runtime gives
+            the object with a reference of this frame's, or nil }
           FWeakSelf := EnvA;
+          FSelfReg := B.Call('_WeakLoad', mtPtr, [B.R(EnvA, mtPtr)]);
+          B.Store(mtPtr, B.R(FSelfReg, mtPtr), B.R(B.SlotAddr('l.__wself'), mtPtr));
+        end
+        else
+          FSelfReg := B.Load(mtPtr, B.R(EnvA, mtPtr));
       end;
       { what it shares with the routine it is written in: each a field of
         the environment, used where it is }
@@ -790,11 +805,10 @@ begin
         { the two words of a closure: nil when the routine starts; the
           frame owns the reference to the environment in the second }
         V.Fields := MirArcKindName(akClass) + ' 8';
-        if ClosRet and (FVarNames.Strings[I] = 'result') then
-          { the result's reference goes to the caller }
-          B.AddSlot('k.' + FVarNames.Strings[I], 16, 8)
-        else
-          B.AddRecordSlot('k.' + FVarNames.Strings[I], 16, V.Fields);
+        { the result's reference goes to the caller when the routine
+          returns; one that an exception leaves here is the frame's to give
+          up, as any other closure's (upstream releases it on the unwind) }
+        B.AddRecordSlot('k.' + FVarNames.Strings[I], 16, V.Fields);
         V.Reg := B.SlotAddr('k.' + FVarNames.Strings[I]);
         V.ByRef := True;
         B.Store(mtPtr, B.Imm(0, mtPtr), B.R(V.Reg, mtPtr));
@@ -1046,6 +1060,8 @@ begin
     StartBlock('exit');
     if FEnvSlot <> '' then
       B.Release(akClass, SlotValue(FEnvSlot));
+    if FWeakSelf >= 0 then
+      B.Release(akClass, SlotValue('l.__wself'));
     if FDecl.BlockEnvTypes <> nil then
       for I := 0 to FDecl.BlockEnvTypes.Count - 1 do
         B.Release(akClass, SlotValue('l.__envp_b' + IntToStr(I)));

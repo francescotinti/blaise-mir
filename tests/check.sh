@@ -200,7 +200,10 @@ if [ "$1" = "--self" ]; then
   echo "ok  self: the compiler with IR routines ($(grep 'routine(s) through' self.rep)) rebuilds the compiler identically"
   # The same compiler with and without IR routines, compiling one program,
   # must allocate exactly as many blocks, and free no fewer: the IR routines
-  # free what upstream's leak (docs/UPSTREAM.md).  Both outputs exist
+  # free what upstream's leak (docs/UPSTREAM.md).  The blocks of the
+  # runtime's table of weak references are counted apart (weakallocs.sh):
+  # how many it takes depends on where the objects lie, and a build that
+  # frees more lays them elsewhere.  Both outputs exist
   # before either runs: the compiler lists the working directory, at three
   # allocations a file, so a file one run leaves behind would show in the
   # other's count.
@@ -211,12 +214,14 @@ if [ "$1" = "--self" ]; then
     ./blaise.ir --source formats.pas --unit-path "$STD" --rtl-src "$SRC" --no-incremental --output heap.ir > /dev/null
     U="$("$HERE/tests/heapcount.sh" ./blaise.up --source formats.pas --unit-path "$STD" --rtl-src "$SRC" --no-incremental --output heap.up)"
     M="$("$HERE/tests/heapcount.sh" ./blaise.ir --source formats.pas --unit-path "$STD" --rtl-src "$SRC" --no-incremental --output heap.ir)"
-    if [ -z "$U" ] || ! echo "$U $M" | awk '{ exit !($1 == $5 && $2 == $6 && $7 >= $3 && $8 >= $4 && $7 <= $5 && $8 <= $6) }'; then
-      echo "FAIL heap: the compiler with IR routines allocates and frees differently: without $U, with $M"
+    UW="$("$HERE/tests/weakallocs.sh" ./blaise.up --source formats.pas --unit-path "$STD" --rtl-src "$SRC" --no-incremental --output heap.up)"
+    MW="$("$HERE/tests/weakallocs.sh" ./blaise.ir --source formats.pas --unit-path "$STD" --rtl-src "$SRC" --no-incremental --output heap.ir)"
+    if [ -z "$U" ] || ! echo "$U $M $UW $MW" | awk '{ exit !($1 - $9 == $5 - $10 && $2 == $6 && $7 >= $3 && $8 >= $4 && $7 <= $5 && $8 <= $6) }'; then
+      echo "FAIL heap: the compiler with IR routines allocates and frees differently: without $U (weak table $UW), with $M (weak table $MW)"
       exit 1
     fi
     cmp heap.up heap.ir
-    echo "ok  heap: the compiler with IR routines allocates as many blocks in a compilation and frees no fewer (without $U, with $M)"
+    echo "ok  heap: the compiler with IR routines allocates as many blocks in a compilation and frees no fewer (without $U, with $M; of those the table of weak references took $UW and $MW)"
   fi
   if command -v objdump > /dev/null; then
     "$HERE/tests/frames.sh" blaise.up blaise.ir 8192 > frames.out || { cat frames.out; echo "FAIL: a routine's frame is far above upstream's"; exit 1; }

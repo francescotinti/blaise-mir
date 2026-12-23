@@ -34,6 +34,7 @@ With the optimiser the chain is run twice: as it is, and with `BLAISE_MIR_OPT=1`
 |---|---|
 | `tests/heapcount.sh PROGRAM` | prints `small-alloc large-alloc small-free large-free` |
 | `tests/heapsame.sh PROGRAM "UPSTREAM-COUNTS" "OUR-COUNTS"` | true when the counts agree, given what `tests/heap-differences.txt` declares for the program |
+| `tests/weakallocs.sh PROGRAM` | prints how many blocks the runtime's table of weak references took in a run; `check.sh` counts them apart when it compares the compiler's two builds, since their number follows the addresses of the objects (design log, section 117) |
 | `tests/frames.sh UPSTREAM_BIN IR_BIN [LIMIT]` | compares the frame of every routine in two builds; a much larger frame in a recursive routine lowers the recursion depth the stack bears |
 | `tests/ircoverage.sh SYMBOLS PROGRAM` | which of the routines the IR wrote a run really executes (gdb with Python) |
 | `./tests/suite.sh --coverage`, `./tests/workloads.sh --coverage` | the same, over the suites and the workloads |
@@ -48,7 +49,7 @@ In hybrid mode, `--mir-range FROM UPTO` sends only some routines through the IR.
 
 ## Test sources
 
-- `tests/programs/`: 190 programs, each written for one family of constructs; every check that says "every test program" runs all of them.
+- `tests/programs/`: 196 programs, each written for one family of constructs; every check that says "every test program" runs all of them.
 - `tests/units/`: three programs made of units of their own (units that use each other, a property written from a unit that does not see its setter, arrays of one name in two units), built both ways by `tests/own.sh`.
 - `tests/broken.pas`, `tests/faulty.pas`: sources with errors, for the checks of how errors are reported.
 - `tests/upstream-bugs/`: see [UPSTREAM.md](UPSTREAM.md).

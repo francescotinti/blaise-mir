@@ -45,6 +45,9 @@ type
     function MethodPtrPlace(AExpr: TASTExpr): TMirOperand;
     function IntfVar(AExpr: TASTExpr; const AName, AWhat: string): TLocal;
     function IntfObject(AExpr: TASTExpr; const AWhat: string): TMirOperand;
+    function WeakPlace(AExpr: TASTExpr): TMirOperand;
+    function WeakQuiet(AExpr: TASTExpr): Boolean;
+    function WeakIntfPair(ASlot: TMirOperand): Int;
     procedure IntfWords(AExpr: TASTExpr; const AName: string; AIsGlobal: Boolean;
       ABase: TFieldInfo; const AWhat: string; out AObj, ATab: Int; out AHeld: Boolean);
     function LowerIntfCall(const AObjName: string; AObjExpr: TASTExpr; AIsGlobal: Boolean;
@@ -57,6 +60,7 @@ type
       const AGlobalSelf: string = ''): TMirOperand;
     function ClassStem(AType: TTypeDesc): string;
     function TypeInfoOf(AType: TTypeDesc): TMirOperand;
+    function CtorAllocate(AType: TTypeDesc; AMeta: TMirOperand; ALine: Int): Int;
     function LowerConstruct(AType: TTypeDesc; ADecl: TMethodDecl; AArgs: TObjectList;
       const AName: string; AMeta: TMirOperand = nil; ALine: Int = 0): TMirOperand;
     function LowerFuncCall(ACall: TFuncCallExpr): TMirOperand;
@@ -582,13 +586,20 @@ begin
         G := Id.IsGlobal;
       end;
     end
-    else if (AExpr is TFieldAccessExpr) and IsFieldPlace(AExpr) and not ExprMayCall(AExpr) then
+    else if (AExpr is TFieldAccessExpr) and IsFieldPlace(AExpr) and WeakQuiet(AExpr) then
     begin
-      A := FieldPlace(AExpr, AWhat, Field);
-      if FOwned or (Field = nil) or (not IsIntf(Field.TypeDesc)) or
-         (Field.IsWeak and not FWeakIntfOk) or (not A.IsReg) then
+      FWeakPlaceOk := True;
+      try
+        A := FieldPlace(AExpr, AWhat, Field);
+      finally
+        FWeakPlaceOk := False;
+      end;
+      if FOwned or (Field = nil) or (not IsIntf(Field.TypeDesc)) or (not A.IsReg) then
         Unsupported(AWhat + ' that is not a variable of this routine');
-      AObj := A.Reg;
+      if Field.IsWeak then
+        AObj := WeakIntfPair(A)
+      else
+        AObj := A.Reg;
       ATab := B.Binary(moAdd, mtPtr, B.R(AObj, mtPtr), B.Imm(8, mtPtr));
       AHeld := Field.IsWeak;
       Exit;
@@ -599,13 +610,16 @@ begin
   if Field <> nil then
   begin
     { a field of Self }
-    if (not IsIntf(Field.TypeDesc)) or (Field.IsWeak and not FWeakIntfOk) or (FSelfReg < 0) then
+    if (not IsIntf(Field.TypeDesc)) or (FSelfReg < 0) then
       Unsupported(AWhat + ' that is not a variable of this routine');
     A := FieldAddr(SelfValue(), Field);
-    AObj := B.Copy(mtPtr, A);
+    if Field.IsWeak then
+      AObj := WeakIntfPair(A)
+    else
+      AObj := B.Copy(mtPtr, A);
     ATab := B.Binary(moAdd, mtPtr, B.R(AObj, mtPtr), B.Imm(8, mtPtr));
-    { a weak field's object is called as it is: upstream takes no
-      reference for the call }
+    { a weak field's object is held to the statement's end by the read
+      itself: a call through it needs no reference of its own }
     AHeld := Field.IsWeak;
     Exit;
   end;
@@ -622,6 +636,76 @@ begin
     (RecvNameIsHeld) }
   AHeld := ((V.Fields <> '') and not V.Shared) or
     (SameText(N, 'Result') and IsIntf(FDecl.ResolvedReturnType));
+end;
+
+{ A chain of fields that runs no code but for the reads of [Weak] places on
+  the way, which upstream counts as calls since they go through the
+  runtime (_WeakLoad, _WeakLoadIntf): each gives a reference kept to the
+  statement's end, so what is read through it is as steady as a field of a
+  variable. }
+function TLowerCalls.WeakQuiet(AExpr: TASTExpr): Boolean;
+var
+  FA: TFieldAccessExpr;
+begin
+  if not ExprMayCall(AExpr) then
+    Exit(True);
+  if AExpr is TIdentExpr then
+    Exit(IsWeakSlotRead(AExpr));
+  if not (AExpr is TFieldAccessExpr) then
+    Exit(False);
+  FA := TFieldAccessExpr(AExpr);
+  if FA.IsMethodCall or (FA.PropRead <> nil) or (FA.PropIndexExpr <> nil) or
+     (FA.FieldInfo = nil) or FA.IsConstant or (FA.LoweredSubscript <> nil) then
+    Exit(False);
+  if FA.Base = nil then
+    Exit(IsWeakSlotRead(AExpr));
+  Result := WeakQuiet(FA.Base);
+end;
+
+{ The address of the [Weak] place an expression reads (upstream's
+  IsWeakSlotRead): a [Weak] variable of this routine, or a [Weak] field. }
+function TLowerCalls.WeakPlace(AExpr: TASTExpr): TMirOperand;
+var
+  V: TLocal;
+  Field: TFieldInfo;
+begin
+  if (AExpr is TIdentExpr) and (TIdentExpr(AExpr).ImplicitFieldInfo = nil) then
+  begin
+    V := nil;
+    if not TIdentExpr(AExpr).IsGlobal then
+      V := FindVar(TIdentExpr(AExpr).Name);
+    if (V = nil) or (not V.Weak) or (not V.ByRef) then
+      Unsupported('[Weak] variable that is not a local of this routine');
+    Exit(B.R(V.Reg, mtPtr));
+  end;
+  if not IsFieldPlace(AExpr) then
+    Unsupported('[Weak] place of a kind not covered');
+  FWeakPlaceOk := True;
+  try
+    Result := FieldPlace(AExpr, '[Weak] field', Field);
+  finally
+    FWeakPlaceOk := False;
+  end;
+  if (Field = nil) or not Field.IsWeak then
+    Unsupported('[Weak] place of a kind not covered');
+end;
+
+{ A [Weak] interface place read: the runtime gives the object, with a
+  reference the statement gives back when it ends, and the table that goes
+  with it, both nil once the object is gone (_WeakLoadIntf).  They are put
+  in two words of the frame, whose address this gives.  As upstream. }
+function TLowerCalls.WeakIntfPair(ASlot: TMirOperand): Int;
+var
+  Sym: string;
+  O: Int;
+begin
+  Sym := 'it.' + IntToStr(B.NewReg());
+  B.AddSlot(Sym, 16, 8);
+  Result := B.SlotAddr(Sym);
+  O := B.Call('_WeakLoadIntf', mtPtr, [ASlot,
+    B.R(B.Binary(moAdd, mtPtr, B.R(Result, mtPtr), B.Imm(8, mtPtr)), mtPtr)]);
+  B.Store(mtPtr, B.R(O, mtPtr), B.R(Result, mtPtr));
+  HoldKindForStatement(B.R(O, mtPtr), akClass);
 end;
 
 { The object behind an interface value, for a cast to a class: the first of
@@ -663,14 +747,16 @@ begin
   begin
     { a field of an object reached through a call: the object is read
       first, and one the call handed over lasts until the statement ends }
-    if TFieldAccessExpr(AExpr).FieldInfo.IsWeak and not FWeakIntfOk then
-      Unsupported(AWhat + ' that is a weak field');
     Op := LowerExpr(TFieldAccessExpr(AExpr).Base);
     if Op.Typ <> mtPtr then
       Unsupported(AWhat + ' that is not a variable of this routine');
     if FOwned then
       HoldForStatement(Dup(Op), TFieldAccessExpr(AExpr).Base.ResolvedType);
-    Result := B.R(B.Load(mtPtr, FieldAddr(Op, TFieldAccessExpr(AExpr).FieldInfo)), mtPtr);
+    if TFieldAccessExpr(AExpr).FieldInfo.IsWeak then
+      Result := B.R(B.Load(mtPtr, B.R(WeakIntfPair(
+        FieldAddr(Op, TFieldAccessExpr(AExpr).FieldInfo)), mtPtr)), mtPtr)
+    else
+      Result := B.R(B.Load(mtPtr, FieldAddr(Op, TFieldAccessExpr(AExpr).FieldInfo)), mtPtr);
     FOwned := False;
     Exit;
   end;
@@ -1377,7 +1463,7 @@ procedure TLowerCalls.FillClosure(ADest: Int; AME: TAnonMethodExpr; const AName:
 var
   MD: TMethodDecl;
   Env: TMirOperand;
-  Second: Int;
+  Second, Old: Int;
   Sym: string;
 begin
   MD := TMethodDecl(AME.LiftedDecl);
@@ -1397,7 +1483,9 @@ begin
   if (FEnv = nil) or not FEnv.HasSymbol(Sym) then
     Unsupported('closure ' + Sym + ', which upstream did not emit');
   Second := B.Binary(moAdd, mtPtr, B.R(ADest, mtPtr), B.Imm(8, mtPtr));
-  B.Release(akClass, B.R(B.Load(mtPtr, B.R(Second, mtPtr)), mtPtr));
+  { what the words held gives its reference back last, once they hold the
+    closure }
+  Old := B.Load(mtPtr, B.R(Second, mtPtr));
   B.Store(mtPtr, B.R(B.SymAddr(Sym), mtPtr), B.R(ADest, mtPtr));
   if MD.EnvCaptured <> nil then
   begin
@@ -1413,6 +1501,7 @@ begin
   end
   else
     B.Store(mtPtr, B.Imm(0, mtPtr), B.R(Second, mtPtr));
+  B.Release(akClass, B.R(Old, mtPtr));
 end;
 
 { The two words at ADest get a closure: nil, one written there, or a copy of
@@ -1470,16 +1559,16 @@ begin
       { copied as from a variable, and given up when the statement ends }
       HoldEnv(B.Load(mtPtr, B.R(S8, mtPtr)));
       B.Retain(akClass, B.R(B.Load(mtPtr, B.R(S8, mtPtr)), mtPtr));
-      B.Release(akClass, B.R(B.Load(mtPtr, B.R(D8, mtPtr)), mtPtr));
+      Old := B.Load(mtPtr, B.R(D8, mtPtr));
       B.Store(mtPtr, B.R(B.Load(mtPtr, B.R(SR, mtPtr)), mtPtr), B.R(ADest, mtPtr));
       B.Store(mtPtr, B.R(B.Load(mtPtr, B.R(S8, mtPtr)), mtPtr), B.R(D8, mtPtr));
+      B.Release(akClass, B.R(Old, mtPtr));
       Exit;
     end;
     if AMode = 2 then
     begin
-      { written over what the field held, whose environment upstream never
-        gives up (UPSTREAM.md); here it is released once the field has its
-        new closure }
+      { what the field held is released once the field has its new
+        closure }
       Old := B.Load(mtPtr, B.R(D8, mtPtr));
       B.Store(mtPtr, B.R(B.Load(mtPtr, B.R(SR, mtPtr)), mtPtr), B.R(ADest, mtPtr));
       B.Store(mtPtr, B.R(B.Load(mtPtr, B.R(S8, mtPtr)), mtPtr), B.R(D8, mtPtr));
@@ -1495,9 +1584,10 @@ begin
   if AExpr is TNilLiteral then
   begin
     D8 := B.Binary(moAdd, mtPtr, B.R(ADest, mtPtr), B.Imm(8, mtPtr));
-    B.Release(akClass, B.R(B.Load(mtPtr, B.R(D8, mtPtr)), mtPtr));
+    Old := B.Load(mtPtr, B.R(D8, mtPtr));
     B.Store(mtPtr, B.Imm(0, mtPtr), B.R(ADest, mtPtr));
     B.Store(mtPtr, B.Imm(0, mtPtr), B.R(D8, mtPtr));
+    B.Release(akClass, B.R(Old, mtPtr));
     Exit;
   end;
   if (AExpr is TAnonMethodExpr) and (AMode = 0) then
@@ -1519,9 +1609,10 @@ begin
   S8 := B.Binary(moAdd, mtPtr, B.R(SR, mtPtr), B.Imm(8, mtPtr));
   B.Retain(akClass, B.R(B.Load(mtPtr, B.R(S8, mtPtr)), mtPtr));
   D8 := B.Binary(moAdd, mtPtr, B.R(ADest, mtPtr), B.Imm(8, mtPtr));
-  B.Release(akClass, B.R(B.Load(mtPtr, B.R(D8, mtPtr)), mtPtr));
+  Old := B.Load(mtPtr, B.R(D8, mtPtr));
   B.Store(mtPtr, B.R(B.Load(mtPtr, B.R(SR, mtPtr)), mtPtr), B.R(ADest, mtPtr));
   B.Store(mtPtr, B.R(B.Load(mtPtr, B.R(S8, mtPtr)), mtPtr), B.R(D8, mtPtr));
+  B.Release(akClass, B.R(Old, mtPtr));
 end;
 
 { Supports(Obj, IIntf, Dest): whether the object's class implements the
@@ -1533,7 +1624,7 @@ function TLowerCalls.LowerSupports(AExpr: TSupportsExpr): TMirOperand;
 var
   Obj, Info: TMirOperand;
   IV: TLocal;
-  Res, Tab, Yes: Int;
+  Res, Tab, Yes, Old: Int;
   IsOne, Done: string;
 begin
   if (AExpr.OutVarName = '') and (AExpr.ResolvedIntfType <> nil) and
@@ -1572,10 +1663,11 @@ begin
   StartBlock(IsOne);
   Tab := B.Call('_GetItab', mtPtr, [Dup(Obj), Dup(Info)]);
   B.Retain(akClass, Dup(Obj));
-  B.Release(akClass, B.R(B.Load(mtPtr, B.R(IV.Reg, mtPtr)), mtPtr));
   B.Store(mtPtr, B.R(Tab, mtPtr),
     B.R(B.Binary(moAdd, mtPtr, B.R(IV.Reg, mtPtr), B.Imm(8, mtPtr)), mtPtr));
+  Old := B.Load(mtPtr, B.R(IV.Reg, mtPtr));
   B.Store(mtPtr, Dup(Obj), B.R(IV.Reg, mtPtr));
+  B.Release(akClass, B.R(Old, mtPtr));
   B.CopyTo(Res, mtI8, B.Imm(1, mtI8));
   Jump(Done);
   StartBlock(Done);
@@ -1958,19 +2050,29 @@ var
   WHeld: Boolean;
   Slot, Sym: string;
   IV: TLocal;
+  CtorType: TTypeDesc;
+  CtorMeta: TMirOperand;
+  CtorLine: Int;
+  CtorSlot: string;
 begin
   Result := nil;
   { taken before anything else is lowered: an argument's own call must not
     find it }
   Dest := FRecDestReg;
   FRecDestReg := -1;
+  CtorType := FCtorType;
+  CtorMeta := FCtorMeta;
+  CtorLine := FCtorLine;
+  CtorSlot := FCtorSlot;
+  FCtorType := nil;
+  FCtorMeta := nil;
   IDest := FIntfDestReg;
   FIntfDestReg := -1;
   if ADecl = nil then
     Unsupported('call to built-in or unresolved routine ' + AName);
   CheckSignature(ADecl, True);
   if ((ADecl.OwnerTypeName <> '') and (not ADecl.IsStatic)) <>
-     ((ASelf <> nil) or (AGlobalSelf <> '')) then
+     ((ASelf <> nil) or (AGlobalSelf <> '') or (CtorType <> nil)) then
     Unsupported('call to ' + AName + ' with or without a receiver, against its declaration');
   if (AArgs.Count <> ADecl.Params.Count) and
      not (ADecl.IsVarArgs and (AArgs.Count > ADecl.Params.Count)) then
@@ -2150,6 +2252,17 @@ begin
     for I := 0 to Parts.Count - 1 do
       for Pass := 0 to TObjectList(Parts.Items[I]).Count - 1 do
         Ops.Add(TObjectList(Parts.Items[I]).Items[Pass]);
+    if CtorType <> nil then
+    begin
+      { a constructor's instance is made only now, its arguments evaluated:
+        one that raises leaves no instance whose constructor never ran
+        (upstream's EmitCtorAllocDeferred).  The frame's slot for it was
+        opened empty before them. }
+      FCtorObj := CtorAllocate(CtorType, CtorMeta, CtorLine);
+      ASelf := B.R(FCtorObj, mtPtr);
+      B.Store(mtPtr, Dup(ASelf), B.R(B.SlotAddr(CtorSlot), mtPtr));
+      Ops.Insert(SelfAt, ASelf);
+    end;
     if AGlobalSelf <> '' then
     begin
       { the object a module-level variable holds, read once the arguments
@@ -2247,16 +2360,54 @@ begin
   Result := B.R(B.SymAddr('typeinfo_' + ClassStem(AType)), mtPtr);
 end;
 
-{ TypeName.Create(Args): a zeroed instance with its vtable, one reference
-  taken before the constructor's body runs, then the body.  While the
-  arguments are evaluated and the body runs the instance is the frame's, so
-  a constructor that raises has it released; afterwards the reference is
-  the result's. }
+{ A new instance: zeroed, with its vtable and one reference taken before
+  the constructor's body runs.  AMeta: the class is known only when
+  running, and the runtime makes the instance from its type information.
+  Under leak tracking the instance is registered before the constructor
+  runs, as upstream has it: the object, the name of the class written in
+  the source out of its type information, the unit and the line (ALine; 0
+  where upstream registers nothing). }
+function TLowerCalls.CtorAllocate(AType: TTypeDesc; AMeta: TMirOperand; ALine: Int): Int;
+var
+  RT: TRecordTypeDesc;
+  Stem, Lbl: string;
+begin
+  RT := TRecordTypeDesc(AType);
+  if AMeta <> nil then
+    Result := B.Call('_ClassCreate', mtPtr, [Dup(AMeta)])
+  else
+  begin
+    Stem := ClassStem(AType);
+    Result := B.Call('_ClassAlloc', mtPtr,
+      [B.Imm(RT.TotalSize(), mtI64), B.R(B.SymAddr('_FieldCleanup_' + Stem), mtPtr)]);
+    if RT.HasVTable() then
+      B.Store(mtPtr, B.R(B.SymAddr('vtable_' + Stem), mtPtr), B.R(Result, mtPtr));
+    B.Retain(ArcKindOf(AType), B.R(Result, mtPtr));
+  end;
+  if (FEnv <> nil) and FEnv.TrackLeaks and ((AMeta = nil) or (ALine > 0)) then
+  begin
+    Stem := ClassStem(AType);
+    Lbl := FEnv.StringLabel(FEnv.LeakUnit);
+    if Lbl = '' then
+      Unsupported('leak tracking in a unit whose name upstream did not pool');
+    B.Call('_LeakTrackerRegister', mtVoid, [B.R(Result, mtPtr),
+      B.R(B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(B.SymAddr('typeinfo_' + Stem), mtPtr),
+        B.Imm(16, mtPtr)), mtPtr)), mtPtr),
+      B.R(B.Binary(moAdd, mtPtr, B.R(B.SymAddr(Lbl), mtPtr), B.Imm(24, mtPtr)), mtPtr),
+      B.Imm(ALine, mtI64)]);
+  end;
+end;
+
+{ TypeName.Create(Args): the arguments, then a new instance, then the
+  constructor's body.  While the body runs the instance is the frame's, so
+  a constructor that raises has it released; an argument that raises finds
+  no instance yet (upstream 2a834a18).  Afterwards the reference is the
+  result's. }
 function TLowerCalls.LowerConstruct(AType: TTypeDesc; ADecl: TMethodDecl; AArgs: TObjectList;
   const AName: string; AMeta: TMirOperand = nil; ALine: Int = 0): TMirOperand;
 var
   RT: TRecordTypeDesc;
-  Stem, Impl, Lbl: string;
+  Stem, Impl: string;
   Obj, Mark, Slot, VT, Fn: Int;
   Ops: TObjectList;
 begin
@@ -2290,37 +2441,28 @@ begin
   end;
   if (ADecl <> nil) and (ADecl.ResolvedEmitName = '') then
     Unsupported('constructor ' + AName + ' with no resolved symbol');
-  if AMeta <> nil then
-    { the class is known only when running: the runtime makes the instance
-      from its type information, with the first reference taken }
-    Obj := B.Call('_ClassCreate', mtPtr, [AMeta])
-  else
-  begin
-    Obj := B.Call('_ClassAlloc', mtPtr,
-      [B.Imm(RT.TotalSize(), mtI64), B.R(B.SymAddr('_FieldCleanup_' + Stem), mtPtr)]);
-    if RT.HasVTable() then
-      B.Store(mtPtr, B.R(B.SymAddr('vtable_' + Stem), mtPtr), B.R(Obj, mtPtr));
-    B.Retain(ArcKindOf(AType), B.R(Obj, mtPtr));
-    if (FEnv <> nil) and FEnv.TrackLeaks then
-    begin
-      { before the constructor runs, as upstream has it: the object, its
-        class's name out of the type information, the unit and the line }
-      Lbl := FEnv.StringLabel(FEnv.LeakUnit);
-      if Lbl = '' then
-        Unsupported('leak tracking in a unit whose name upstream did not pool');
-      B.Call('_LeakTrackerRegister', mtVoid, [B.R(Obj, mtPtr),
-        B.R(B.Load(mtPtr, B.R(B.Binary(moAdd, mtPtr, B.R(B.SymAddr('typeinfo_' + Stem), mtPtr),
-          B.Imm(16, mtPtr)), mtPtr)), mtPtr),
-        B.R(B.Binary(moAdd, mtPtr, B.R(B.SymAddr(Lbl), mtPtr), B.Imm(24, mtPtr)), mtPtr),
-        B.Imm(ALine, mtI64)]);
-    end;
-  end;
+  Obj := -1;
+  if ADecl = nil then
+    { no constructor of its own, so no arguments: made at once }
+    Obj := CtorAllocate(AType, AMeta, ALine);
   if (ADecl <> nil) or (Impl <> '') or (AMeta <> nil) then
   begin
     Mark := FHeld.Count;
-    HoldTemp(B.R(Obj, mtPtr), AType);
     if ADecl <> nil then
-      LowerCall(ADecl, AArgs, AName, B.R(Obj, mtPtr), (AMeta <> nil) and (ADecl.VTableSlot >= 0));
+    begin
+      HoldTemp(B.Imm(0, mtPtr), AType);
+      FCtorType := AType;
+      FCtorMeta := AMeta;
+      FCtorLine := ALine;
+      FCtorSlot := FHeld.Strings[Mark];
+      FCtorObj := -1;
+      LowerCall(ADecl, AArgs, AName, nil, (AMeta <> nil) and (ADecl.VTableSlot >= 0));
+      Obj := FCtorObj;
+      if Obj < 0 then
+        Unsupported('constructor ' + AName + ' whose instance was not made');
+    end
+    else
+      HoldTemp(B.R(Obj, mtPtr), AType);
     if AMeta <> nil then
     begin
       { through the instance's table of methods }

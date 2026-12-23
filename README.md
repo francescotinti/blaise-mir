@@ -28,18 +28,18 @@ The leak report of `--debug` works too. Not done: arm64, macOS, Windows. See [do
 
 ## Size and speed
 
-Off by default, `--mir-opt` turns the optimiser on. Measured at upstream `ea91d220` against upstream's own build of the same program (processor time, best of several runs):
+Off by default, `--mir-opt` turns the optimiser on. Measured against upstream's own build of the same program (processor time, best of several runs); the compiler's rows at upstream `v0.17.0`, the test runners' at `ea91d220`:
 
 | program | `--mir-own` | `--mir-own --mir-opt` |
 |---|---|---|
-| the Blaise compiler, code size | 19% larger | 28% smaller |
-| the Blaise compiler compiling itself | 22% less time | 27% less time |
+| the Blaise compiler, code size | 20% larger | 27% smaller |
+| the Blaise compiler compiling itself | 29% less time | 36% less time |
 | hexagram's `ui` tests (56.8 s in upstream's build) | 12% less time | 24% less time |
 | hexagram's `lang` tests (0.8 s) | 15% less time | 21% less time |
 | hexagram's `spikes` tests (5.0 s) | 1% more time | 3% more time |
 | PasBuild's and basedb's tests (under 0.4 s) | the same | the same |
 
-These are few programs, and test runners rather than workloads; the figures and their limits are in the [design log](docs/DESIGN-LOG.md), section 115.
+These are few programs, and test runners rather than workloads; the figures and their limits are in the [design log](docs/DESIGN-LOG.md), sections 115 and 117.
 
 ## Quick start
 

@@ -46,6 +46,9 @@ FAIL=0
 #           is not cleared by upstream before its first assignment; an
 #           interface's Result has no type in upstream's description, nor
 #           has the Result of a record type without fields (emptyrecref).
+#           Self in a [Weak Self] closure (weakself): on the closure's first
+#           line upstream's build has not yet read it out of the weak box,
+#           and shows it only a line later.
 #   twice   upstream describes a var parameter a nested routine reaches a
 #           second time, untyped
 #   block   a variable declared in a block and shared with a closure:
@@ -57,7 +60,7 @@ FAIL=0
 #           not in the other: stepping out stops one line apart
 #   runs    the program does not run the same twice (threads, a process id),
 #           or unwinds through frames the two builds lay differently
-SKIP=" value:emptyrecref value:bigsets value:condrecord2 value:fixedarr value:forinkinds value:genfuncs value:genrecs value:holdrecs value:intfplaces value:mrecords value:nestedrec value:recarr2 value:recmethods value:recresults value:recvhold value:threadrec value:closurerec value:nested value:pairresult value:recvrec value:arrcall value:intfargs value:recjump value:constrec value:nestrec value:recregs value:intfcallargs value:intfchain value:intfcast value:intfrec value:intfvals value:nestcap value:recclos value:indrec value:intfcmp value:callidx value:fltmix value:indintf value:intfrecv value:nestkinds twice:nestedref twice:nestedsib block:blockvars asm:asmproc return:cdeclptr return:nesteddeep runs:threadvars runs:builtins4 runs:ctorstmt "
+SKIP=" value:weakchain value:emptyrecref value:bigsets value:condrecord2 value:fixedarr value:forinkinds value:genfuncs value:genrecs value:holdrecs value:intfplaces value:mrecords value:nestedrec value:recarr2 value:recmethods value:recresults value:recvhold value:threadrec value:closurerec value:nested value:pairresult value:recvrec value:arrcall value:intfargs value:recjump value:constrec value:nestrec value:recregs value:intfcallargs value:intfchain value:intfcast value:intfrec value:intfvals value:nestcap value:recclos value:indrec value:intfcmp value:callidx value:fltmix value:indintf value:intfrecv value:nestkinds value:weakself value:unwindres value:unwindorder twice:nestedref twice:nestedsib block:blockvars asm:asmproc return:cdeclptr return:nesteddeep runs:threadvars runs:builtins4 runs:ctorstmt runs:ctorargs "
 
 ls "$PRG"/*.pas | xargs -P "$(nproc)" -I{} sh "$HERE/one.sh" {} "$MIR" "$BLAISE_MIR_UPSTREAM" "$STD" "$PRG" "$PDR" "$HERE"
 

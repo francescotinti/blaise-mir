@@ -13,11 +13,9 @@ globalrecv    2           PChar of a string a call returned
 holdends      52          object a call returned, read in a condition
 holdrecs      17          field of a record a call returned, read in a condition
 mrecords      1           field of a record a call returned, read in a condition
-raisetmp      9           raise whose expression reads through the object a call returned
 recjump       2           field of a record a call returned, read in a condition whose statement a Break or an Exit leaves
 subidx        5           string made on the spot and subscripted with an index that runs code
 tail1         21          UpCase of a string a call returned
 openflt       2           list of records written for an open-array parameter of a call with other arguments
 inhstr        7           string an inherited method returned
-closurefld    2           closure a call returned, written over the one a field held
-closureret    1           closure a call returned, written over the one a field held
+propstr       2           string a call returned, given as the index of an indexed property

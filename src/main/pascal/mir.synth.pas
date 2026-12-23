@@ -88,7 +88,6 @@ type
   public
     B: TMirBuilder;
     Base: Int;
-    NilFirst: Boolean;   { the word is nil before what it held is given up }
     NoZero: Boolean;     { the word keeps what it held, released }
     Retain: Boolean;     { the walk takes references, where it would give them up }
     function Place(AOffset: Int): Int;
@@ -118,7 +117,7 @@ begin
     Result := B.Binary(moAdd, mtPtr, B.R(Base, mtPtr), B.Imm(AOffset, mtPtr));
 end;
 
-{ what the word holds is given up, and the word is nil afterwards }
+{ what the word holds is given up, the word made nil first }
 procedure TCleanupWalk.ReleaseAt(AOffset: Int; AKind: TMirArcKind);
 var
   A, V: Int;
@@ -134,15 +133,12 @@ begin
     B.Release(AKind, B.R(B.Load(mtPtr, B.R(A, mtPtr)), mtPtr));
     Exit;
   end;
-  if NilFirst then
-  begin
-    V := B.Load(mtPtr, B.R(A, mtPtr));
-    B.Store(mtPtr, B.Imm(0, mtPtr), B.R(A, mtPtr));
-    B.Release(AKind, B.R(V, mtPtr));
-    Exit;
-  end;
-  B.Release(AKind, B.R(B.Load(mtPtr, B.R(A, mtPtr)), mtPtr));
+  { the word is nil before what it held is given up: code the release runs
+    finds it so (upstream's EmitReleaseSlotAt, since f2f1ffc4 in every walk
+    that clears) }
+  V := B.Load(mtPtr, B.R(A, mtPtr));
   B.Store(mtPtr, B.Imm(0, mtPtr), B.R(A, mtPtr));
+  B.Release(AKind, B.R(V, mtPtr));
 end;
 
 { upstream's walk (EmitRecordFieldReleases): the fields in order, a record
@@ -183,8 +179,17 @@ begin
       Continue;
     if F.IsWeak then
     begin
-      { a weak field holds no reference to take }
-      if not Retain then
+      { a weak field's word is a counted reference to a box of the
+        runtime's: a copy shares it, a word about to be written over gives
+        it up, and a place that ends is cleared (upstream's
+        EmitWeakRetainAt, EmitWeakReleaseAt) }
+      if Retain then
+        B.Call('_WeakAddRef', mtVoid,
+          [B.R(B.Load(mtPtr, B.R(Place(AOffset + F.Offset), mtPtr)), mtPtr)])
+      else if NoZero then
+        B.Call('_WeakRelease', mtVoid,
+          [B.R(B.Load(mtPtr, B.R(Place(AOffset + F.Offset), mtPtr)), mtPtr)])
+      else
         B.Call('_WeakClear', mtVoid, [B.R(Place(AOffset + F.Offset), mtPtr)]);
       Continue;
     end;

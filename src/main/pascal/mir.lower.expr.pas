@@ -155,8 +155,12 @@ begin
   if AExpr.IsClassVarRead and (AExpr.ClassVarEmitName <> '') and (AExpr.ResolvedType <> nil) and
      (FEnv <> nil) and FEnv.HasSymbol(AExpr.ClassVarEmitName) then
     { a static variable is a global under the label the semantic pass gave }
+  begin
+    if AExpr.IsWeakRef then
+      Unsupported('[Weak] static variable');
     Exit(LoadAt(B.R(B.SymAddr(AExpr.ClassVarEmitName), mtPtr), AExpr.ResolvedType,
       'static variable'));
+  end;
   if AExpr.IsClassNameAccess and (AExpr.ResolvedType <> nil) and
      (AExpr.ResolvedType.Kind = tyString) and
      ((not AExpr.IsGlobal) or ((AExpr.Base = nil) and not AExpr.IsImplicitSelf)) then
@@ -1274,10 +1278,44 @@ var
   Owned: Boolean;
   Lbl, Lbl2: string;
   Fresh: Boolean;
+  WBox: Int;
 begin
   Result := nil;
   Owned := False;
   Fresh := False;
+  if WeakNilTestOperand(AExpr) <> nil then
+  begin
+    { W = nil, W <> nil, Assigned(W) on a [Weak] place: the place's word is
+      a box of the runtime's, or nil, and the box's first word the object,
+      or nil once it is gone.  Plain loads and no reference, as upstream. }
+    Inner := WeakPlace(WeakNilTestOperand(AExpr));
+    WBox := B.Copy(mtPtr, B.R(B.Load(mtPtr, Inner), mtPtr));
+    Lbl := NewLabel('weakbox');
+    Lbl2 := NewLabel('weaknil');
+    Branch(B.R(B.Compare(moICmp, mcNe, B.R(WBox, mtPtr), B.Imm(0, mtPtr)), mtI8), Lbl, Lbl2);
+    StartBlock(Lbl);
+    B.CopyTo(WBox, mtPtr, B.R(B.Load(mtPtr, B.R(WBox, mtPtr)), mtPtr));
+    Jump(Lbl2);
+    StartBlock(Lbl2);
+    FOwned := False;
+    FCallOwned := False;
+    if (AExpr is TBinaryExpr) and (TBinaryExpr(AExpr).Op = boEQ) then
+      Exit(B.R(B.Compare(moICmp, mcEq, B.R(WBox, mtPtr), B.Imm(0, mtPtr)), mtI8));
+    Exit(B.R(B.Compare(moICmp, mcNe, B.R(WBox, mtPtr), B.Imm(0, mtPtr)), mtI8));
+  end;
+  if IsWeakSlotRead(AExpr) and (AExpr.ResolvedType.Kind = tyClass) then
+  begin
+    { a [Weak] variable or field read for its object: the runtime gives it
+      with a reference of the statement's, given back when the statement
+      ends, or nil when the object is gone or going (_WeakLoad).  To
+      whoever uses it the value is borrowed.  As upstream. }
+    Inner := WeakPlace(AExpr);
+    Result := B.R(B.Call('_WeakLoad', mtPtr, [Inner]), mtPtr);
+    HoldKindForStatement(Dup(Result), akClass);
+    FOwned := False;
+    FCallOwned := False;
+    Exit;
+  end;
   if FSection <> nil then
   begin
     { a handler's variable is module-level here }
@@ -1480,11 +1518,13 @@ begin
         if (V = nil) or (V.Desc = nil) or (V.Desc.Kind <> tyMetaClass) then
           Unsupported('call through a metaclass that is not a variable of this routine');
         Inner := ReadVar(V);
+        { a class is no counted value }
+        FOwned := False;
       end;
       if FOwned or (Inner.Typ <> mtPtr) then
         Unsupported('call through a metaclass');
       Result := LowerConstruct(MC.ResolvedClassType, TMethodDecl(MC.ResolvedMethod), MC.Args,
-        MC.Name, Inner);
+        MC.Name, Inner, MC.Line);
     end
     else
     begin
@@ -2068,11 +2108,15 @@ var
   Recv: TMirOperand;
   RecvType: TTypeDesc;
   Base: TFieldInfo;
+  WeakOk: Boolean;
 begin
+  { asked for this field only, not for those met on the way to it }
+  WeakOk := FWeakPlaceOk;
+  FWeakPlaceOk := False;
   if AExpr is TIdentExpr then
   begin
     AField := TFieldInfo(TIdentExpr(AExpr).ImplicitFieldInfo);
-    if (AField = nil) or AField.IsWeak or AField.IsUnretained then
+    if (AField = nil) or (AField.IsWeak and not WeakOk) or AField.IsUnretained then
       Unsupported(AWhat + ' of a field that is weak or unretained');
     Exit(FieldAddr(SelfValue(), AField));
   end;
@@ -2083,7 +2127,7 @@ begin
      (FA.IsGlobal and (FA.IsImplicitSelf or (FA.Base <> nil))) then
     Unsupported(AWhat + ' of a member that is not a field of a class instance');
   AField := FA.FieldInfo;
-  if (AField.IsWeak and not (FWeakIntfOk and IsIntf(AField.TypeDesc))) or AField.IsUnretained then
+  if (AField.IsWeak and not WeakOk) or AField.IsUnretained then
     Unsupported(AWhat + ' of a field that is weak or unretained');
   Base := nil;
   if FA.IsImplicitSelf then
@@ -2100,6 +2144,9 @@ begin
     { the same for a closure field compared with nil }
     if (AField.TypeDesc = nil) or
        not ((AField.TypeDesc.Kind in [tyDynArray, tyStaticArray]) or
+            { a [Weak] field, read through the runtime or tested for nil
+              where it is }
+            (WeakOk and AField.IsWeak) or
             ((IsRefProc(AField.TypeDesc) or IsMethodPtr(AField.TypeDesc)) and
              (AWhat = 'closure compared')) or
             { or a closure field copied into a closure's place }

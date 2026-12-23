@@ -362,8 +362,8 @@ begin
       %4 = slotaddr $l.l
       retain string %3
       %5 = load ptr, %4
-      release string %5
       store ptr %3, %4
+      release string %5
       br exit
     exit:
       %6 = slotaddr $l.l
@@ -445,8 +445,8 @@ begin
       %1 = call ptr @MakeN(i64 %0)
       %2 = slotaddr $result
       %3 = load ptr, %2
-      release class %3
       store ptr %1, %2
+      release class %3
       br exit
     exit:
       %4 = slotaddr $result
@@ -480,8 +480,8 @@ begin
     func @Clear(%0: ptr): void {
     entry:
       %1 = load ptr, %0
-      release class %1
       store ptr 0, %0
+      release class %1
       br exit
     exit:
       ret void
@@ -959,8 +959,8 @@ begin
       %5 = add ptr %0, 16
       retain class %4
       %6 = load ptr, %5
-      release class %6
       store ptr %4, %5
+      release class %6
       br exit
     exit:
       %7 = slotaddr $p.anext
@@ -1059,25 +1059,27 @@ begin
       slot $tmp1 8 8 managed class
       slot $result 8 8 managed class
     entry:
-      %1 = symaddr @_FieldCleanup_TBox
-      %2 = call ptr @_ClassAlloc(i64 16, ptr %1)
-      %3 = symaddr @vtable_TBox
-      store ptr %3, %2
-      retain class %2
-      %4 = slotaddr $tmp1
-      store ptr %2, %4
-      call void @TBox_Create(ptr %2, i64 %0)
+      %1 = slotaddr $tmp1
+      store ptr 0, %1
+      %2 = symaddr @_FieldCleanup_TBox
+      %3 = call ptr @_ClassAlloc(i64 16, ptr %2)
+      %4 = symaddr @vtable_TBox
+      store ptr %4, %3
+      retain class %3
       %5 = slotaddr $tmp1
-      store ptr 0, %5
-      %6 = slotaddr $result
-      %7 = load ptr, %6
-      release class %7
-      store ptr %2, %6
+      store ptr %3, %5
+      call void @TBox_Create(ptr %3, i64 %0)
+      %6 = slotaddr $tmp1
+      store ptr 0, %6
+      %7 = slotaddr $result
+      %8 = load ptr, %7
+      store ptr %3, %7
+      release class %8
       br exit
     exit:
-      %8 = slotaddr $result
-      %9 = load ptr, %8
-      ret ptr %9
+      %9 = slotaddr $result
+      %10 = load ptr, %9
+      ret ptr %10
     }
     '''), Lower(CTOR_SOURCE, 'Make'));
 end;
@@ -1101,8 +1103,8 @@ begin
       retain string %2
       %3 = slotaddr $result
       %4 = load ptr, %3
-      release string %4
       store ptr %2, %3
+      release string %4
       br exit
     exit:
       %5 = slotaddr $result

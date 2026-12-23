@@ -671,6 +671,8 @@ var
                                     is told of each routine written here }
   MirFactSeq: Int;
   MirOwnVars: TStringList;        { 'unit|name' for each variable a module declares }
+  MirWeakVars: TStringList;       { the names, in small letters, of the module-level
+                                    variables declared [Weak] }
   MirClash: TStringList;          { the program's variables named like one of its routines }
   MirProgSym: TSymbolTable;
   MirLabelSame, MirLabelDiff: Int;
@@ -722,7 +724,8 @@ end;
 { And where each of its variables is in the frame. }
 procedure TellVariables(AFunc: TDbgFunc; AFn: TMirFunction; ADecl: TMethodDecl);
 var
-  I: Int;
+  I, J: Int;
+  VD: TVarDecl;
   D: TMirDebugVar;
   V: TDbgVar;
   Desc: TTypeDesc;
@@ -766,6 +769,26 @@ begin
     V.IsOpenArray := D.IsOpen;
     V.HighRbpOffset := D.HighOffset;
   end;
+  { a [Weak] local's slot holds a box of the runtime's, and is described so
+    (upstream's DbgMarkParams, 770a4128) }
+  if ADecl.Body <> nil then
+    for I := 0 to ADecl.Body.Decls.Count - 1 do
+    begin
+      VD := TVarDecl(ADecl.Body.Decls.Items[I]);
+      if not VD.IsWeak then
+        Continue;
+      for J := 0 to VD.Names.Count - 1 do
+      begin
+        { one a closure shares lives in the environment, and upstream
+          describes that one as a plain reference }
+        if (ADecl.EnvType <> nil) and (ADecl.EnvType is TRecordTypeDesc) and
+           (TRecordTypeDesc(ADecl.EnvType).FindField(VD.Names.Strings[J]) <> nil) then
+          Continue;
+        V := AFunc.FindVar(VD.Names.Strings[J]);
+        if V <> nil then
+          V.IsWeak := True;
+      end;
+    end;
 end;
 
 { Route one routine through the IR: lower it, verify the result, emit its
@@ -778,6 +801,7 @@ type
     Module: TAsmModule;     { not owned }
     function StringLabel(const AValue: string): string; override;
     function HasSymbol(const AName: string): Boolean; override;
+    function WeakGlobal(const AName: string): Boolean; override;
     function GlobalLabel(const AName, ARoutine: string): string; override;
     function ElemHook(const ARoutine: string): string; override;
     function ElemHookFor(const ARoutine, AShape: string): string; override;
@@ -889,6 +913,9 @@ begin
   for I := 0 to ABlock.Decls.Count - 1 do
   begin
     VD := TVarDecl(ABlock.Decls.Items[I]);
+    if VD.IsWeak then
+      for J := 0 to VD.Names.Count - 1 do
+        MirWeakVars.Add(LowerCase(VD.Names.Strings[J]));
     if VD.ResolvedType = nil then
       Continue;
     for J := 0 to VD.Names.Count - 1 do
@@ -1127,6 +1154,21 @@ end;
 function TAsmEnv.HasSymbol(const AName: string): Boolean;
 begin
   Result := Module.HasLabel(AName);
+end;
+
+{ A module-level variable of this name is declared [Weak] somewhere in the
+  program: its word is a box of the runtime's, not the object. }
+function TAsmEnv.WeakGlobal(const AName: string): Boolean;
+var
+  N: string;
+begin
+  N := LowerCase(AName);
+  Result := (MirWeakVars <> nil) and
+    ((MirWeakVars.IndexOf(N) >= 0) or
+     ((Length(N) > 4) and (Copy(N, Length(N) - 4, 4) = '_obj') and
+      (MirWeakVars.IndexOf(Copy(N, 0, Length(N) - 4)) >= 0)) or
+     ((Length(N) > 5) and (Copy(N, Length(N) - 5, 5) = '_itab') and
+      (MirWeakVars.IndexOf(Copy(N, 0, Length(N) - 5)) >= 0)));
 end;
 
 { A routine built without a declaration takes the place of upstream's.  The
@@ -1412,9 +1454,9 @@ begin
       VD := TVarDecl(ABlock.Decls.Items[I]);
       if (VD.ResolvedType = nil) or VD.IsThreadVar then
         Continue;
-      { a unit leaves alone what it does not retain; the program's walk
-        does not ask }
-      if AUnit and VD.IsUnretained then
+      { what is not retained is left alone, in a unit and, since upstream
+        88717c9a, in the program too }
+      if VD.IsUnretained then
         Continue;
       if ArcScopeExitReleaseKind(VD.ResolvedType) = arkNone then
         Continue;
@@ -1461,10 +1503,14 @@ begin
       F := TFieldDecl(Fields.Items[J]);
       if (not F.IsClassVar) or (F.ClassVarEmitName = '') or (F.ResolvedType = nil) then
         Continue;
+      { as for a module's variable: an [Unretained] one is left alone and
+        a [Weak] one is cleared through the runtime (upstream b8dbfdb8) }
+      if F.IsUnretained then
+        Continue;
       Lbl := F.ClassVarEmitName;
       if F.ResolvedType.Kind = tyInterface then
         Lbl := Lbl + '_obj';
-      APlan.AddGlobalRelease(APlan.Post, Lbl, F.ResolvedType, False);
+      APlan.AddGlobalRelease(APlan.Post, Lbl, F.ResolvedType, F.IsWeak);
     end;
   end;
 end;
@@ -2627,6 +2673,7 @@ begin
     MirLabelSeen := TStringList.Create();
     MirOwnVars := TStringList.Create();
     MirOwnVars.Sorted := True;
+    MirWeakVars := TStringList.Create();
     MirClash := TStringList.Create();
     if Units <> nil then
       for I := 0 to Units.Count - 1 do
